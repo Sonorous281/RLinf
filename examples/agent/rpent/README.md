@@ -198,6 +198,30 @@ The issues below are **general, recurring failure modes** when scaling multimoda
 
 ---
 
+### ManiSkill and RoboTwin
+
+The catalog contains one goal instruction per [ManiSkill task](https://github.com/mani-skill/ManiSkill/tree/v3.0.0b22/mani_skill/envs/tasks), matching the instructions in RPent.
+
+Prepare the 22 RGB-D tasks for single-arm and dual-arm grippers and the Panda stick from the RLinf catalog:
+
+```bash
+python examples/agent/rpent/prepare_tasks.py \
+  --maniskill \
+  --seeds 0-2 --output-dir data/maniskill
+```
+
+From the RLinf checkout, set `RPENT_ROOT` to the directory containing both checkouts and run one training step with the two-pool configuration:
+
+```bash
+bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_robolab_smoke \
+  runner.experiment_name=rpent-maniskill-robotwin-smoke \
+  '~env.rpent' \
+  "+env.rpent.maniskill.endpoint=${MANISKILL_POOL_URL:-http://127.0.0.1:28567}" \
+  "+env.rpent.maniskill.train_data_paths=$PWD/data/maniskill/train.jsonl" \
+  +env.rpent.maniskill.rollout_episodes=2 +env.rpent.maniskill.sampling_episodes=2 \
+  '+env.rpent.robotwin=${smoke_pools.robotwin}'
+```
+
 ## Unit Tests
 
 ```bash

@@ -233,6 +233,40 @@ def write_robolab_tasks(args: argparse.Namespace) -> None:
     )
 
 
+def write_maniskill_tasks(args: argparse.Namespace) -> None:
+    """Expand the ManiSkill task descriptions over the requested seeds."""
+    source = args.maniskill_catalog
+    raw = source.read_bytes()
+    catalog = json.loads(raw)
+    tasks = catalog.get("tasks") if isinstance(catalog, dict) else None
+    if not isinstance(tasks, dict) or not tasks:
+        raise ValueError("ManiSkill catalog requires a nonempty tasks map.")
+    seeds = parse_seeds(args.seeds)
+    rows = []
+    for name, prompt in sorted(tasks.items()):
+        if not (name.strip() and isinstance(prompt, str) and prompt.strip()):
+            raise ValueError(
+                f"maniskill task {name!r} requires a name and instruction."
+            )
+        for seed in seeds:
+            task = {"environment": "maniskill", "task_name": name, "seed": seed}
+            rows.append(
+                {
+                    "query_id": f"maniskill-{name}-seed{seed}",
+                    "prompt": prompt,
+                    "answer": json.dumps(task, sort_keys=True),
+                }
+            )
+    manifest = {
+        "environment": "maniskill",
+        "source": source.name,
+        "catalog_sha256": hashlib.sha256(raw).hexdigest(),
+        "task_count": len(tasks),
+        "seeds": seeds,
+    }
+    write_task_pool(args.output_dir, args.split, rows, manifest)
+
+
 def write_task_pool(
     output_dir: Path, split: str, rows: list[dict], manifest: dict
 ) -> None:
@@ -277,6 +311,19 @@ def main() -> None:
     mode.add_argument(
         "--robotwin-seeds", type=Path, help="RPent RoboTwin task/seed table"
     )
+    mode.add_argument(
+        "--maniskill",
+        action="store_const",
+        dest="maniskill_catalog",
+        const=Path(__file__).resolve().parents[3]
+        / "rlinf/envs/sim/maniskill/maniskill_tasks.json",
+        help="Prepare the default RGB-D ManiSkill tasks",
+    )
+    mode.add_argument(
+        "--maniskill-catalog",
+        type=Path,
+        help="Prepare ManiSkill tasks from the given JSON catalog",
+    )
     mode.add_argument("--robolab-catalog", type=Path, help="RPent RoboLab task catalog")
     parser.add_argument(
         "--seeds", default="all", help="Native seeds or ranges, e.g. 0-1"
@@ -293,6 +340,12 @@ def main() -> None:
                 "RoboLab requires explicit --seeds (for example, --seeds 0-2)."
             )
         write_robolab_tasks(args)
+    elif args.maniskill_catalog:
+        if args.seeds == "all":
+            parser.error(
+                "ManiSkill requires explicit --seeds (for example, --seeds 0-2)."
+            )
+        write_maniskill_tasks(args)
     elif args.robotwin_seeds is not None:
         write_robotwin_tasks(args)
     else:

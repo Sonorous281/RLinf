@@ -101,7 +101,7 @@ def test_merge_prefix_turns_respects_chain_and_budget():
     assert len(split) == 2
 
 
-@pytest.mark.parametrize("second", ["robotwin", "metaworld"])
+@pytest.mark.parametrize("second", ["robotwin", "metaworld", "maniskill"])
 def test_mixed_simulators_and_sampler_quotas(second):
     cfg = OmegaConf.create(
         {
@@ -162,7 +162,7 @@ def test_aggregate_metrics_and_qwen35_bf16_norm():
     assert torch.equal(got, (t.float() + 1.0).to(torch.bfloat16))
 
 
-@pytest.mark.parametrize("second", ["robotwin", "metaworld"])
+@pytest.mark.parametrize("second", ["robotwin", "metaworld", "maniskill"])
 def test_validate_sim_pool_capacity(second):
     from rlinf.agents.rpent.simulators import SimulatorSpec
     from rlinf.runners.rpent_runner import validate_sim_pool_capacity
@@ -833,6 +833,71 @@ def test_metaworld_validation_retry():
     )
     assert kind == "tool_arguments" and parsed is None and retry
     assert "xyz only" in message
+
+
+def test_maniskill_argument_hint():
+    from rlinf.agents.rpent.history import _argument_hint
+
+    assert "observe" in _argument_hint("execute_actions", "maniskill")
+
+
+@pytest.mark.parametrize("custom_catalog", [False, True])
+def test_prepare_maniskill_tasks(tmp_path, custom_catalog):
+    import subprocess
+
+    root = Path(__file__).resolve().parents[2]
+    catalog = root / "rlinf/envs/sim/maniskill/maniskill_tasks.json"
+    arguments = ["--maniskill"]
+    if custom_catalog:
+        catalog = tmp_path / "custom.json"
+        catalog.write_text(json.dumps({"tasks": {"PickCube-v1": "Pick up the cube."}}))
+        arguments = ["--maniskill-catalog", str(catalog)]
+    goals = json.loads(catalog.read_bytes())["tasks"]
+    assert len(goals) == (1 if custom_catalog else 22)
+    subprocess.run(
+        [
+            sys.executable,
+            str(root / "examples/agent/rpent/prepare_tasks.py"),
+            *arguments,
+            "--seeds",
+            "0-1",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        check=True,
+    )
+    payload = (tmp_path / "train.jsonl").read_bytes()
+    rows = [json.loads(line) for line in payload.splitlines()]
+    assert len(rows) == 2 * len(goals)
+    expected = [(name, seed) for name in sorted(goals) for seed in (0, 1)]
+    for row, (name, seed) in zip(rows, expected, strict=True):
+        assert episode_task(row["answer"]) == {
+            "environment": "maniskill",
+            "task_name": name,
+            "seed": seed,
+        }
+        assert row["prompt"] == goals[name] and row["prompt"].strip()
+    manifest = json.loads((tmp_path / "train-manifest.json").read_bytes())
+    assert (
+        manifest["catalog_sha256"] == hashlib.sha256(catalog.read_bytes()).hexdigest()
+    )
+    assert manifest["files"]["train"] == {
+        "rows": len(rows),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("catalog", [[], {}, {"tasks": {}}, {"tasks": ["PickCube-v1"]}])
+def test_maniskill_catalog_requires_task_map(tmp_path, catalog):
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps(catalog))
+    script = (
+        Path(__file__).resolve().parents[2] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    with pytest.raises(ValueError, match="nonempty tasks map"):
+        runpy.run_path(str(script))["write_maniskill_tasks"](
+            SimpleNamespace(maniskill_catalog=path)
+        )
 
 
 def test_prepare_robolab_tasks(tmp_path) -> None:

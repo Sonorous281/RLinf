@@ -77,6 +77,8 @@ def _image_tokens(png_bytes: bytes) -> int:
 
 
 def _argument_hint(name: str, environment: str) -> str:
+    if environment == "maniskill" and name == "execute_actions":
+        return "Use the declared actions for this robot. Set observe to none, all, or a declared camera."
     if environment == "metaworld" and name in {
         "execute_actions",
         "move_to",
