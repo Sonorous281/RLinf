@@ -1,0 +1,57 @@
+# 4-node (32 RL GPUs + dedicated Sim/SAM3 nodes) Collocated Async GRPO overlay for Qwen3.5-4B (Harness v2).
+# Inherits Trajectory-Mean GRPO, Harness v2 dynamic compaction/jaw_mm/default image_size,
+# BF16 image replay prefetch + cleanup_after_step, and 3-layer OOM retry defaults from base.
+defaults:
+  - train_qwen3.5_4b_rpent_grpo_48gpu
+  - _self_
+
+runner:
+  synchronous: false
+  async_mode: true
+  experiment_name: rpent-qwen3.5-4b-grpo-48gpu-async
+  save_interval: 3
+
+algorithm:
+  recompute_logprobs: false
+  importance_sampling_fix: false
+  down_sampling:
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
+
+data:
+  rollout_batch_size: 32
+  sampling_batch_size: 54
+
+env:
+  rpent:
+    libero:
+      rollout_episodes: 128
+      sampling_episodes: 224
+    robotwin:
+      rollout_episodes: 128
+      sampling_episodes: 208
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 3
+  model_request_timeout_s: 3600
+
+tools:
+  rpent:
+    sleep_sim_pools_during_training: false
+
+rollout_buffer:
+  max_inflight_groups: 54
+  max_buffered_groups: 86
+  max_dropped_groups_per_step: 320
+
+rollout:
+  gpu_memory_utilization: 0.78
+  pause_mode: retract
+  enforce_eager: false
+  cuda_graph_max_bs: 16
+
+actor:
+  expect_multi_modal_inputs: true
+  trim_right_padding: true

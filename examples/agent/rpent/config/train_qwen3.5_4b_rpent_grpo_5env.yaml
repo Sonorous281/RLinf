@@ -1,3 +1,4 @@
+# 5-Env Synchronous GRPO overlay for Qwen3.5-4B (Harness v2).
 defaults:
   - train_qwen3.5_4b_rpent_grpo
   - _self_
@@ -43,30 +44,6 @@ five_env_pools:
     rollout_episodes: 8
     sampling_episodes: 16
 
-agentloop:
-  max_turns: 50
-  history_compaction:
-    strategy: dynamic
-    max_messages: null
-    keep_messages: 10
-    keep_recent_images: 4
-    keep_recent_thinking: 4
-    preserve_opening_images: true
-    context_window: 262144
-    max_tokens: 48000
-    max_fraction: 0.2
-    preserve_first_user_message: true
-
 tools:
   rpent:
-    max_actions_per_call: 3
-    image_size: null  # libero/metaworld=512x512, robolab=768x432, robotwin=320x240, robodojo=640x480
-    include_jaw_mm: true
     sleep_sim_pools_during_training: true
-
-rollout:
-  enforce_eager: true
-  sglang:
-    enable_memory_saver: true
-  env_vars:
-    SGLANG_MM_BUFFER_SIZE_MB: "0"

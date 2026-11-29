@@ -1,0 +1,40 @@
+# 6-Env (LIBERO, RoboTwin, RoboDojo, RoboLab, MetaWorld, ManiSkill) Collocated Async GRPO
+# overlay for Qwen3.8-27B on 48x 80GB H100.
+#
+# Batch & quota policy:
+# - rollout_batch_size = 32 groups, group_size = 4 => 128 trajectories/step
+# - Guaranteed per-env floor: 4 groups x 6 envs = 24 groups; remaining 8 groups FCFS
+# - max_inflight_groups = 40, max_buffered_groups = 72 (= 40 + 32)
+defaults:
+  - train_qwen3.8_27b_rpent_async_grpo_5env
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-6env-v2
+
+data:
+  rollout_batch_size: 32
+  sampling_batch_size: 40
+
+env:
+  rpent: ${six_env_pools}
+
+six_env_pools:
+  libero: ${five_env_pools.libero}
+  robotwin: ${five_env_pools.robotwin}
+  robodojo: ${five_env_pools.robodojo}
+  robolab: ${five_env_pools.robolab}
+  metaworld: ${five_env_pools.metaworld}
+  maniskill:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/maniskill/train.jsonl
+    rollout_episodes: 16    # floor: 4 groups x 4 episodes
+    sampling_episodes: 32   # max inflight: 8 groups x 4 episodes
+
+rollout_buffer:
+  max_inflight_groups: 40
+  max_buffered_groups: 72
+  min_groups_per_task:
+    maniskill: 4
+  max_inflight_per_task:
+    maniskill: 8

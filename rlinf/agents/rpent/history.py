@@ -12,607 +12,70 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pydantic-AI-faithful Qwen conversation, sliding-window compaction, and token-prefix history."""
+"""Pydantic-AI-faithful Qwen conversation (shared via RPent) and token-prefix history."""
 
 from __future__ import annotations
 
 import base64
-import hashlib
-import io
 import json
-import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any
 
-from jsonschema import Draft202012Validator
-from PIL import Image
+from robots.rl.protocol.conversation import (
+    DEFAULT_IMAGE_TOKENS as _DEFAULT_IMAGE_TOKENS,
+    IMAGE_PLACEHOLDER_PREFIX,
+    MAX_IMAGE_PIXELS as _SMART_RESIZE_MAX_PIXELS,
+    MERGE_SIZE,
+    MIN_IMAGE_PIXELS as _SMART_RESIZE_MIN_PIXELS,
+    PATCH_SIZE,
+    TOOL_RESPONSE_CLOSE,
+    TOOL_RESPONSE_OPEN,
+    CompactionConfig,
+    EpisodeConversation,
+    LogicalMessage,
+    _parse_opening_cameras,
+    _strip_message_images,
+    _strip_message_thinking,
+    count_image_tokens as _image_tokens,
+    find_safe_cutoff,
+    smart_resize_dimensions as _smart_resize_dimensions,
+)
+from robots.rl.protocol.validation import argument_hint as _argument_hint
 
 from rlinf.agents.tokenization import AgenticTokenizer
 from rlinf.workers.agent.agent_loop import AgentLoopOutput
 
 IMAGE_DATA_PREFIX = "data:"
-IMAGE_PLACEHOLDER_PREFIX = "rpent-image://"
-TOOL_RESPONSE_OPEN = "<tool_response>\n"
-TOOL_RESPONSE_CLOSE = "\n</tool_response>"
-_PATCH_BLOCK = 32  # Qwen3.5 16px patch x 2x2 spatial merge
-_SMART_RESIZE_MIN_PIXELS = 65536
-_SMART_RESIZE_MAX_PIXELS = 16777216
-_DEFAULT_IMAGE_TOKENS = 256
+_PATCH_BLOCK = PATCH_SIZE * MERGE_SIZE
 
-
-def _smart_resize_dimensions(
-    height: int,
-    width: int,
-    *,
-    factor: int = _PATCH_BLOCK,
-    min_pixels: int = _SMART_RESIZE_MIN_PIXELS,
-    max_pixels: int = _SMART_RESIZE_MAX_PIXELS,
-) -> tuple[int, int]:
-    """Match HuggingFace / SGLang Qwen2VLImageProcessorFast.smart_resize."""
-    if height <= 0 or width <= 0:
-        return factor, factor
-    h_bar = max(factor, round(height / factor) * factor)
-    w_bar = max(factor, round(width / factor) * factor)
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = max(factor, math.floor(height / beta / factor) * factor)
-        w_bar = max(factor, math.floor(width / beta / factor) * factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
-        h_bar = math.ceil(height * beta / factor) * factor
-        w_bar = math.ceil(width * beta / factor) * factor
-    return int(h_bar), int(w_bar)
-
-
-def _image_tokens(png_bytes: bytes) -> int:
-    try:
-        with Image.open(io.BytesIO(png_bytes)) as img:
-            w, h = img.size
-        h_bar, w_bar = _smart_resize_dimensions(h, w)
-        return (h_bar // _PATCH_BLOCK) * (w_bar // _PATCH_BLOCK)
-    except Exception:
-        return _DEFAULT_IMAGE_TOKENS
-
-
-def _argument_hint(name: str, environment: str) -> str:
-    if environment == "maniskill" and name == "execute_actions":
-        return "Use the declared actions for this robot. Set observe to none, all, or a declared camera."
-    if environment == "metaworld" and name in {
-        "execute_actions",
-        "move_to",
-        "set_gripper",
-    }:
-        return "Use move_to with xyz only (fixed wrist orientation) or set_gripper with opening 0..1 in execute_actions; optional observe must be none, all, or a declared camera."
-    if environment in {"robotwin", "robodojo"} and name in {
-        "execute_actions",
-        "move_to",
-        "set_gripper",
-    }:
-        return "Follow the declared native action fields and orientation convention; include the selected arm where required and use none, all, or a declared camera for observe."
-    if environment == "robocasa" and name in {"move_to", "set_gripper"}:
-        return (
-            "Follow the declared move_to/set_gripper fields and orientation convention."
-        )
-    return {
-        "segment": "Supply exactly one non-empty prompt or point [row,col]; follow the tool's camera/step requirements.",
-        "back_project": "Supply exactly one pixel, box or mask_id; pixel/box must match the displayed camera and frame.",
-        "move_to": "Supply xyz, orientation_rpy, or both as three finite numbers.",
-        "move_base": "Supply bounded local velocities vx/vy/yaw_rate and duration_s within the declared limits.",
-        "move_lift": "Supply delta_cm within +/-25 (or delta_m within +/-0.25) and duration_s within 0.1..5.",
-        "execute_actions": "Supply a non-empty actions list within K; each item must be move_to with a target or set_gripper with opening 0..1, and optional observe must be none, all, or a declared camera.",
-    }.get(name, "Follow the declared required fields and value ranges.")
-
-
-@dataclass(frozen=True)
-class LogicalMessage:
-    """One Pydantic-AI-equivalent logical message for sliding-window compaction.
-
-    ``wire`` stores lightweight template-ready dicts with ``rpent-image://<fid>``
-    placeholders; raw PNG bytes are stored directly in ``images`` without Base64.
-    """
-
-    kind: str  # "opening", "assistant", "tool", "retry"
-    wire: tuple[dict[str, Any], ...]
-    tool_call_ids: tuple[str, ...] = ()
-    images: tuple[bytes, ...] = ()
-    image_tokens: int = 0
-
-
-@dataclass(frozen=True)
-class CompactionConfig:
-    """History compaction settings mirroring RPent base/dynamic compaction."""
-
-    max_messages: int | None = 80
-    keep_messages: int = 10
-    context_window: int | None = 262144
-    max_fraction: float | None = 0.7
-    max_tokens: int | None = None
-    preserve_first_user_message: bool = True
-    strategy: Literal["base", "dynamic"] = "base"
-    keep_recent_images: int = 4
-    keep_recent_thinking: int = 4
-    preserve_opening_images: bool = True
-
-    @classmethod
-    def from_cfg(cls, cfg: Mapping[str, Any] | None) -> CompactionConfig | None:
-        if cfg is None:
-            return None
-        strategy = str(cfg.get("strategy", "base"))
-        if strategy not in {"base", "dynamic"}:
-            raise ValueError(f"Unsupported compaction strategy: {strategy!r}")
-        return cls(
-            max_messages=cfg.get("max_messages", 80),
-            keep_messages=int(cfg.get("keep_messages", 10)),
-            context_window=cfg.get("context_window", 262144),
-            max_fraction=cfg.get("max_fraction", 0.7),
-            max_tokens=cfg.get("max_tokens"),
-            preserve_first_user_message=bool(
-                cfg.get("preserve_first_user_message", True)
-            ),
-            strategy=strategy,  # type: ignore[arg-type]
-            keep_recent_images=int(cfg.get("keep_recent_images", 4)),
-            keep_recent_thinking=int(cfg.get("keep_recent_thinking", 4)),
-            preserve_opening_images=bool(cfg.get("preserve_opening_images", True)),
-        )
-
-    @property
-    def token_trigger(self) -> int | None:
-        if self.max_tokens is not None:
-            return int(self.max_tokens)
-        if self.max_fraction is not None and self.context_window is not None:
-            return int(self.context_window * self.max_fraction)
-        return None
-
-
-def _parse_opening_cameras(
-    initial_observation_text: str, count: int, explicit: Sequence[str] = ()
-) -> list[str]:
-    if len(explicit) == count:
-        return [str(c) for c in explicit]
-    try:
-        parsed = json.loads(initial_observation_text)
-        imgs = parsed.get("images")
-        if isinstance(imgs, list) and len(imgs) == count:
-            return [str(item.get("camera", f"cam_{i}")) for i, item in enumerate(imgs)]
-    except Exception:
-        pass
-    return [f"cam_{i}" for i in range(count)]
-
-
-def _strip_message_images(msg: LogicalMessage) -> LogicalMessage:
-    """Return a new LogicalMessage replacing every image_url part with [image omitted]."""
-    if not msg.images:
-        return msg
-    new_wire: list[dict[str, Any]] = []
-    for item in msg.wire:
-        content = item.get("content")
-        if not isinstance(content, list):
-            new_wire.append(dict(item))
-            continue
-        new_parts: list[dict[str, Any]] = []
-        for part in content:
-            if part.get("type") == "image_url":
-                new_parts.append({"type": "text", "text": "[image omitted]"})
-            else:
-                new_parts.append(dict(part))
-        new_wire.append({**item, "content": new_parts})
-    return LogicalMessage(
-        kind=msg.kind,
-        wire=tuple(new_wire),
-        tool_call_ids=msg.tool_call_ids,
-        images=(),
-        image_tokens=0,
-    )
-
-
-def _strip_message_thinking(msg: LogicalMessage) -> LogicalMessage:
-    """Return a new LogicalMessage with assistant reasoning_content removed."""
-    if msg.kind != "assistant" or not any(
-        item.get("reasoning_content") is not None for item in msg.wire
-    ):
-        return msg
-    new_wire = tuple(
-        {k: v for k, v in item.items() if k != "reasoning_content"}
-        for item in msg.wire
-    )
-    return LogicalMessage(
-        kind=msg.kind,
-        wire=new_wire,
-        tool_call_ids=msg.tool_call_ids,
-        images=msg.images,
-        image_tokens=msg.image_tokens,
-    )
-
-
-def find_safe_cutoff(messages: Sequence[LogicalMessage], keep_messages: int) -> int:
-    """Walk backward from len - keep_messages so no assistant/tool or assistant/retry pair is split."""
-    if keep_messages <= 0 or len(messages) <= keep_messages:
-        return 0
-    cutoff = len(messages) - keep_messages
-    call_owner: dict[str, int] = {}
-    for idx, msg in enumerate(messages):
-        if msg.kind == "assistant":
-            for cid in msg.tool_call_ids:
-                call_owner[cid] = idx
-    changed = True
-    while changed and cutoff > 0:
-        changed = False
-        if messages[cutoff].kind == "retry":
-            cutoff -= 1
-            changed = True
-            continue
-        for msg in messages[cutoff:]:
-            if msg.kind == "tool":
-                for cid in msg.tool_call_ids:
-                    owner = call_owner.get(cid)
-                    if owner is not None and owner < cutoff:
-                        cutoff = owner
-                        changed = True
-    return cutoff
-
-
-@dataclass
-class EpisodeConversation:
-    """In-process conversation state matching Pydantic AI + QwenChatModel wire format."""
-
-    system_prompt: str
-    user_message: str
-    initial_observation_text: str
-    tools: list[dict[str, Any]]
-    environment: str
-    compaction: CompactionConfig | None = None
-    max_output_retries: int = 1
-    initial_images: Sequence[bytes] = ()
-    initial_image_cameras: Sequence[str] = ()
-    messages: list[LogicalMessage] = field(default_factory=list)
-    output_retries: int = 0
-
-    def __post_init__(self) -> None:
-        self._tool_schemas = {
-            t["function"]["name"]: t["function"]["parameters"]
-            for t in self.tools
-            if t.get("type") == "function"
-        }
-        if not self.messages:
-            opening_text = f"{self.user_message}\n\n{self.initial_observation_text}"
-            if not self.initial_images:
-                self.messages = [
-                    LogicalMessage(
-                        kind="opening",
-                        wire=(
-                            {"role": "system", "content": self.system_prompt},
-                            {"role": "user", "content": opening_text},
-                        ),
-                    )
-                ]
-            else:
-                raw_images = tuple(bytes(img) for img in self.initial_images)
-                fids = [hashlib.sha1(img).hexdigest()[:6] for img in raw_images]
-                cameras = _parse_opening_cameras(
-                    self.initial_observation_text,
-                    len(raw_images),
-                    self.initial_image_cameras,
-                )
-                parts: list[dict[str, Any]] = [
-                    {"type": "text", "text": f"{opening_text}\n"}
-                ]
-                img_toks = 0
-                for img, fid, cam in zip(raw_images, fids, cameras, strict=True):
-                    img_toks += _image_tokens(img)
-                    parts.extend(
-                        [
-                            {
-                                "type": "text",
-                                "text": f'<observation step="0" camera="{cam}" file_id="{fid}">',
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"{IMAGE_PLACEHOLDER_PREFIX}{fid}"},
-                            },
-                            {"type": "text", "text": "</observation>"},
-                        ]
-                    )
-                self.messages = [
-                    LogicalMessage(
-                        kind="opening",
-                        wire=(
-                            {"role": "system", "content": self.system_prompt},
-                            {"role": "user", "content": parts},
-                        ),
-                        images=raw_images,
-                        image_tokens=img_toks,
-                    )
-                ]
-
-    def wire_messages(self) -> list[dict[str, Any]]:
-        """Return lightweight template message dicts (no Base64 payloads)."""
-        return [item for msg in self.messages for item in msg.wire]
-
-    def images(self) -> list[bytes]:
-        """Return ordered raw binary PNG payloads across active messages."""
-        return [img for msg in self.messages for img in msg.images]
-
-    def total_image_tokens(self) -> int:
-        return sum(msg.image_tokens for msg in self.messages)
-
-    def estimate_tokens(self) -> int:
-        chars = len(json.dumps(self.tools, ensure_ascii=False))
-        for msg in self.messages:
-            for wire in msg.wire:
-                content = wire.get("content")
-                if isinstance(content, str):
-                    chars += len(content)
-                elif isinstance(content, list):
-                    for part in content:
-                        if part.get("type") == "text":
-                            chars += len(part.get("text", ""))
-                chars += len(wire.get("reasoning_content") or "")
-                if wire.get("tool_calls"):
-                    chars += len(json.dumps(wire["tool_calls"], ensure_ascii=False))
-        return math.ceil(chars / 4) + self.total_image_tokens()
-
-    def _compact_base(self, cfg: CompactionConfig) -> bool:
-        cutoff = find_safe_cutoff(self.messages, cfg.keep_messages)
-        if cutoff <= 0:
-            return False
-        trimmed = list(self.messages[cutoff:])
-        if cfg.preserve_first_user_message and (
-            not trimmed or trimmed[0] is not self.messages[0]
-        ):
-            trimmed = [self.messages[0], *trimmed]
-        if trimmed == self.messages:
-            return False
-        self.messages = trimmed
-        return True
-
-    def _compact_dynamic(
-        self,
-        cfg: CompactionConfig,
-        *,
-        current_tokens: int | None,
-        over_msgs: bool,
-    ) -> bool:
-        est_before = self.estimate_tokens()
-        start_img_idx = 1 if cfg.preserve_opening_images else 0
-        image_indices = [
-            i for i in range(start_img_idx, len(self.messages)) if self.messages[i].images
-        ]
-        keep_img = max(0, cfg.keep_recent_images)
-        drop_img_set = (
-            set(image_indices[:-keep_img]) if keep_img > 0 else set(image_indices)
-        )
-
-        think_indices = [
-            i
-            for i in range(1, len(self.messages))
-            if self.messages[i].kind == "assistant"
-            and any(bool(w.get("reasoning_content")) for w in self.messages[i].wire)
-        ]
-        keep_think = max(0, cfg.keep_recent_thinking)
-        drop_think_set = (
-            set(think_indices[:-keep_think]) if keep_think > 0 else set(think_indices)
-        )
-
-        changed = False
-        updated: list[LogicalMessage] = []
-        for idx, msg in enumerate(self.messages):
-            new_msg = msg
-            if idx in drop_img_set:
-                new_msg = _strip_message_images(new_msg)
-            if idx in drop_think_set:
-                new_msg = _strip_message_thinking(new_msg)
-            if new_msg is not msg:
-                changed = True
-            updated.append(new_msg)
-
-        if changed:
-            self.messages = updated
-
-        limit = cfg.token_trigger
-        est_after = self.estimate_tokens()
-        saved = max(0, est_before - est_after)
-        effective_after = (
-            max(0, current_tokens - saved) if current_tokens is not None else est_after
-        )
-        still_over_tokens = limit is not None and effective_after > limit
-        if not changed or still_over_tokens or over_msgs:
-            fell_back = self._compact_base(cfg)
-            return changed or fell_back
-        return True
-
-    def maybe_compact(self, current_tokens: int | None = None) -> bool:
-        cfg = self.compaction
-        if cfg is None:
-            return False
-        over_msgs = (
-            cfg.max_messages is not None and len(self.messages) > cfg.max_messages
-        )
-        limit = cfg.token_trigger
-        if limit is not None:
-            tokens = (
-                self.estimate_tokens() if current_tokens is None else current_tokens
-            )
-            over_toks = tokens > limit
-        else:
-            over_toks = False
-        if not (over_msgs or over_toks):
-            return False
-        if cfg.strategy == "dynamic":
-            return self._compact_dynamic(
-                cfg, current_tokens=current_tokens, over_msgs=over_msgs
-            )
-        return self._compact_base(cfg)
-
-    def append_assistant(
-        self,
-        message: dict[str, Any] | None = None,
-        *,
-        content: str | None = None,
-        reasoning_content: str | None = None,
-        tool_calls: list[dict[str, Any]] | None = None,
-    ) -> None:
-        if message is None:
-            clean_content = content.strip() if isinstance(content, str) else content
-            if clean_content == "":
-                clean_content = None
-            message = {"role": "assistant", "content": clean_content}
-            if reasoning_content is not None:
-                clean_reasoning = reasoning_content.strip()
-                if clean_reasoning:
-                    message["reasoning_content"] = clean_reasoning
-            if tool_calls:
-                message["tool_calls"] = tool_calls
-        call_ids = tuple(tc["id"] for tc in message.get("tool_calls") or ())
-        self.messages.append(
-            LogicalMessage(kind="assistant", wire=(message,), tool_call_ids=call_ids)
-        )
-
-    def append_tool_result(
-        self,
-        *,
-        tool_name: str,
-        tool_call_id: str,
-        text: str,
-        images: Sequence[bytes] = (),
-    ) -> None:
-        self.output_retries = 0
-        if not images:
-            payload = json.dumps([text], separators=(",", ":"), ensure_ascii=False)
-            self.messages.append(
-                LogicalMessage(
-                    kind="tool",
-                    wire=(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": payload,
-                        },
-                    ),
-                    tool_call_ids=(tool_call_id,),
-                )
-            )
-            return
-        raw_images = tuple(bytes(img) for img in images)
-        fids = [hashlib.sha1(img).hexdigest()[:6] for img in raw_images]
-        tool_payload = json.dumps(
-            [text, *(f"See file {fid}." for fid in fids)],
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        parts: list[dict[str, Any]] = [{"type": "text", "text": TOOL_RESPONSE_OPEN}]
-        img_toks = 0
-        for img, fid in zip(raw_images, fids, strict=True):
-            img_toks += _image_tokens(img)
-            parts.extend(
-                [
-                    {
-                        "type": "text",
-                        "text": (
-                            f'<tool_result tool_name="{tool_name}" '
-                            f'tool_call_id="{tool_call_id}" file_id="{fid}">'
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"{IMAGE_PLACEHOLDER_PREFIX}{fid}"},
-                    },
-                    {"type": "text", "text": "</tool_result>"},
-                ]
-            )
-        parts.append({"type": "text", "text": TOOL_RESPONSE_CLOSE})
-        self.messages.append(
-            LogicalMessage(
-                kind="tool",
-                wire=(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": tool_payload,
-                    },
-                    {"role": "user", "content": parts},
-                ),
-                tool_call_ids=(tool_call_id,),
-                images=raw_images,
-                image_tokens=img_toks,
-            )
-        )
-
-    def validate_or_retry(
-        self, calls: Sequence[dict[str, Any]]
-    ) -> tuple[str | None, str | None, dict[str, Any] | None, bool]:
-        """Validate parsed tool calls; append retry feedback if within retry budget."""
-        if not calls:
-            return None, None, None, False
-        err_kind: str | None = None
-        err_msg: str | None = None
-        parsed: dict[str, Any] | None = None
-        if len(calls) > 1:
-            err_kind = "tool_arguments"
-            err_msg = "Use one tool call per response. No tool executed."
-        else:
-            name = calls[0]["name"]
-            if name not in self._tool_schemas:
-                err_kind = "tool_name"
-                err_msg = f"Unknown tool name: {name}. No tool executed."
-            else:
-                raw = calls[0]["arguments"]
-                try:
-                    args = json.loads(raw) if isinstance(raw, str) else raw
-                    if not isinstance(args, dict):
-                        raise ValueError("tool arguments must be a JSON object")
-                    json.dumps(args, allow_nan=False)
-                    errors = list(
-                        Draft202012Validator(self._tool_schemas[name]).iter_errors(args)
-                    )
-                    if errors:
-                        err = errors[0]
-                        loc = ".".join(str(x) for x in err.absolute_path)
-                        raise ValueError(f"{loc or name}: {err.message}")
-                    box = args.get("box")
-                    if box is not None:
-                        if not isinstance(box, list) or len(box) != 4:
-                            raise ValueError(
-                                "box must be [row_min, col_min, row_max, col_max]"
-                            )
-                        if box[0] >= box[2] or box[1] >= box[3]:
-                            raise ValueError(
-                                "box must have row_min < row_max and col_min < col_max"
-                            )
-                    z = args.get("z_range_m", args.get("z_range_cm"))
-                    if z is not None:
-                        if not isinstance(z, list) or len(z) != 2:
-                            raise ValueError("z_range must be [low, high]")
-                        if z[0] > z[1]:
-                            raise ValueError(
-                                "z_range must be [low,high] with low <= high"
-                            )
-                    parsed = args
-                except (AssertionError, ValueError, TypeError, IndexError) as exc:
-                    err_kind = "tool_arguments"
-                    err_msg = (
-                        f"Invalid tool arguments: {exc}. "
-                        f"{_argument_hint(name, self.environment)} No tool executed."
-                    )
-        if err_kind is None:
-            self.output_retries = 0
-            return None, None, parsed, False
-        self.output_retries += 1
-        if self.output_retries <= self.max_output_retries:
-            self.messages.append(
-                LogicalMessage(
-                    kind="retry",
-                    wire=(
-                        {
-                            "role": "user",
-                            "content": f"Validation feedback:\n{err_msg}\n\nFix the errors and try again.",
-                        },
-                    ),
-                )
-            )
-            return err_kind, err_msg, None, True
-        return err_kind, err_msg, None, False
+__all__ = [
+    "AppendOnlyHistory",
+    "CompactionConfig",
+    "EpisodeConversation",
+    "IMAGE_DATA_PREFIX",
+    "IMAGE_PLACEHOLDER_PREFIX",
+    "LogicalMessage",
+    "RenderedTurn",
+    "TOOL_RESPONSE_CLOSE",
+    "TOOL_RESPONSE_OPEN",
+    "_DEFAULT_IMAGE_TOKENS",
+    "_PATCH_BLOCK",
+    "_SMART_RESIZE_MAX_PIXELS",
+    "_SMART_RESIZE_MIN_PIXELS",
+    "_argument_hint",
+    "_image_tokens",
+    "_normalize_message",
+    "_parse_opening_cameras",
+    "_smart_resize_dimensions",
+    "_strip_message_images",
+    "_strip_message_thinking",
+    "find_safe_cutoff",
+    "merge_prefix_turns",
+    "message_images",
+    "template_messages",
+]
 
 
 # ---------------------------------------------------------------------------

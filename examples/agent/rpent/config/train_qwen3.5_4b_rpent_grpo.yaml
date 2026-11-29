@@ -51,8 +51,11 @@ algorithm:
   shuffle_rollout: false
   loss_type: actor
   loss_agg_func: token-mean
-  loss_scales: []
-  use_valid_token_scale: true
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
   kl_beta: 0.0
   kl_penalty_type: low_var_kl
   ratio_clip_eps: 0.2
@@ -119,11 +122,12 @@ agentloop:
     keep_recent_images: 4
     keep_recent_thinking: 4
     preserve_opening_images: true
-    context_window: 262144
+    context_window: 65536
     max_tokens: 48000
-    max_fraction: 0.7
+    max_fraction: 0.75
     preserve_first_user_message: true
   max_infra_retries: 3
+  infra_retry_backoff_s: 5.0
   max_infra_retry_rate: 1.0
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM

@@ -17,9 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
-import struct
+import random
 import time
 from collections import Counter
 from contextlib import nullcontext
@@ -29,7 +27,13 @@ from uuid import uuid4
 
 import httpx
 from omegaconf import DictConfig, OmegaConf
+from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+from robots.rl.protocol.wire import (
+    BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,
+    unpack_execute_response as _unpack_execute_response,
+)
 
+from rlinf.agents.rpent.cohort import SyncCohortCoordinator
 from rlinf.agents.rpent.history import (
     AppendOnlyHistory,
     CompactionConfig,
@@ -42,7 +46,7 @@ from rlinf.config import release_image_replay_enabled
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.scheduler import Channel
-from rlinf.utils.image_replay import cleanup_replay_dirs, collect_result_replay_dirs
+from rlinf.utils.image_replay import cleanup_replay_dirs
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
@@ -54,47 +58,19 @@ from rlinf.workers.agent.agent_loop import (
 _THINK_END = "</think>"
 _RETRY_KINDS = ("env_setup", "model_transport", "tool_transport")
 _MIN_RETRIED_EPISODES = 3
-_BINARY_EXECUTE_MEDIA_TYPE = "application/vnd.rpent.execute+octet-stream"
 
 
-def _unpack_execute_response(payload: bytes) -> tuple[dict[str, Any], list[bytes]]:
-    """Unpack binary /sessions/{sid}/execute payload into (meta, raw_png_bytes)."""
-    mv = memoryview(payload)
-    n = len(mv)
-    if n < 8:
-        raise ValueError("Truncated binary execute response")
-    try:
-        (meta_len,) = struct.unpack_from("!I", mv, 0)
-        pos = 4 + meta_len
-        if pos + 4 > n:
-            raise ValueError("Truncated binary execute response metadata")
-        meta = json.loads(bytes(mv[4:pos]).decode("utf-8"))
-        (n_images,) = struct.unpack_from("!I", mv, pos)
-        pos += 4
-        images: list[bytes] = []
-        for _ in range(n_images):
-            if pos + 4 > n:
-                raise ValueError("Truncated binary execute response image header")
-            (img_len,) = struct.unpack_from("!I", mv, pos)
-            pos += 4
-            if pos + img_len > n:
-                raise ValueError("Truncated binary execute response image body")
-            images.append(bytes(mv[pos : pos + img_len]))
-            pos += img_len
-        if pos != n:
-            raise ValueError(
-                f"Trailing bytes in binary execute response ({n - pos} bytes)"
-            )
-    except (struct.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Malformed binary execute response: {exc}") from exc
-    return meta, images
+class RPentEpisodeError(GroupDiscarded):
+    """Typed infrastructure error eligible for episode-level retry.
 
-
-class RPentEpisodeError(RuntimeError):
-    """Typed infrastructure error eligible for episode-level retry."""
+    Inherits from ``GroupDiscarded`` so that once retries are exhausted in
+    continuous async mode (``group_id is not None``), the spoiled group is
+    cleanly discarded and bounded by ``rollout_buffer.max_dropped_groups_per_step``
+    instead of terminating the entire distributed training run.
+    """
 
     def __init__(self, message: str, *, kind: str) -> None:
-        super().__init__(message)
+        super().__init__(f"rpent_{kind}: {message}")
         self.kind = kind
 
 
@@ -139,7 +115,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             else None
         )
         self._http: httpx.AsyncClient | None = None
-        self._cohort: dict[str, Any] | None = None
+        self._cohort_coord = SyncCohortCoordinator(self)
 
         self.extra_keys_turn = ["turn_id", "turn_ids", "tool_names"]
         self.extra_keys_traj = [
@@ -156,6 +132,21 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "infra_retries",
             "infra_retry_errors",
         ]
+
+    def _coordinator(self) -> SyncCohortCoordinator:
+        coord = getattr(self, "_cohort_coord", None)
+        if coord is None:
+            coord = SyncCohortCoordinator(self)
+            self._cohort_coord = coord
+        return coord
+
+    @property
+    def _cohort(self) -> dict[str, Any] | None:
+        return self._coordinator().state
+
+    @_cohort.setter
+    def _cohort(self, value: dict[str, Any] | None) -> None:
+        self._coordinator().state = value
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -199,63 +190,33 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         rpent = self.cfg.tools.rpent
         raw_image_size = rpent.get("image_size", None)
         image_size = None if raw_image_size is None else int(raw_image_size)
-        base_seed = task.get("seed", task.get("init_state_id"))
-        seeds = [base_seed, *(task.get("fallback_seeds") or ())]
-        last_error: Exception | None = None
-        for seed in seeds:
-            attempt_task = dict(task)
-            if seed is not None:
-                attempt_task["seed"] = seed
-                if "init_state_id" in attempt_task:
-                    attempt_task["init_state_id"] = seed
-            try:
-                resp = await client.post(
-                    f"{endpoint}/sessions/open",
-                    json={
-                        "task": attempt_task,
-                        "cohort_id": self._generation_cohort_id,
-                        "max_episode_steps": int(rpent.get("max_episode_steps", 10000)),
-                        "image_size": image_size,
-                        "max_actions_per_call": int(
-                            rpent.get("max_actions_per_call", 3)
-                        ),
-                        "reasoning": self._thinking_enabled,
-                        "include_jaw_mm": bool(rpent.get("include_jaw_mm", False)),
-                        "record_artifacts": bool(rpent.get("record_artifacts", False)),
-                        "output_dir": str(rpent.get("output_dir"))
-                        if rpent.get("record_artifacts", False)
-                        and rpent.get("output_dir")
-                        else None,
-                    },
-                    headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
-                )
-                if resp.status_code >= 400:
-                    raise httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code} on {endpoint}/sessions/open: {resp.text[:300]}",
-                        request=resp.request,
-                        response=resp,
-                    )
-                if _BINARY_EXECUTE_MEDIA_TYPE in resp.headers.get("content-type", ""):
-                    return _unpack_execute_response(resp.content)
-                opened = resp.json()
-                images = [
-                    base64.b64decode(b64) for b64 in opened.get("images_b64") or ()
-                ]
-                return opened, images
-            except (httpx.HTTPError, OSError, ValueError) as exc:
-                last_error = exc
-        raise RPentEpisodeError(
-            f"SimPoolServer open failed for {task.get('task_name') or task.get('suite')}: {last_error}",
-            kind="env_setup",
-        ) from last_error
+        sim_client = SimPoolClient(client)
+        try:
+            return await sim_client.open_session(
+                endpoint,
+                task,
+                cohort_id=getattr(self, "_generation_cohort_id", None),
+                max_episode_steps=int(rpent.get("max_episode_steps", 10000)),
+                image_size=image_size,
+                max_actions_per_call=int(rpent.get("max_actions_per_call", 3)),
+                reasoning=self._thinking_enabled,
+                include_jaw_mm=bool(rpent.get("include_jaw_mm", False)),
+                record_artifacts=bool(rpent.get("record_artifacts", False)),
+                output_dir=(
+                    str(rpent.get("output_dir"))
+                    if rpent.get("record_artifacts", False) and rpent.get("output_dir")
+                    else None
+                ),
+                max_infra_retries=0,
+            )
+        except SimPoolClientError as exc:
+            raise RPentEpisodeError(str(exc), kind="env_setup") from exc
 
     async def _close_session(
         self, client: httpx.AsyncClient, endpoint: str, session_id: str
     ) -> None:
         try:
-            await client.post(
-                f"{endpoint}/sessions/{session_id}/close", json={}, timeout=30.0
-            )
+            await SimPoolClient(client).close_session(endpoint, session_id)
         except Exception as exc:
             self.log_warning(f"Failed closing session {session_id}: {exc!r}")
 
@@ -342,7 +303,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 budget = self._output_budget(len(prompt_ids))
                 if budget < max_new:
                     if overflow_attempt == 0 and conv.maybe_compact(
-                        current_tokens=seq_limit
+                        current_tokens=seq_limit, force=True
                     ):
                         continue
                     return None, [], {}, "context_length_exceeded", weight_version
@@ -376,7 +337,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if (
                         "context_length_exceeded" in msg
                         and overflow_attempt == 0
-                        and conv.maybe_compact(current_tokens=seq_limit)
+                        and conv.maybe_compact(current_tokens=seq_limit, force=True)
                     ):
                         continue
                     if "context_length_exceeded" in msg:
@@ -455,6 +416,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         started = time.monotonic()
         endpoint = self._endpoint_for(task)
         client = self._client()
+        sim_client = SimPoolClient(client)
         max_turns = int(self.cfg.agentloop.max_turns)
         episode_timeout_s = float(self.cfg.agentloop.get("episode_timeout_s", 7200))
         store_dir = (
@@ -478,6 +440,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 compaction=self._compaction,
                 initial_images=initial_images,
                 initial_image_cameras=opened.get("image_cameras") or (),
+                record_history=False,
             )
             history = AppendOnlyHistory(self.agentic_tokenizer)
             turns: list[AgentLoopOutput] = []
@@ -485,7 +448,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             done = bool(opened["done"])
             success = bool(opened["success"])
             truncated = bool(opened["truncated"])
-            reason = "success" if success else "planner_completed"
+            if success:
+                reason = "success"
+            elif truncated:
+                reason = "environment_step_limit"
+            elif done:
+                reason = "terminated"
+            else:
+                reason = "planner_completed"
             est_at_last_record = 0
 
             try:
@@ -540,25 +510,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         break
 
                     try:
-                        exec_resp = await client.post(
-                            f"{endpoint}/sessions/{sid}/execute",
-                            json={"name": calls[0]["name"], "arguments": args},
-                            headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
+                        executed, images = await sim_client.execute(
+                            endpoint, sid, calls[0]["name"], args
                         )
-                        exec_resp.raise_for_status()
-                        if _BINARY_EXECUTE_MEDIA_TYPE in exec_resp.headers.get(
-                            "content-type", ""
-                        ):
-                            executed, images = _unpack_execute_response(
-                                exec_resp.content
-                            )
-                        else:
-                            executed = exec_resp.json()
-                            images = [
-                                base64.b64decode(b64)
-                                for b64 in executed.get("images_b64") or ()
-                            ]
-                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                    except SimPoolClientError as exc:
                         raise RPentEpisodeError(
                             f"Tool {calls[0]['name']} failed on {endpoint}: {exc}",
                             kind="tool_transport",
@@ -585,6 +540,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         reason = "success"
                     elif truncated:
                         reason = "environment_step_limit"
+                    elif done:
+                        reason = "terminated"
             except BaseException:
                 cleanup_replay_dirs([store_dir])
                 raise
@@ -636,7 +593,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self, prompt_ids: list[int], answer: list[str]
     ) -> MultiAgentLoopOutput:
         task = episode_task(answer)
-        retries = int(self.cfg.agentloop.get("max_infra_retries", 1))
+        retries = int(self.cfg.agentloop.get("max_infra_retries", 2))
+        base_backoff = max(
+            0.0, float(self.cfg.agentloop.get("infra_retry_backoff_s", 5.0))
+        )
         errors: list[dict[str, str]] = []
         for attempt in range(retries + 1):
             try:
@@ -646,16 +606,31 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     {"type": type(exc).__name__, "kind": exc.kind, "message": str(exc)}
                 )
                 if attempt == retries:
-                    if not self.cfg.runner.get("synchronous", True):
+                    runner_cfg = self.cfg.get("runner", None)
+                    is_sync = True if runner_cfg is None else runner_cfg.get("synchronous", True)
+                    if not is_sync:
                         self.log_warning(
                             f"Discarding async RPent group after {retries + 1} failed attempts "
                             f"({exc.kind}) for task={task.get('task_name') or task.get('suite')}: {exc}"
                         )
                         raise GroupDiscarded(reason=f"rpent_{exc.kind}") from exc
+                    if getattr(self, "_logger", None) is not None:
+                        self.log_warning(
+                            f"RPent infrastructure retries exhausted ({retries + 1} attempts, "
+                            f"kind={exc.kind}); propagating error: {exc!r}"
+                        )
                     raise
-                self.log_warning(
-                    f"Retrying RPent infrastructure failure ({attempt + 1}/{retries}): {exc!r}"
+                delay = (
+                    min(base_backoff * (2**attempt), 30.0) * random.uniform(0.8, 1.2)
+                    if base_backoff > 0.0
+                    else 0.0
                 )
+                self.log_warning(
+                    f"Retrying RPent infrastructure failure ({attempt + 1}/{retries}) "
+                    f"after {delay:.1f}s: {exc!r}"
+                )
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
                 continue
             result.extra_fields["infra_retries"] = attempt
             result.extra_fields["infra_retry_errors"] = errors
@@ -663,7 +638,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------
-    # Synchronous oversampling orchestration (owned here, not in base)
+    # Synchronous oversampling orchestration (delegated to SyncCohortCoordinator)
     # ------------------------------------------------------------------
 
     async def run_agentloop_rollout(
@@ -678,143 +653,25 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     async def _run_synchronous_candidates(
         self, request: RolloutRequest, candidate_channel: Channel
     ) -> dict[str, Any]:
-        cohort_id = request.cohort_id
-        group_ids = request.group_ids
-        if group_ids is None or len(group_ids) != len(request.input_ids):
-            raise ValueError("Oversampled rollout request must specify group_ids")
-
-        state: dict[str, Any] = {
-            "id": cohort_id,
-            "closed": asyncio.Event(),
-            "tasks": {},
-            "results": {},
-            "records": {},
-        }
-        self._cohort = state
-        self._generation_cohort_id = cohort_id
-
-        async def _run_candidate(
-            candidate_id: int, prompt_ids: list[int], answer: list[str]
-        ) -> None:
-            task_info = episode_task(answer)
-            env_name = task_info.get("environment")
-            try:
-                traj = await self.run_one_query(prompt_ids, answer)
-                extra_turn, extra_traj, extra_group, extra_train = (
-                    self.gen_extra_fields([traj], answer)
-                )
-                rollout_result = self.get_rollout_result(
-                    [traj], extra_turn, extra_traj, extra_group, extra_train
-                )
-                rollout_result.group_id = candidate_id
-                state["results"][candidate_id] = rollout_result
-                record = {
-                    "cohort_id": cohort_id,
-                    "candidate_id": candidate_id,
-                    "environment": env_name,
-                    "status": "completed",
-                    "success": bool(traj.extra_fields["success"]),
-                    "turns": int(traj.extra_fields["turns"]),
-                }
-                state["records"][candidate_id] = record
-                if not state["closed"].is_set():
-                    await candidate_channel.put(record, async_op=True).async_wait()
-            except asyncio.CancelledError:
-                state["records"][candidate_id] = {
-                    "cohort_id": cohort_id,
-                    "candidate_id": candidate_id,
-                    "environment": env_name,
-                    "status": "cancelled",
-                }
-                raise
-            except BaseException as exc:
-                record = {
-                    "cohort_id": cohort_id,
-                    "candidate_id": candidate_id,
-                    "environment": env_name,
-                    "status": "error",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-                state["records"][candidate_id] = record
-                if not state["closed"].is_set():
-                    await candidate_channel.put(record, async_op=True).async_wait()
-
-        for prompt_ids, answer, base_id in zip(
-            request.input_ids, request.answers, group_ids, strict=True
-        ):
-            for offset in range(request.n):
-                cid = base_id + offset
-                state["tasks"][cid] = asyncio.create_task(
-                    _run_candidate(cid, prompt_ids, answer)
-                )
-
-        await asyncio.gather(*state["tasks"].values(), return_exceptions=True)
-        return {"cohort_id": cohort_id, "candidates": len(state["tasks"])}
+        return await self._coordinator().run_candidates(request, candidate_channel)
 
     async def cancel_candidate_ids(
         self, cohort_id: str, candidate_ids: list[int]
     ) -> dict[str, Any]:
         """Cancel specific unselected candidate IDs early (e.g. when one simulator meets quota)."""
-        state = self._cohort
-        if state is None or state["id"] != cohort_id:
-            return {"cohort_id": cohort_id, "cancelled": 0}
-        targets = []
-        for cid in candidate_ids:
-            task = state["tasks"].get(cid)
-            if task is not None and not task.done():
-                task.cancel()
-                targets.append(task)
-        if targets:
-            await asyncio.gather(*targets, return_exceptions=True)
-        return {"cohort_id": cohort_id, "cancelled": len(targets)}
+        return await self._coordinator().cancel_candidate_ids(cohort_id, candidate_ids)
 
     async def cancel_rollout_candidates(
         self, cohort_id: str, selected_ids: list[int]
     ) -> dict[str, Any]:
         """Cancel unselected candidates and await their simulator cleanup."""
-        state = self._cohort
-        if state is None or state["id"] != cohort_id:
-            return {"cohort_id": cohort_id, "candidates": []}
-        selected = set(selected_ids)
-        state["selected"] = selected
-        state["closed"].set()
-        for cid, task in state["tasks"].items():
-            if cid not in selected and not task.done():
-                task.cancel()
-        await asyncio.gather(*state["tasks"].values(), return_exceptions=True)
-        self._generation_cohort_id = None
-        return {
-            "cohort_id": cohort_id,
-            "candidates": list(state["records"].values()),
-        }
+        return await self._coordinator().cancel_candidates(cohort_id, selected_ids)
 
     async def admit_rollout_candidates(
         self, cohort_id: str, output_channel: Channel | None
     ) -> dict[str, Any]:
         """Emit selected candidate payloads, clean unselected replay dirs, and return metrics."""
-        state = self._cohort
-        self._cohort = None
-        if state is None or state["id"] != cohort_id:
-            return {"admitted_ids": [], "metrics": []}
-        if output_channel is None:
-            for res in state["results"].values():
-                cleanup_replay_dirs(collect_result_replay_dirs(res))
-            return {"admitted_ids": [], "metrics": []}
-
-        selected = state.get("selected", set())
-        for cid, res in state["results"].items():
-            if cid not in selected:
-                cleanup_replay_dirs(collect_result_replay_dirs(res))
-        admitted_ids: list[int] = []
-        raw_metrics: list[dict[str, Any]] = []
-        for cid in sorted(selected):
-            result = state["results"].get(cid)
-            if result is None:
-                continue
-            await output_channel.put(result, async_op=True).async_wait()
-            admitted_ids.append(cid)
-            raw_metrics.append(self.get_rollout_metrics(result))
-        return {"admitted_ids": admitted_ids, "metrics": raw_metrics}
+        return await self._coordinator().admit_candidates(cohort_id, output_channel)
 
     # ------------------------------------------------------------------
     # Metrics and training metadata

@@ -637,7 +637,27 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         sync_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo")
         async_4b_cfg = compose(config_name="train_qwen3.5_4b_rpent_async_grpo")
         sync_5env_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_5env")
+        sync_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu")
+        async_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu_async")
         async_27b_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_5env")
+        async_27b_6env_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_6env")
+
+    expected_scales = ["group_level", "agent_level", "turn_level"]
+    for cfg_obj in (
+        sync_cfg,
+        async_4b_cfg,
+        sync_5env_cfg,
+        sync_48gpu_cfg,
+        async_48gpu_cfg,
+        async_27b_cfg,
+        async_27b_6env_cfg,
+    ):
+        assert list(cfg_obj.algorithm.loss_scales) == expected_scales
+        assert cfg_obj.algorithm.use_valid_token_scale is False
+        assert cfg_obj.agentloop.history_compaction.context_window == 65536
+        assert cfg_obj.agentloop.infra_retry_backoff_s == 5.0
+        assert cfg_obj.actor.multimodal.prefetch_batches == 2
+        assert cfg_obj.actor.multimodal.cleanup_after_step is True
 
     assert sync_cfg.runner.synchronous is True
     assert sync_cfg.agentloop.history_compaction.strategy == "dynamic"
@@ -645,28 +665,41 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert sync_cfg.tools.rpent.image_size is None
     assert len(mixed_simulators(sync_5env_cfg)) == 5
 
-    assert async_4b_cfg.runner.synchronous is False
-    assert async_4b_cfg.runner.async_mode is True
-    assert async_4b_cfg.rollout.pause_mode == "retract"
+    for acfg in (async_4b_cfg, async_48gpu_cfg, async_27b_cfg, async_27b_6env_cfg):
+        assert acfg.runner.synchronous is False
+        assert acfg.runner.async_mode is True
+        assert acfg.rollout.pause_mode == "retract"
+        assert acfg.algorithm.down_sampling.do_down_sampling is True
+        assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+        assert acfg.rollout_buffer.max_buffered_groups == (
+            acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
+        )
+
     assert async_4b_cfg.rollout_buffer.max_inflight_groups == 6
-    assert async_4b_cfg.rollout_buffer.max_buffered_groups == 12
+    assert async_4b_cfg.rollout_buffer.max_buffered_groups == 10
     assert async_4b_cfg.agentloop.max_actor_accept_staleness == 3
 
-    assert async_27b_cfg.runner.synchronous is False
-    assert async_27b_cfg.runner.async_mode is True
+    assert async_48gpu_cfg.rollout_buffer.max_inflight_groups == 54
+    assert async_48gpu_cfg.rollout_buffer.max_buffered_groups == 86
+    assert (
+        async_48gpu_cfg.env.rpent.libero.sampling_episodes
+        + async_48gpu_cfg.env.rpent.robotwin.sampling_episodes
+        == async_48gpu_cfg.data.sampling_batch_size * async_48gpu_cfg.algorithm.group_size
+    )
+
     assert async_27b_cfg.rollout.tensor_parallel_size == 2
     assert async_27b_cfg.actor.model.tensor_model_parallel_size == 4
     assert async_27b_cfg.actor.model.context_parallel_size == 2
     assert async_27b_cfg.data.rollout_batch_size == 32
     assert async_27b_cfg.algorithm.group_size == 4
     assert async_27b_cfg.rollout_buffer.max_inflight_groups == 36
+    assert async_27b_cfg.rollout_buffer.max_buffered_groups == 68
     assert async_27b_cfg.cluster.component_placement.agentloop == "0-17"
     assert str(async_27b_cfg.agentloop.env_vars.RLINF_TIMEOUT) == "28800"
-    assert list(async_27b_cfg.algorithm.loss_scales) == []
-    assert async_27b_cfg.algorithm.use_valid_token_scale is True
-    assert async_27b_cfg.actor.multimodal.prefetch_batches == 2
-    assert async_27b_cfg.actor.multimodal.cleanup_after_step is True
     assert len(mixed_simulators(async_27b_cfg)) == 5
+    assert len(mixed_simulators(async_27b_6env_cfg)) == 6
+    assert async_27b_6env_cfg.rollout_buffer.max_inflight_groups == 40
+    assert async_27b_6env_cfg.rollout_buffer.max_buffered_groups == 72
 
     # Verify optional RDMA env vars are cleanly omitted when unset and forwarded when set
     import importlib.util
@@ -1598,7 +1631,7 @@ def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
         worker.cfg = OmegaConf.create(
             {
                 "runner": {"synchronous": synchronous, "async_mode": not synchronous},
-                "agentloop": {"max_infra_retries": 1},
+                "agentloop": {"max_infra_retries": 1, "infra_retry_backoff_s": 0.0},
             }
         )
         warnings: list[str] = []
@@ -1908,3 +1941,150 @@ def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None
     with mgr.ensure_onloaded_and_then_offload():
         pass
     assert calls == ["wg:{'offload_grad': True, 'offload_weight': True}", "opt"]
+
+
+def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monkeypatch) -> None:
+    """Trajectory-Mean GRPO gives identical weight to short 1-chain and compacted 3-chain trajectories."""
+    import torch
+
+    from rlinf.algorithms.loss_scales import (
+        agent_scale,
+        group_scale,
+        restore_source_dp_normalization,
+        turn_scale,
+    )
+
+    masks = [
+        torch.ones(10, dtype=torch.bool),
+        torch.ones(5, dtype=torch.bool),
+        torch.ones(15, dtype=torch.bool),
+        torch.ones(10, dtype=torch.bool),
+    ]
+    batch = {
+        "idx_to_traj": [0, 1, 1, 1],
+        "extra:idx_to_sub_traj": torch.tensor([0, 0, 0, 0]),
+        "extra:source_dp": torch.tensor([0, 1, 1, 1]),
+        "response_mask": masks,
+        "advantages": [
+            torch.full((10,), 1.0),
+            torch.full((5,), -1.0),
+            torch.full((15,), -1.0),
+            torch.full((10,), -1.0),
+        ],
+        "loss_scales": [m.float() for m in masks],
+    }
+    ctx = {
+        "folding_scale": [],
+        "actor_global_batch_size": 4.0,
+        "data_parallel_world_size": 2,
+    }
+    batch = group_scale(ctx, batch)
+    batch = agent_scale(ctx, batch)
+    batch = turn_scale(ctx, batch)
+
+    def _fake_all_reduce(tensor, group=None):
+        tensor.copy_(torch.tensor([3, 7], dtype=tensor.dtype, device=tensor.device))
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+    restore_source_dp_normalization(batch, ctx, dp_group=None, device="cpu")
+
+    row_losses = []
+    for adv, ls, m in zip(batch["advantages"], batch["loss_scales"], masks):
+        row_losses.append((-(adv * ls)[m]).mean().item())
+    traj0_total = row_losses[0]
+    traj1_total = sum(row_losses[1:])
+    assert abs(traj0_total + traj1_total) < 1e-6, f"Imbalanced: {traj0_total} vs {traj1_total}"
+    assert abs(row_losses[2] / row_losses[1] - 3.0) < 1e-6
+    assert abs(row_losses[3] / row_losses[1] - 2.0) < 1e-6
+
+
+def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch) -> None:
+    """Layer 3: run_one_query retries with exponential backoff and discards group cleanly in async mode."""
+    import asyncio
+
+    from rlinf.agents.rpent import agent_loop as rpent_al
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker, RPentEpisodeError
+    from rlinf.data.schema.reasoning_results import DiscardedGroup
+    from rlinf.workers.agent.agent_loop import GroupDiscarded
+
+    assert issubclass(RPentEpisodeError, GroupDiscarded)
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(rpent_al.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(rpent_al.random, "uniform", lambda a, b: 1.0)
+
+    async def _run() -> None:
+        worker = object.__new__(RPentAgentLoopWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "runner": {"synchronous": False, "async_mode": True},
+                "agentloop": {
+                    "max_infra_retries": 2,
+                    "infra_retry_backoff_s": 5.0,
+                },
+                "rollout": {"replica_affinity": False},
+            }
+        )
+        worker._rollout_num_instances = 1
+        worker.session_server_client = None
+        worker.log_warning = lambda msg: None
+
+        calls = 0
+
+        async def _flaky_episode(task):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RPentEpisodeError("HTTP 503 GPU OOM", kind="env_setup")
+            return SimpleNamespace(extra_fields={})
+
+        worker._run_episode = _flaky_episode
+        res = await worker.run_one_query([1], [json.dumps({"environment": "robotwin"})])
+        assert calls == 3
+        assert sleeps == [5.0, 10.0]
+        assert res.extra_fields["infra_retries"] == 2
+        assert len(res.extra_fields["infra_retry_errors"]) == 2
+
+        sleeps.clear()
+        sibling_cancelled = asyncio.Event()
+
+        async def _always_oom(prompt_ids, answer):
+            if getattr(_always_oom, "first", True):
+                _always_oom.first = False
+                raise RPentEpisodeError("exhausted GPU OOM", kind="env_setup")
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                sibling_cancelled.set()
+                raise
+
+        worker.run_one_query = _always_oom
+        emitted: list[object] = []
+
+        class _FakeChan:
+            def put(self, item, async_op=True):
+                async def _wait():
+                    emitted.append(item)
+
+                return SimpleNamespace(async_wait=_wait)
+
+        await worker.run_agentloop_rollout_group(
+            input_ids=[1, 2],
+            answer=json.dumps({"environment": "robotwin"}),
+            group_size=2,
+            output_channel=_FakeChan(),
+            group_id=42,
+            task_name="robotwin",
+        )
+        assert sibling_cancelled.is_set()
+        assert len(emitted) == 1
+        assert isinstance(emitted[0], DiscardedGroup)
+        assert emitted[0].group_id == 42
+        assert "rpent_env_setup" in emitted[0].reason
+
+    asyncio.run(_run())

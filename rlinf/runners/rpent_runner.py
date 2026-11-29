@@ -260,155 +260,141 @@ class RPentGRPORunner(AgentRunner):
         if candidate_id != expected:
             raise ValueError(f"Expected {expected} candidates, got {candidate_id}")
 
-    def _run_oversampled_rollout(self) -> dict[str, float]:
-        """Run oversampled candidate cohort, select complete groups, cancel stragglers."""
-        cohort_id = self._cohort_id
-        assert cohort_id is not None
-        group_size = int(self.cfg.algorithm.group_size)
-        expected_candidates = self._sampling_batch_size() * group_size
-        target_groups = int(self.cfg.data.rollout_batch_size)
+    def _select_cohort_candidates(
+        self,
+        cohort_id: str,
+        *,
+        group_size: int,
+        target_groups: int,
+    ) -> tuple[list[int], list[int], list[Handle]]:
+        """Stream candidate completions until per-env quotas and target_groups are met."""
         remaining_quota = (
             {name: spec.rollout_groups for name, spec in self.simulators.items()}
             if self.simulators
             else None
         )
-
-        handle = self.agent_loop.run_agentloop_rollout(
-            input_channel=self.dataloader_channel,
-            output_channel=self.candidate_channel,
-        )
-
         complete: dict[int, dict[str, Any]] = {}
         selected_groups: list[int] = []
         selected_ids: list[int] = []
         closed_envs: set[str] = set()
         early_cancel_handles: list[Handle] = []
-        selection_error: BaseException | None = None
-        started = time.time()
+
+        while len(selected_groups) < target_groups:
+            event = self.candidate_channel.get()
+            if event["cohort_id"] != cohort_id:
+                raise RuntimeError(
+                    f"Expected cohort {cohort_id}, got {event['cohort_id']}"
+                )
+            if event["status"] == "error":
+                raise RuntimeError(
+                    f"Candidate {event['candidate_id']} failed: {event['error']}"
+                )
+            cid = int(event["candidate_id"])
+            complete[cid] = event
+            gid = cid // group_size
+            members = range(gid * group_size, (gid + 1) * group_size)
+            if not all(m in complete for m in members) or gid in selected_groups:
+                continue
+            env: str | None = None
+            if remaining_quota is not None:
+                env = self._group_envs[gid]
+                if remaining_quota.get(env, 0) <= 0:
+                    continue
+                remaining_quota[env] -= 1
+            selected_groups.append(gid)
+            selected_ids.extend(members)
+            if (
+                remaining_quota is not None
+                and env is not None
+                and remaining_quota[env] == 0
+                and env not in closed_envs
+                and len(selected_groups) < target_groups
+            ):
+                closed_envs.add(env)
+                selected_set = set(selected_groups)
+                drop_ids = [
+                    g * group_size + m
+                    for g, e in self._group_envs.items()
+                    if e == env and g not in selected_set
+                    for m in range(group_size)
+                ]
+                if drop_ids:
+                    logger.info(
+                        "RPent simulator '%s' met quota (%d groups); "
+                        "cancelling %d unselected straggler candidates early",
+                        env,
+                        self.simulators[env].rollout_groups,
+                        len(drop_ids),
+                    )
+                    early_cancel_handles.append(
+                        self.agent_loop.cancel_candidate_ids(cohort_id, drop_ids)
+                    )
+        return selected_groups, selected_ids, early_cancel_handles
+
+    def _cancel_and_fence_cohort(
+        self,
+        cohort_id: str,
+        *,
+        selected_ids: list[int],
+        early_cancel_handles: list[Handle],
+        rollout_handle: Handle,
+        selection_error: BaseException | None,
+    ) -> tuple[list[dict[str, Any]], BaseException | None]:
+        """Cancel unselected candidates, fence SGLang + simulator pools, and drain events."""
+        import httpx
 
         try:
-            while len(selected_groups) < target_groups:
-                event = self.candidate_channel.get()
-                if event["cohort_id"] != cohort_id:
-                    raise RuntimeError(
-                        f"Expected cohort {cohort_id}, got {event['cohort_id']}"
-                    )
-                if event["status"] == "error":
-                    raise RuntimeError(
-                        f"Candidate {event['candidate_id']} failed: {event['error']}"
-                    )
-                cid = int(event["candidate_id"])
-                complete[cid] = event
-                gid = cid // group_size
-                members = range(gid * group_size, (gid + 1) * group_size)
-                if not all(m in complete for m in members):
-                    continue
-                if gid in selected_groups:
-                    continue
-                env: str | None = None
-                if remaining_quota is not None:
-                    env = self._group_envs[gid]
-                    if remaining_quota.get(env, 0) <= 0:
-                        continue
-                    remaining_quota[env] -= 1
-                selected_groups.append(gid)
-                selected_ids.extend(members)
-                if (
-                    remaining_quota is not None
-                    and env is not None
-                    and remaining_quota[env] == 0
-                    and env not in closed_envs
-                    and len(selected_groups) < target_groups
-                ):
-                    closed_envs.add(env)
-                    selected_set = set(selected_groups)
-                    drop_ids = [
-                        g * group_size + m
-                        for g, e in self._group_envs.items()
-                        if e == env and g not in selected_set
-                        for m in range(group_size)
-                    ]
-                    if drop_ids:
-                        logger.info(
-                            "RPent simulator '%s' met quota (%d groups); "
-                            "cancelling %d unselected straggler candidates early",
-                            env,
-                            self.simulators[env].rollout_groups,
-                            len(drop_ids),
-                        )
-                        early_cancel_handles.append(
-                            self.agent_loop.cancel_candidate_ids(cohort_id, drop_ids)
-                        )
+            self.rollout.finish_generation_cohort(cohort_id).wait()
         except BaseException as exc:
-            selection_error = exc
+            selection_error = selection_error or exc
+        for early in early_cancel_handles:
+            try:
+                early.wait()
+            except BaseException as exc:
+                selection_error = selection_error or exc
+        cancel_handle = self.agent_loop.cancel_rollout_candidates(
+            cohort_id, selected_ids
+        )
+        try:
+            cleanup = cancel_handle.wait()
         finally:
-            try:
-                self.rollout.finish_generation_cohort(cohort_id).wait()
-            except BaseException as exc:
-                selection_error = selection_error or exc
-            for early in early_cancel_handles:
-                try:
-                    early.wait()
-                except BaseException as exc:
-                    selection_error = selection_error or exc
-            cancel_handle = self.agent_loop.cancel_rollout_candidates(
-                cohort_id, selected_ids
-            )
-            try:
-                cleanup = cancel_handle.wait()
-            finally:
-                handle.wait()
-            try:
-                self.rollout.finish_generation_cohort(cohort_id).wait()
-            except BaseException as exc:
-                selection_error = selection_error or exc
-            # Fence simulator pools so no disconnected/late open leaves leaked slots.
-            import httpx
+            rollout_handle.wait()
+        try:
+            self.rollout.finish_generation_cohort(cohort_id).wait()
+        except BaseException as exc:
+            selection_error = selection_error or exc
 
-            endpoints = (
-                [spec.endpoint for spec in self.simulators.values()]
-                if self.simulators
-                else (
-                    [str(self.cfg.tools.rpent.remote_toolkit_endpoint).rstrip("/")]
-                    if self.cfg.tools.rpent.get("remote_toolkit_endpoint")
-                    else []
+        for ep in self._sim_endpoints():
+            try:
+                httpx.post(
+                    f"{ep}/cohorts/{cohort_id}/close",
+                    json={},
+                    timeout=30.0,
+                    trust_env=False,
                 )
-            )
-            for ep in endpoints:
-                try:
-                    httpx.post(
-                        f"{ep}/cohorts/{cohort_id}/close",
-                        json={},
-                        timeout=30.0,
-                        trust_env=False,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed fencing simulator cohort %s on %s: %r",
-                        cohort_id,
-                        ep,
-                        exc,
-                    )
-            # Drain any late completion notices sent before closure.
-            while True:
-                try:
-                    self.candidate_channel.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+            except Exception as exc:
+                logger.warning(
+                    "Failed fencing simulator cohort %s on %s: %r",
+                    cohort_id,
+                    ep,
+                    exc,
+                )
+        while True:
+            try:
+                self.candidate_channel.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        return cleanup, selection_error
 
-        if selection_error is not None:
-            self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
-            raise selection_error
-
-        # Verify no infrastructure errors occurred in any candidate.
-        all_records = [rec for worker in cleanup for rec in worker["candidates"]]
-        errors = [rec for rec in all_records if rec["status"] == "error"]
-        if errors:
-            self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
-            raise RuntimeError(
-                f"Infrastructure failures cannot be masked by oversampling: {errors}"
-            )
-
+    def _collect_admitted_groups(
+        self,
+        cohort_id: str,
+        *,
+        selected_groups: list[int],
+        selected_ids: list[int],
+        group_size: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Admit selected trajectories into ``rollout_channel`` and gather raw metrics."""
         admissions = self.agent_loop.admit_rollout_candidates(
             cohort_id, self.selected_channel
         ).wait()
@@ -425,7 +411,7 @@ class RPentGRPORunner(AgentRunner):
             res = self.selected_channel.get()
             episodes[res.group_id] = res
 
-        group_summaries = []
+        group_summaries: list[dict[str, Any]] = []
         for gid in selected_groups:
             trajs = [episodes[gid * group_size + m] for m in range(group_size)]
             group_result = DynamicRolloutResult.from_trajectory_group(trajs, gid)
@@ -436,13 +422,68 @@ class RPentGRPORunner(AgentRunner):
             self.rollout_channel.put(group_result)
 
         raw_metrics = [m for worker in admissions for m in worker["metrics"]]
+        return group_summaries, raw_metrics
+
+    def _run_oversampled_rollout(self) -> dict[str, float]:
+        """Run oversampled candidate cohort, select complete groups, cancel stragglers."""
+        cohort_id = self._cohort_id
+        assert cohort_id is not None
+        group_size = int(self.cfg.algorithm.group_size)
+        expected_candidates = self._sampling_batch_size() * group_size
+        target_groups = int(self.cfg.data.rollout_batch_size)
+
+        handle = self.agent_loop.run_agentloop_rollout(
+            input_channel=self.dataloader_channel,
+            output_channel=self.candidate_channel,
+        )
+
+        selected_groups: list[int] = []
+        selected_ids: list[int] = []
+        early_cancel_handles: list[Handle] = []
+        selection_error: BaseException | None = None
+        started = time.time()
+
+        try:
+            selected_groups, selected_ids, early_cancel_handles = (
+                self._select_cohort_candidates(
+                    cohort_id, group_size=group_size, target_groups=target_groups
+                )
+            )
+        except BaseException as exc:
+            selection_error = exc
+        finally:
+            cleanup, selection_error = self._cancel_and_fence_cohort(
+                cohort_id,
+                selected_ids=selected_ids,
+                early_cancel_handles=early_cancel_handles,
+                rollout_handle=handle,
+                selection_error=selection_error,
+            )
+
+        if selection_error is not None:
+            self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
+            raise selection_error
+
+        all_records = [rec for worker in cleanup for rec in worker["candidates"]]
+        errors = [rec for rec in all_records if rec["status"] == "error"]
+        if errors:
+            self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
+            raise RuntimeError(
+                f"Infrastructure failures cannot be masked by oversampling: {errors}"
+            )
+
+        group_summaries, raw_metrics = self._collect_admitted_groups(
+            cohort_id,
+            selected_groups=selected_groups,
+            selected_ids=selected_ids,
+            group_size=group_size,
+        )
         agent_metrics = _aggregate_metrics(raw_metrics)
         agent_metrics["rpent/oversample_candidates"] = float(expected_candidates)
         agent_metrics["rpent/zero_variance_groups"] = float(
             sum(len(set(g["rewards"])) == 1 for g in group_summaries)
         )
 
-        # Persist compact per-step audit record.
         audit_dir = Path(self.cfg.runner.logger.log_path) / "sampling"
         audit_dir.mkdir(parents=True, exist_ok=True)
         audit = {

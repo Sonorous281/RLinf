@@ -2717,8 +2717,9 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
             raise ValueError(
                 "RPent configs cannot combine algorithm.loss_scales=['turn_level'] with "
                 "algorithm.use_valid_token_scale=True (causes double normalization under "
-                "compaction chains). Use loss_scales=[] with use_valid_token_scale=True "
-                "(DAPO token-mean GRPO)."
+                "compaction chains). Use Trajectory-Mean GRPO: "
+                "loss_scales=['group_level', 'agent_level', 'turn_level'] with "
+                "use_valid_token_scale=False."
             )
     if not cfg.runner.get("async_mode", False):
         return cfg
