@@ -1789,7 +1789,11 @@ def test_valid_token_scaling_preserves_unsplit_gradient(
     worker._setup_valid_token_scale(batch)
     dp_size, micro_batch_size = 4, 2
     worker.num_microbatches = len(input_ids) // dp_size // micro_batch_size
-    monkeypatch.setattr(parallel_state, "get_data_parallel_world_size", lambda: dp_size)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_data_parallel_world_size",
+        lambda with_context_parallel=False: dp_size,
+    )
     model = _TokenModel(role)
     for rank_rows in torch.chunk(torch.arange(len(input_ids)), dp_size):
         for rows in rank_rows.split(micro_batch_size):

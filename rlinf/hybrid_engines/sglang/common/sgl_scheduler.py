@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from dataclasses import fields
 from functools import wraps
 from importlib.metadata import version
 from typing import Any, Callable, Literal, Optional
@@ -27,6 +28,7 @@ except ImportError:
     # sglang 0.5.2/0.5.4 lack this symbol; these values are stable across versions.
     GPU_MEMORY_ALL_TYPES = ["weights", "kv_cache", "cuda_graph"]
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
 )
@@ -151,10 +153,22 @@ class Scheduler(_Scheduler):
     A Scheduler is a Task that manages the TP worker, and performs necessary weight synchronization with actor and weight offloading.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, server_args, *args, **kwargs):
+        self._rlinf_weight_version = None
+        self._rlinf_generated_tokens = 0
         # Must run before super().__init__, which builds the model.
         patch_glm4_moe_lite_shared_expert_tp1()
-        super().__init__(*args, **kwargs)
+        if server_args.device in ("cuda", "hip"):
+            from triton.runtime import driver
+
+            # Driver discovery must finish before model setup captures CUDA graphs.
+            _ = driver.active
+        super().__init__(server_args, *args, **kwargs)
+        self._parked_requests: dict | None = None
+        if not hasattr(self, "tp_rank"):
+            from sglang.srt.runtime_context import get_parallel
+
+            self.tp_rank = get_parallel().tp_rank
         # `TpModelWorkerClient` is used when ServerArgs.enable_overlap=True, and it has 'worker' attribute.
         # But in early SGLang version, `TpModelWorker` doesn't have 'worker' attribute.
         if not hasattr(self.tp_worker, "worker"):
@@ -165,6 +179,8 @@ class Scheduler(_Scheduler):
             (TaskMethodInput, self.run_task_method),
             (SyncHFWeightInput, self.sync_hf_weight),
             (AbortGenerationInput, self.abort_generation),
+            (ReleaseMemoryOccupationReqInput, self.release_memory_occupation),
+            (ResumeMemoryOccupationReqInput, self.resume_memory_occupation),
         ]
         if isinstance(self._request_dispatcher._mapping, dict):
             for _ty, _fn in _extra_req_mapping:
@@ -203,6 +219,92 @@ class Scheduler(_Scheduler):
             f"{free_gpu_memory=:.2f} GiB, {total_gpu_memory=:.2f} GiB"
         )
 
+    @staticmethod
+    def _park_multimodal_state(req) -> None:
+        """Keep parked multimodal tensors on CPU and prevent multi-retract M-RoPE growth."""
+        mm = getattr(req, "multimodal_inputs", None)
+        if mm is None:
+            return
+        mrope = getattr(mm, "mrope_positions", None)
+        if isinstance(mrope, torch.Tensor):
+            prompt_len = len(req.origin_input_ids)
+            if mrope.ndim >= 2 and mrope.shape[1] > prompt_len:
+                mrope = mrope[:, :prompt_len]
+            if mrope.is_cuda:
+                mrope = mrope.cpu()
+            mm.mrope_positions = mrope
+        for item in getattr(mm, "mm_items", None) or ():
+            for attr in ("feature", "precomputed_embeddings", "image_grid_thw"):
+                val = getattr(item, attr, None)
+                if isinstance(val, torch.Tensor) and val.is_cuda:
+                    setattr(item, attr, val.cpu())
+        for attr in ("vision_position_ids", "visible_frame_counts"):
+            val = getattr(mm, attr, None)
+            if isinstance(val, torch.Tensor) and val.is_cuda:
+                setattr(mm, attr, val.cpu())
+
+    def _clear_mm_embedding_cache(self) -> None:
+        if getattr(getattr(self, "model_config", None), "is_multimodal", False):
+            from sglang.srt.managers import mm_utils
+
+            if mm_utils.embedding_cache is not None:
+                mm_utils.embedding_cache.clear()
+
+    def _add_request_to_queue(self, req, is_retracted=False):
+        if self._parked_requests is not None:
+            self._park_multimodal_state(req)
+            self._parked_requests[req.rid] = req
+        elif is_retracted:
+            super()._add_request_to_queue(req, is_retracted=True)
+        else:
+            super()._add_request_to_queue(req)
+
+    def _park_requests(self) -> None:
+        """Park unfinished requests and acknowledge an idle engine before offload."""
+        from sglang.srt.managers.io_struct import PauseGenerationReqInput
+
+        if self._parked_requests is not None:
+            return
+        pre_chunked_req = getattr(self, "chunked_req", None)
+        self._parked_requests = {}
+        super().pause_generation(PauseGenerationReqInput(mode="retract"))
+        if self.enable_overlap:
+            while self.result_queue:
+                batch, result = self.result_queue.popleft()
+                self.process_batch_result(batch, result)
+        for req in self.waiting_queue:
+            if not req.finished():
+                self._parked_requests[req.rid] = req
+        for chunked in (self.chunked_req, pre_chunked_req):
+            if chunked is not None and not chunked.finished():
+                self._parked_requests[chunked.rid] = chunked
+        for req in self._parked_requests.values():
+            if not req.is_retracted or req.kv_allocated_len:
+                req.reset_for_retract()
+            req.req_pool_idx = None
+            if req.logprob_start_len >= len(req.origin_input_ids):
+                # Retained output logprobs must not be recomputed during re-prefill.
+                req.logprob_start_len = -1
+            self._park_multimodal_state(req)
+        self.waiting_queue.clear()
+        self.running_batch.filter_batch(keep_indices=[])
+        self.last_batch = self.cur_batch = self.chunked_req = None
+        self._chunked_req_scheduled_last_iter = False
+        self._clear_mm_embedding_cache()
+        self._rlinf_worker.torch_platform.synchronize()
+        if not self.flush_cache():
+            raise RuntimeError(
+                "Retraction left active GPU state; refusing memory offload."
+            )
+
+    def _restore_requests(self) -> None:
+        """Restore parked requests after weights, KV memory, and graphs are ready."""
+        if self._parked_requests is not None:
+            requests = list(self._parked_requests.values())
+            self._parked_requests = None
+            for req in requests:
+                self._add_request_to_queue(req, is_retracted=True)
+
     def resolve_memory_tags(self, recv_req):
         """Resolve a release/resume request's tags to a concrete set.
 
@@ -213,6 +315,12 @@ class Scheduler(_Scheduler):
         return set(recv_req.tags)
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+        if getattr(self, "_engine_paused", False):
+            if not self.is_fully_idle():
+                self._park_requests()
+            elif self._parked_requests is None:
+                self._parked_requests = {}
+                self._clear_mm_embedding_cache()
         requested_tags = self.resolve_memory_tags(recv_req)
         already_offloaded = {
             tag for tag in requested_tags if self.offloaded_tags.get(tag, False)
@@ -222,16 +330,19 @@ class Scheduler(_Scheduler):
             f"{sorted(already_offloaded)} already offloaded. "
             f"offload_state={self.offloaded_tags}"
         )
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        sync_draft = getattr(self, "_sync_draft_model", None)
+        if sync_draft is not None and "weights" in requested_tags:
             from sglang.srt.managers.scheduler_update_weights_mixin import (
                 _export_static_state,
             )
 
-            self._draft_static_state = _export_static_state(self._sync_draft_model)
+            self._draft_static_state = _export_static_state(sync_draft)
+        result = getattr(self, "weight_updater", super()).release_memory_occupation(
+            recv_req
+        )
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
-        result = super().release_memory_occupation(recv_req)
         return result
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
@@ -244,21 +355,26 @@ class Scheduler(_Scheduler):
             f"{sorted(not_offloaded)} are not offloaded (already onloaded). "
             f"offload_state={self.offloaded_tags}"
         )
+        result = getattr(self, "weight_updater", super()).resume_memory_occupation(
+            recv_req
+        )
         for tag in requested_tags:
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
-        result = super().resume_memory_occupation(recv_req)
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        sync_draft = getattr(self, "_sync_draft_model", None)
+        if sync_draft is not None and "weights" in requested_tags:
             from sglang.srt.managers.scheduler_update_weights_mixin import (
                 _import_static_state,
             )
 
-            _import_static_state(self._sync_draft_model, self._draft_static_state)
+            _import_static_state(sync_draft, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
             model.load_state_dict(self.cpu_state_dict)
 
+        if not any(self.offloaded_tags.values()):
+            self._restore_requests()
         return result
 
     @staticmethod
@@ -350,9 +466,6 @@ class Scheduler(_Scheduler):
         assert self.weight_reload == "sync", (
             "only sglang with 'sync' can run 'sync_hf_weight'"
         )
-        use_cudagraph = not self.cfg.rollout.enforce_eager
-        assert use_cudagraph, "use_cudagraph must be True now."
-
         # Under overlap scheduling an already-launched batch may still be on
         # the GPU when a pause leaves it unprocessed; wait before load_weights.
         Worker.torch_platform.synchronize()
@@ -438,7 +551,45 @@ class Scheduler(_Scheduler):
             if mm_utils.embedding_cache is not None:
                 mm_utils.embedding_cache.clear()
         self._handle_cache_after_sync(recv_req.pause_mode)
-        return SyncHFWeightOutput()
+        if recv_req.weight_version is not None:
+            self._rlinf_weight_version = recv_req.weight_version
+        return SyncHFWeightOutput(
+            weight_version=getattr(self, "_rlinf_weight_version", None)
+        )
+
+    def maybe_collect_customized_info(self, i, req, logits_output):
+        super().maybe_collect_customized_info(i, req, logits_output)
+        self._stamp_generated_weight_versions(req)
+
+    def init_batch_result_processor(self) -> None:
+        """Install the token-version hook on component-based SGLang schedulers."""
+        super().init_batch_result_processor()
+        processor = self.batch_result_processor
+        stamp_versions = self._stamp_generated_weight_versions
+
+        class VersionedBatchResultProcessor(type(processor)):
+            def _maybe_collect_customized_info(self, i, req, logits_output):
+                super()._maybe_collect_customized_info(i, req, logits_output)
+                stamp_versions(req)
+
+        self.batch_result_processor = VersionedBatchResultProcessor(
+            **{
+                field.name: getattr(processor, field.name)
+                for field in fields(processor)
+                if field.init
+            }
+        )
+
+    def _stamp_generated_weight_versions(self, req) -> None:
+        if self._rlinf_weight_version is not None:
+            if req.customized_info is None:
+                req.customized_info = {}
+            versions = req.customized_info.setdefault("rollout_weight_versions", [])
+            count = len(req.output_ids) - len(versions)
+            if count < 0:
+                raise RuntimeError("Generated token prefixes must survive retraction.")
+            versions.extend([self._rlinf_weight_version] * count)
+            self._rlinf_generated_tokens += count
 
     def _handle_cache_after_sync(self, pause_mode: Optional[str]):
         """Handle prefix tree / KV caches at the end of `sync_hf_weight`.
@@ -511,21 +662,21 @@ class Scheduler(_Scheduler):
         return TaskMethodOutput(method_name=obj.method_name, result=result)
 
     def abort_generation(self, recv_req: AbortGenerationInput):
-        # clear waiting reqs
-        waiting_reqs = []
-        # waiting_reqs.append(self.waiting_queue)
-        for req in self.waiting_queue:
-            req.to_abort = True
-
-        # abort every running req with no kvcache
-        running_reqs = []
-        running_reqs.append(self.running_batch.reqs)
-        for req in self.running_batch.reqs:
-            req.to_abort = True
-        res = AbortGenerationOutput(
-            waiting_reqs=waiting_reqs, running_reqs=running_reqs
+        """Cancel through the native scheduler and acknowledge only request IDs."""
+        waiting_ids = [req.rid for req in self.waiting_queue]
+        running = (
+            list(self.running_batch.reqs) if self.running_batch is not None else []
         )
-        return res
+        current = getattr(self, "cur_batch", None)
+        if current is not None and current is not self.running_batch:
+            running.extend(current.reqs)
+        running_ids = list(dict.fromkeys(req.rid for req in running))
+        # Native abort handles queued, chunked-prefill and running requests,
+        # including their KV/Mamba release and tokenizer notifications.
+        self.abort_request(AbortReq(abort_all=True))
+        # Req contains process-local locks in recent SGLang versions. Sending
+        # it through the scheduler's ZMQ response crashes the model server.
+        return AbortGenerationOutput(waiting_reqs=waiting_ids, running_reqs=running_ids)
 
     def init_rlinf_worker(
         self,
@@ -630,17 +781,32 @@ class Scheduler(_Scheduler):
             )
 
     def get_scheduler_running_state(self):
-        num_used = self.max_total_num_tokens - (
-            self.token_to_kv_pool_allocator.available_size()
-            + self.tree_cache.evictable_size()
-        )
+        capacity = self.max_total_num_tokens
+        get_pool_stats = getattr(self, "get_pool_stats", None)
+        observer = getattr(self, "pool_stats_observer", None)
+        if observer is not None:
+            stats = observer.get_pool_stats()
+            num_used = stats.full_num_used
+            if stats.full_capacity is not None:
+                capacity = stats.full_capacity
+            token_usage = stats.full_token_usage
+        elif get_pool_stats is not None:
+            # Hybrid caches account for full KV tokens and recurrent slots separately.
+            num_used = get_pool_stats().full_num_used
+            token_usage = num_used / capacity
+        else:
+            num_used = capacity - (
+                self.token_to_kv_pool_allocator.available_size()
+                + self.tree_cache.evictable_size()
+            )
+            token_usage = num_used / capacity
         num_running_reqs = len(self.running_batch.reqs)
         return {
             "num_running_reqs": num_running_reqs,
             "max_running_reqs": self.max_running_requests,
             "num_used_tokens": num_used,
-            "max_total_num_tokens": self.max_total_num_tokens,
-            "token_usage": num_used / self.max_total_num_tokens,
+            "max_total_num_tokens": capacity,
+            "token_usage": token_usage,
             "num_queue_reqs": len(self.waiting_queue),
         }
 

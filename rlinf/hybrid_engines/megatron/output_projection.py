@@ -71,7 +71,8 @@ class _ChunkedProjection:
             weight = self.weight
         hidden = input_.to(weight.dtype)
         group = self.tp_group
-        if group.size() > 1:
+        tp_enabled = group is not None and group.size() > 1
+        if tp_enabled:
             if self.sequence_parallel:
                 hidden = tensor_parallel.gather_from_sequence_parallel_region(
                     hidden, tensor_parallel_output_grad=True, group=group
@@ -84,7 +85,7 @@ class _ChunkedProjection:
             hidden.transpose(0, 1),
             weight,
             bias=self.bias,
-            tp_group=group if group.size() > 1 else None,
+            tp_group=group if tp_enabled else None,
             gradient_accumulation_fusion=self.gradient_accumulation_fusion,
             **scoring[1],
         )

@@ -1,0 +1,49 @@
+# 5-Env Synchronous GRPO overlay for Qwen3.5-4B (Harness v2).
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.5-4b-grpo-5env-v2
+  max_steps: 100
+
+algorithm:
+  group_size: 8
+
+data:
+  rollout_batch_size: 5
+  sampling_batch_size: 10
+
+env:
+  rpent: ${five_env_pools}
+
+five_env_pools:
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://127.0.0.1:28561}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/libero/train.jsonl
+    rollout_episodes: 8
+    sampling_episodes: 16
+  robotwin:
+    endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://127.0.0.1:28562}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robotwin/train.jsonl
+    rollout_episodes: 8
+    sampling_episodes: 16
+  robodojo:
+    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://127.0.0.1:28563}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robodojo/train.jsonl
+    rollout_episodes: 8
+    sampling_episodes: 16
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://127.0.0.1:28564}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robolab/train.jsonl
+    rollout_episodes: 8
+    sampling_episodes: 16
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://127.0.0.1:28565}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/metaworld/ml45-train.jsonl
+    rollout_episodes: 8
+    sampling_episodes: 16
+
+tools:
+  rpent:
+    sleep_sim_pools_during_training: true

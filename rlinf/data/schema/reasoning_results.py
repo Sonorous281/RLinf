@@ -980,6 +980,8 @@ class DynamicRolloutResult:
     ref_logprobs: Optional[TokenRows] = None
     prompt_lengths: list[int]
     response_lengths: list[int]
+    # In a folded conversation, tool observations between policy actions are masked.
+    response_mask: Optional[list[list[bool]]] = None
     is_end: list[bool]
     rewards: Optional[torch.Tensor | list[float]] = None
     advantages: Optional[TokenRows] = None
@@ -1031,14 +1033,17 @@ class DynamicRolloutResult:
             if self.version_start is not None and self.version_end is not None
             else None
         )
+        calls = (self.extra_fields_turn or {}).get("generate_calls")
         return GroupMetadata(
             group_id=self.group_id,
             task_name=self.task_name,
             rewards=rewards,
             earliest_version=min(versions) if versions else None,
             completion_version=max(versions) if versions else None,
-            num_gen_tokens=sum(self.response_lengths),
-            num_generate_calls=self.num_sequence,
+            num_gen_tokens=sum(map(sum, self.response_mask))
+            if self.response_mask is not None
+            else sum(self.response_lengths),
+            num_generate_calls=sum(calls) if calls is not None else self.num_sequence,
         )
 
     def to_actor_batch(self) -> DynamicActorBatch:
@@ -1062,6 +1067,18 @@ class DynamicRolloutResult:
                 for k, v in self.extra_fields_train.items()
             },
         }
+        if self.response_mask is not None:
+            for target, start, mask in zip(
+                batch["response_mask"],
+                self.prompt_lengths,
+                self.response_mask,
+                strict=True,
+            ):
+                if len(mask) != len(target) - start:
+                    raise ValueError(
+                        "Response mask length must match the response span"
+                    )
+                target[start:] = torch.as_tensor(mask, dtype=torch.bool)
         self._validate_image_rows()
         if _has_image_payload(self.multi_modal_inputs):
             batch["multi_modal_inputs"] = list(self.multi_modal_inputs)
@@ -1296,6 +1313,7 @@ class DynamicRolloutResult:
             for key in (
                 "response_mask",
                 "recomputed_logprobs",
+                "ref_logprobs",
                 "rollout_logprobs",
                 "ref_logprobs",
                 "advantages",
@@ -1315,6 +1333,7 @@ class DynamicRolloutResult:
             # Copy fixed token targets at each turn's disjoint action positions.
             for key in [
                 "recomputed_logprobs",
+                "ref_logprobs",
                 "rollout_logprobs",
                 "ref_logprobs",
                 "advantages",
@@ -1341,7 +1360,7 @@ class DynamicRolloutResult:
                     split_params["loss_scales"][idx].masked_fill(
                         ~split_params["response_mask"][idx], 0
                     )
-                    * (masked_count_all / masked_counts[i])
+                    * (masked_count_all / max(1, masked_counts[i]))
                     for i, idx in enumerate(idxes)
                 ]
                 split_params["loss_scales"][suffix] = torch.stack(value).sum(dim=0)
@@ -1389,6 +1408,51 @@ class DynamicRolloutResult:
             ]
 
         return packed_batch
+
+    @staticmethod
+    def from_trajectory_group(
+        trajectories: list["DynamicRolloutResult"], group_id: int
+    ) -> "DynamicRolloutResult":
+        """Join complete single-episode results in their group member order."""
+        if not trajectories or any(
+            result.group_size != 1
+            or not result.idx_to_traj
+            or set(result.idx_to_traj) != {0}
+            for result in trajectories
+        ):
+            raise ValueError("A query group requires complete single-episode results.")
+        merged = DynamicRolloutResult.merge_result_list(trajectories)
+        merged.group_size = len(trajectories)
+        merged.group_id = group_id
+        merged.idx_to_traj = [
+            member
+            for member, result in enumerate(trajectories)
+            for _ in result.idx_to_traj
+        ]
+        for name in ("extra_fields_turn", "extra_fields_traj"):
+            first = getattr(trajectories[0], name)
+            if first is not None:
+                setattr(
+                    merged,
+                    name,
+                    {
+                        key: [
+                            value
+                            for result in trajectories
+                            for value in getattr(result, name)[key]
+                        ]
+                        for key in first
+                    },
+                )
+        merged.extra_fields_group = {
+            "sampling_group": [
+                {
+                    "group_id": group_id,
+                    "candidate_ids": [result.group_id for result in trajectories],
+                }
+            ]
+        }
+        return merged
 
     @staticmethod
     def _merge_version_fields(
@@ -1453,9 +1517,30 @@ class DynamicRolloutResult:
             ),
         )
 
+        for result in rollout_results:
+            result._validate_image_rows()
         carry_payloads = any(
             _has_image_payload(res.multi_modal_inputs) for res in rollout_results
         )
+        if any(res.response_mask is not None for res in rollout_results):
+            merged_result.response_mask = [
+                mask
+                for res in rollout_results
+                for mask in (
+                    res.response_mask
+                    if res.response_mask is not None
+                    else [[True] * n for n in res.response_lengths]
+                )
+            ]
+        if all(res.extra_fields_turn is not None for res in rollout_results):
+            merged_result.extra_fields_turn = {
+                key: [
+                    row for res in rollout_results for row in res.extra_fields_turn[key]
+                ]
+                for key in set.intersection(
+                    *(set(res.extra_fields_turn) for res in rollout_results)
+                )
+            }
         for res in rollout_results:
             # Merge required list fields (size: num_sequence)
             merged_result.idx_to_traj.extend(res.idx_to_traj)
@@ -1600,6 +1685,15 @@ class DynamicRolloutResult:
                 ref_logprobs=split_ref_logprobs,
                 prompt_lengths=split_prompt_lengths,
                 response_lengths=split_response_lengths,
+                response_mask=rollout_result.response_mask[start_idx:end_idx]
+                if rollout_result.response_mask is not None
+                else None,
+                extra_fields_turn={
+                    key: rows[start_idx:end_idx]
+                    for key, rows in rollout_result.extra_fields_turn.items()
+                }
+                if rollout_result.extra_fields_turn is not None
+                else None,
                 is_end=split_is_end,
                 rewards=split_rewards,
                 version_start=split_version_start,

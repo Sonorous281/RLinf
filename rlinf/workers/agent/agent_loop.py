@@ -23,7 +23,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 if TYPE_CHECKING:
     import torch
@@ -43,6 +43,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.session_server_client import (
@@ -70,6 +71,7 @@ class AgentLoopOutput:
     response_mask: Optional[list[int]] = None
     """Log probabilities for the response tokens."""
     response_logprobs: Optional[list[float]] = None
+    response_weight_versions: Optional[list[int]] = None
     """Number of chat turns, including user, assistant, tool."""
     num_turns: int = 0
     """Whether the sequence ends."""
@@ -253,6 +255,9 @@ class AgentLoopWorker(Worker):
     Subclasses must implement the run_one_query method.
     """
 
+    rollout_request_key = DEFAULT_KEY
+    _generation_cohort_id: Optional[str] = None
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -260,6 +265,14 @@ class AgentLoopWorker(Worker):
     ):
         super().__init__()
         self.cfg = cfg
+        self._rollout_num_instances = placement.rollout_num_model_instances
+        if cfg.rollout.get("replica_affinity", False):
+            self.rollout_request_key = (
+                self._rank % placement.rollout_num_model_instances
+            )
+        self._traj_rollout_key: contextvars.ContextVar[Optional[int]] = (
+            contextvars.ContextVar("rlinf_traj_rollout_key", default=None)
+        )
         self.print_outputs = cfg.agentloop.print_outputs
         if cfg.runner.task_type == "reasoning_eval":
             self.return_logprobs = False
@@ -408,38 +421,52 @@ class AgentLoopWorker(Worker):
                     "Aligned image inputs are not supported with the session server transport."
                 )
             binding = self._session_binding.get()
-            assert binding is not None, (
-                "the session server transport is active but no session is "
-                "bound to this task; the group runner binds one per "
-                "trajectory"
-            )
+            assert binding is not None
             return await self._generate_on_session(binding, prompt_ids, sampling_params)
-        return await self._generate_on_channel(
-            prompt_ids, sampling_params, **multimodal
-        )
+        request: dict[str, Any] = {
+            "prompt_ids": prompt_ids,
+            "sampling_params": sampling_params,
+            **multimodal,
+        }
+        return await self._generate_on_channel(request, rollout_name)
 
     async def _generate_on_channel(
-        self,
-        prompt_ids: list[int],
-        sampling_params: Optional[dict],
-        **multimodal: Any,
+        self, request: dict[str, Any], rollout_name: Optional[str] = None
     ):
         channel_key = uuid4().hex
-        await self.generate_input_channel.put(
-            {
-                "channel_key": channel_key,
-                "prompt_ids": prompt_ids,
-                "sampling_params": sampling_params,
-                **multimodal,
-            },
-            async_op=True,
-        ).async_wait()
-        result = await self.generate_output_channel.get(
-            channel_key, async_op=True
-        ).async_wait()
+        request["channel_key"] = channel_key
+        if rollout_name is None:
+            input_channel = self.generate_input_channel
+            traj_key_var = getattr(self, "_traj_rollout_key", None)
+            traj_key = traj_key_var.get() if traj_key_var is not None else None
+            request_key = (
+                traj_key if traj_key is not None else self.rollout_request_key
+            )
+        else:
+            input_channel = self.solid_generate_input_channels[rollout_name]
+            request_key = DEFAULT_KEY
+        oversampling = self._generation_cohort_id is not None
+        if oversampling:
+            request["cohort_id"] = self._generation_cohort_id
+
+        async def _exchange():
+            await input_channel.put(
+                request, key=request_key, async_op=True
+            ).async_wait()
+            return await self.generate_output_channel.get(
+                channel_key, async_op=True
+            ).async_wait()
+
+        if oversampling:
+            pending = asyncio.create_task(_exchange())
+            try:
+                result = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await pending
+                raise
+        else:
+            result = await _exchange()
         if isinstance(result, dict) and "error" in result:
-            # The rollout side failed to generate and reported back via the
-            # channel; fail loudly instead of continuing.
             raise RuntimeError(f"Rollout generate request failed: {result['error']}")
         return result
 
@@ -950,13 +977,28 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             return await self._run_session_server_group(
                 input_ids, answer, group_size, group_id, task_name
             )
-        rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
-        # grpo group_size
-        for _ in range(group_size):
-            task = asyncio.create_task(
-                self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-            )
-            rollout_tasks.append(task)
+        use_traj_affinity = (
+            OmegaConf.select(self.cfg, "rollout.replica_affinity", default=False)
+            and group_id is not None
+            and self._rollout_num_instances > 1
+        )
+
+        async def _run_traj(traj_idx: int) -> MultiAgentLoopOutput:
+            token = None
+            if use_traj_affinity:
+                target_key = (
+                    group_id * group_size + traj_idx
+                ) % self._rollout_num_instances
+                token = self._traj_rollout_key.set(target_key)
+            try:
+                return await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+            finally:
+                if token is not None:
+                    self._traj_rollout_key.reset(token)
+
+        rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = [
+            asyncio.create_task(_run_traj(traj_idx)) for traj_idx in range(group_size)
+        ]
 
         try:
             task_results = await asyncio.gather(*rollout_tasks)
@@ -1323,7 +1365,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     extra_fields_traj[k].append(v)
         return extra_fields_turn, extra_fields_traj, None, {}
 
-    def post_process_metric(self, agent_metrics_list: list[dict]):
+    def post_process_metric(
+        self, agent_metrics_list: list[dict], *, gather_workers: bool = True
+    ):
         """Merge per-query metrics, including weighted stats across workers.
 
         Args:
@@ -1332,7 +1376,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             Aggregated metric dictionary on rank 0, or empty dict on no data.
         """
-        if self._world_size > 1:
+        if not gather_workers and self._rank != 0:
+            return None
+        if gather_workers and self._world_size > 1:
             if self._rank == 0:
                 for i in range(1, self._world_size):
                     recv_list = self.recv(self._group_name, i)
@@ -1384,6 +1430,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         images = []
         is_end = []
         rewards = []
+        response_masks = []
         version_start = []
         version_end = []
 
@@ -1407,6 +1454,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 images.append(single_turn_output.multi_modal_inputs)
                 is_end.append(single_turn_output.is_end)
                 rewards.append(single_turn_output.reward_score)
+                response_masks.append(single_turn_output.response_mask)
                 version_start.append(single_turn_output.version_start)
                 version_end.append(single_turn_output.version_end)
 
@@ -1434,6 +1482,12 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             multi_modal_inputs=images if any(images) else None,
             is_end=is_end,
             rewards=rewards,
+            response_mask=[
+                [1] * length if mask is None else mask
+                for mask, length in zip(response_masks, response_lengths)
+            ]
+            if any(mask is not None for mask in response_masks)
+            else None,
             version_start=version_start,
             version_end=version_end,
             extra_fields_turn=extra_fields_turn,

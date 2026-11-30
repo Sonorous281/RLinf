@@ -31,7 +31,7 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
-from rlinf.algorithms.utils import kl_penalty
+from rlinf.algorithms.utils import apply_importance_sampling_correction, kl_penalty
 from rlinf.data.schema.actor_batch import (
     DynamicActorBatch,
 )
@@ -69,6 +69,7 @@ from rlinf.utils.utils import (
     configure_batch_sizes,
     cpu_dict,
     cpu_weight_swap,
+    masked_mean,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
@@ -104,8 +105,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         assert self.placement_mode in [
             PlacementMode.COLLOCATED,
             PlacementMode.DISAGGREGATED,
+            PlacementMode.HYBRID,
         ], (
-            "Multi-agent actor supports only collocated or disaggregated "
+            "Multi-agent actor supports collocated, disaggregated, and hybrid "
             f"placement, got {self.placement_mode}"
         )
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
@@ -304,7 +306,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             label_mask, _ = preprocess_ragged_seqs(
                 [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
             )
-            train_mtp = self.return_loss and self.trains_mtp
+            train_mtp = self.return_loss and getattr(self, "trains_mtp", False)
             mtp_mask = None
             if train_mtp:
                 response_rows = [
@@ -401,18 +403,29 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 if "ref_logprobs" in batch:
                     ref_logprobs = batch["ref_logprobs"]
 
-                if self.cfg.algorithm.get("importance_sampling_fix", False):
-                    assert False, (
-                        "importance_sampling_fix is not supported for dynamic rollout batch"
-                    )
-                    rollout_logprobs = batch["rollout_logprobs"]
-                    recomputed_logprobs = batch.get("recomputed_logprobs")
-                    advantages = advantages * torch.clamp(
-                        (recomputed_logprobs - rollout_logprobs).exp(),
-                        max=self.cfg.algorithm.importance_sampling_clip,
-                    )
-
                 mask = batch["response_mask"]
+                correction_metrics = {}
+                if self.cfg.algorithm.get("importance_sampling_fix", False):
+                    if "recomputed_logprobs" not in batch:
+                        raise ValueError("Importance sampling requires actor logprobs")
+                    clip = self.cfg.algorithm.importance_sampling_clip
+                    advantages, weights, log_ratio = (
+                        apply_importance_sampling_correction(
+                            advantages,
+                            old_logprobs.masked_fill(~mask, 0),
+                            batch["rollout_logprobs"].masked_fill(~mask, 0),
+                            clip,
+                        )
+                    )
+                    correction_metrics = {
+                        "actor/recomputed_logprob_abs_diff": masked_mean(
+                            log_ratio.abs(), mask
+                        ),
+                        "actor/importance_sampling_weight": masked_mean(weights, mask),
+                        "actor/importance_sampling_clip_fraction": masked_mean(
+                            (weights > clip).float(), mask
+                        ),
+                    }
 
                 loss, metrics_data = policy_loss(
                     task_type=self.cfg.runner.task_type,
@@ -441,7 +454,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
                     kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
@@ -469,8 +482,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 if self.cfg.algorithm.use_valid_token_scale:
                     loss_scale = (
                         mask.sum()
-                        / self.global_valid_token
-                        * parallel_state.get_data_parallel_world_size()
+                        / self.global_valid_token.clamp_min(1)
+                        * parallel_state.get_data_parallel_world_size(
+                            with_context_parallel=True
+                        )
                         * self.num_microbatches
                     )
                     loss *= loss_scale.item()
@@ -478,6 +493,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 # add to log
                 metrics_data.update(
                     {
+                        **correction_metrics,
                         "actor/final_loss": loss.detach(),
                         "actor/entropy_loss": entropy_loss.detach(),
                         "actor/kl_loss": kl_loss.detach(),
@@ -573,6 +589,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             rollout_metrics.update(staleness_metrics)
 
         # pack traj
+        dp_world_size = parallel_state.get_data_parallel_world_size()
         scale_context = {
             "folding_scale": [],
             "enable_scale_of_group": False,
@@ -581,7 +598,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 * self.cfg.algorithm.get("group_size", 1)
                 / self.cfg.algorithm.n_minibatches
             ),
-            "data_parallel_world_size": parallel_state.get_data_parallel_world_size(),
+            "data_parallel_world_size": dp_world_size,
+            "uneven_dp_groups": self.cfg.data.rollout_batch_size % dp_world_size != 0,
         }
         for loss_scale_fn in self.loss_scale_fns:
             batch = loss_scale_fn(scale_context, batch)
@@ -708,8 +726,35 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             turn_rewards = [0.0] * num_trajectories
             turn_counts = [0] * num_trajectories
             token_weighted_version_start_sums = [0] * num_trajectories
+            versions = (rollout_result.extra_fields_turn or {}).get(
+                "rollout_weight_versions"
+            )
+            calls = (rollout_result.extra_fields_turn or {}).get("generate_calls")
+            sampled_sums = [0] * num_trajectories if versions is not None else None
             for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
                 turn_tokens = rollout_result.response_lengths[turn_index]
+                if rollout_result.response_mask is not None:
+                    turn_tokens = sum(rollout_result.response_mask[turn_index])
+                if sampled_sums is not None:
+                    sampled = versions[turn_index]
+                    if (
+                        rollout_result.response_mask is not None
+                        and len(sampled) == rollout_result.response_lengths[turn_index]
+                    ):
+                        sampled = [
+                            version
+                            for version, valid in zip(
+                                sampled,
+                                rollout_result.response_mask[turn_index],
+                                strict=True,
+                            )
+                            if valid
+                        ]
+                    if len(sampled) != turn_tokens:
+                        raise ValueError(
+                            "One sampled policy version is required per response token"
+                        )
+                    sampled_sums[traj_index] += sum(sampled)
                 version_start = rollout_result.version_start[turn_index]
                 version_end = rollout_result.version_end[turn_index]
                 earliest_versions[traj_index] = (
@@ -723,7 +768,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     else max(completion_versions[traj_index], version_end)
                 )
                 generated_tokens[traj_index] += turn_tokens
-                call_counts[traj_index] += 1
+                call_counts[traj_index] += calls[turn_index] if calls is not None else 1
                 cross_version_calls[traj_index] += int(version_start != version_end)
                 turn_rewards[traj_index] += rollout_result.rewards[turn_index]
                 turn_counts[traj_index] += 1
@@ -741,6 +786,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         cross_version_calls=cross_version_calls[traj_index],
                         reward=turn_rewards[traj_index]
                         / max(turn_counts[traj_index], 1),
+                        sampled_token_version_sum=sampled_sums[traj_index]
+                        if sampled_sums is not None
+                        else None,
                         token_weighted_version_start_sum=(
                             token_weighted_version_start_sums[traj_index]
                         ),
