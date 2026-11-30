@@ -2147,13 +2147,25 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert cfg.algorithm.use_valid_token_scale is False
     assert cfg.algorithm.down_sampling.do_down_sampling is True
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
-    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 12288
+    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 10240
     assert int(cfg.agentloop.max_actor_accept_staleness) == 4
+    assert int(cfg.agentloop.max_scored_tokens) == 32768
+    assert int(cfg.agentloop.history_compaction.keep_messages) == 6
+    assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
+    assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2
     assert int(cfg.rollout_buffer.max_inflight_groups) == 138
     assert int(cfg.rollout_buffer.max_buffered_groups) == 266
     assert int(cfg.rollout_buffer.max_dropped_groups_per_step) == 1280
+    assert float(cfg.rollout.gpu_memory_utilization) == pytest.approx(0.80)
     assert int(cfg.rollout.max_running_requests) == 48
     assert int(cfg.rollout.cuda_graph_max_bs) == 48
+    assert cfg.rollout.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:False"
+    assert cfg.rollout.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:False"
+    assert cfg.actor.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:True"
+    assert cfg.actor.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:True"
+    assert cfg.actor.optim.optimizer_cpu_offload is True
+    assert float(cfg.actor.optim.optimizer_offload_fraction) == pytest.approx(1.0)
+    assert cfg.actor.optim.use_precision_aware_optimizer is True
 
     sims = mixed_simulators(cfg)
     assert list(sims.keys()) == ["libero", "metaworld", "robotwin", "maniskill"]
