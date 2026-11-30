@@ -110,6 +110,7 @@ tools:
 rollout:
   gpu_memory_utilization: 0.85
   pause_mode: retract
+  enforce_eager: false
   model:
     model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
   sglang:

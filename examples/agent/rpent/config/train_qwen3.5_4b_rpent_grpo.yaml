@@ -156,7 +156,7 @@ rollout:
     model_path: ${oc.env:RPENT_MODEL_PATH,/path/to/models/Qwen3.5-4B-SFT}
     model_type: qwen3_5
     precision: bf16
-  enforce_eager: true
+  enforce_eager: false
   distributed_executor_backend: mp
   disable_log_stats: false
   detokenize: false

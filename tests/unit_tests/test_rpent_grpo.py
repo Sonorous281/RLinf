@@ -2088,3 +2088,26 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch
         assert "rpent_env_setup" in emitted[0].reason
 
     asyncio.run(_run())
+
+
+def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
+    """Every Harness v2 RLinf config must enable SGLang CUDA graphs and 10K step budgets."""
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    cfg_dir = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "agent"
+        / "rpent"
+        / "config"
+    )
+    yaml_files = sorted(cfg_dir.glob("*.yaml"))
+    assert len(yaml_files) >= 7
+    with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
+        for path in yaml_files:
+            cfg = compose(config_name=path.stem)
+            assert cfg.rollout.enforce_eager is False, f"{path.name}: enforce_eager must be False"
+            assert int(cfg.rollout.cuda_graph_max_bs) >= 4, f"{path.name}: cuda_graph_max_bs too small"
+            assert int(cfg.tools.rpent.max_episode_steps) == 10000, f"{path.name}: max_episode_steps != 10000"
