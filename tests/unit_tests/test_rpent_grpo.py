@@ -2111,3 +2111,107 @@ def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
             assert cfg.rollout.enforce_eager is False, f"{path.name}: enforce_eager must be False"
             assert int(cfg.rollout.cuda_graph_max_bs) >= 4, f"{path.name}: cuda_graph_max_bs too small"
             assert int(cfg.tools.rpent.max_episode_steps) == 10000, f"{path.name}: max_episode_steps != 10000"
+            assert int(cfg.algorithm.sampling_params.max_new_tokens) <= 12288, (
+                f"{path.name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
+            )
+
+
+def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -> None:
+    """Async mode permits zero per-task floor (maniskill=0) and 88-GPU config resolves cleanly."""
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+    from torch.utils.data import ConcatDataset, Dataset
+
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
+
+    cfg_dir = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "agent"
+        / "rpent"
+        / "config"
+    )
+    with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
+        cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_4env_88gpu")
+
+    assert int(cfg.cluster.num_nodes) == 8
+    assert int(cfg.data.rollout_batch_size) == 128
+    assert int(cfg.algorithm.group_size) == 8
+    assert int(cfg.algorithm.n_minibatches) == 2
+    assert cfg.algorithm.shuffle_rollout is True
+    assert cfg.algorithm.recompute_logprobs is False
+    assert cfg.algorithm.importance_sampling_fix is False
+    assert list(cfg.algorithm.loss_scales) == ["group_level", "agent_level", "turn_level"]
+    assert cfg.algorithm.use_valid_token_scale is False
+    assert cfg.algorithm.down_sampling.do_down_sampling is True
+    assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 12288
+    assert int(cfg.agentloop.max_actor_accept_staleness) == 4
+    assert int(cfg.rollout_buffer.max_inflight_groups) == 138
+    assert int(cfg.rollout_buffer.max_buffered_groups) == 266
+    assert int(cfg.rollout_buffer.max_dropped_groups_per_step) == 1280
+    assert int(cfg.rollout.max_running_requests) == 48
+    assert int(cfg.rollout.cuda_graph_max_bs) == 48
+
+    sims = mixed_simulators(cfg)
+    assert list(sims.keys()) == ["libero", "metaworld", "robotwin", "maniskill"]
+    assert {k: v.rollout_groups for k, v in sims.items()} == {
+        "libero": 32,
+        "metaworld": 32,
+        "robotwin": 12,
+        "maniskill": 0,
+    }
+    assert {k: v.sampling_groups for k, v in sims.items()} == {
+        "libero": 48,
+        "metaworld": 48,
+        "robotwin": 24,
+        "maniskill": 18,
+    }
+
+    # Sync mode must still reject rollout_episodes == 0
+    sync_cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False},
+            "algorithm": {"group_size": 8},
+            "data": {"rollout_batch_size": 4, "sampling_batch_size": 4},
+            "env": {
+                "rpent": {
+                    "libero": {
+                        "endpoint": "http://127.0.0.1:28561",
+                        "train_data_paths": "a.jsonl",
+                        "rollout_episodes": 32,
+                        "sampling_episodes": 32,
+                    },
+                    "maniskill": {
+                        "endpoint": "http://127.0.0.1:28567",
+                        "train_data_paths": "b.jsonl",
+                        "rollout_episodes": 0,
+                        "sampling_episodes": 8,
+                    },
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="positive multiple"):
+        mixed_simulators(sync_cfg)
+
+    # Verify RolloutBuffer saturates all 138 slots (including all 18 maniskill slots)
+    class _DummyDS(Dataset):
+        def __len__(self) -> int:
+            return 256
+
+        def __getitem__(self, idx: int) -> dict:
+            return {"idx": idx, "prompt": [1, 2], "answer": "{}"}
+
+    buf = RolloutBuffer(cfg, ConcatDataset([_DummyDS() for _ in range(4)]))
+    admitted: dict[str, int] = {}
+    for step in range(138):
+        task, reason = buf.select_next_task()
+        assert task is not None and reason is None
+        buf.issue_group(step, task)
+        admitted[task] = admitted.get(task, 0) + 1
+    assert admitted == {"libero": 48, "metaworld": 48, "robotwin": 24, "maniskill": 18}
+    next_task, block_reason = buf.select_next_task()
+    assert next_task is None and block_reason == "inflight_limit"

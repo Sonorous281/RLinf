@@ -1,0 +1,157 @@
+# 8-node (64x 80GB H100) Collocated Async GRPO + 3-node (24x 80GB H100) 4-Env Fleet
+# Total: 88x H100 GPUs
+#
+# Env fleet (24 GPUs across 3 env nodes, fronted by 4 SimPoolRouters):
+# - Per GPU: 1x SAM3 + 16x LIBERO + 16x MetaWorld + 8x RoboTwin + 6x ManiSkill = 46 envs/GPU
+# - Cluster total: 384 LIBERO (48g) + 384 MetaWorld (48g) + 192 RoboTwin (24g) + 144 ManiSkill (18g)
+#                  = 1,104 concurrent physical simulator slots (138 groups x 8)
+#
+# Batch & quota policy:
+# - rollout_batch_size = 128 groups, group_size = 8 => 1,024 trajectories/step
+# - n_minibatches = 2 (512 trajectories/minibatch; shuffle_rollout=true avoids task skew)
+# - Guaranteed per-env floor: 32 libero + 32 metaworld + 12 robotwin + 0 maniskill = 76 groups
+# - Remaining 52 groups: first-come-first-served (FCFS) across all 4 envs
+# - Trajectory-Mean GRPO + equal-reward down-sampling + max_buffered = max_inflight + bs (138 + 128 = 266)
+#
+# Parallelism & worker sizing (64 GPUs = 8 nodes x 8 H100):
+# - Rollout (SGLang): TP=2 (32 independent NVLink replicas, ~34.5 episodes/replica, CUDA Graph bs<=48)
+# - Actor (Megatron): TP=4, SP=true, CP=2, PP=1 (8 GPUs/replica inside 1 NVLink node, DP=8 even)
+# - AgentLoop: 64 async workers (0-63, 8/node, ~17.25 episodes/worker)
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - _self_
+
+cluster:
+  num_nodes: 8
+  component_placement:
+    actor: 0-63
+    rollout: 0-63
+    agentloop: 0-63
+    reward: 0-63
+
+runner:
+  synchronous: false
+  async_mode: true
+  experiment_name: rpent-qwen3.8-27b-async-grpo-4env-88gpu
+  max_epochs: 100
+  max_steps: 200
+  save_interval: 5
+  seq_length: 65536
+  max_tokens_per_mbs: 32768
+
+algorithm:
+  group_size: 8
+  n_minibatches: 2
+  shuffle_rollout: true
+  recompute_logprobs: false
+  importance_sampling_fix: false
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
+  down_sampling:
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
+  sampling_params:
+    max_new_tokens: 12288
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 138
+
+env:
+  rpent: ${four_env_88gpu_pools}
+
+four_env_88gpu_pools:
+  libero:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+    rollout_episodes: 256     # floor: 32 groups x 8 episodes
+    sampling_episodes: 384    # max inflight: 48 groups x 8 episodes (16/GPU x 24 GPUs)
+  metaworld:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 256     # floor: 32 groups x 8 episodes
+    sampling_episodes: 384    # max inflight: 48 groups x 8 episodes (16/GPU x 24 GPUs)
+  robotwin:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+    rollout_episodes: 96      # floor: 12 groups x 8 episodes
+    sampling_episodes: 192    # max inflight: 24 groups x 8 episodes (8/GPU x 24 GPUs)
+  maniskill:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 0       # floor: 0 groups (pure FCFS surplus up to 18 groups)
+    sampling_episodes: 144    # max inflight: 18 groups x 8 episodes (6/GPU x 24 GPUs)
+
+rollout_buffer:
+  max_inflight_groups: 138
+  max_buffered_groups: 266
+  max_dropped_groups_per_step: 1280
+  min_groups_per_task:
+    libero: 32
+    metaworld: 32
+    robotwin: 12
+    maniskill: 0
+  max_inflight_per_task:
+    libero: 48
+    metaworld: 48
+    robotwin: 24
+    maniskill: 18
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 4
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+
+tools:
+  rpent:
+    sleep_sim_pools_during_training: false
+
+rollout:
+  gpu_memory_utilization: 0.85
+  pause_mode: retract
+  enforce_eager: false
+  validate_weight_first_sync: true
+  model:
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+  sglang:
+    torch_compile_max_bs: 48
+    context_length: 65536
+  tensor_parallel_size: 2
+  max_running_requests: 48
+  cuda_graph_max_bs: 48
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+
+actor:
+  model:
+    tensor_model_parallel_size: 4
+    context_parallel_size: 2
+  lr_sched:
+    lr_decay_iters: 200
+  megatron:
+    ckpt_convertor:
+      model: Qwen3.5-27B
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"

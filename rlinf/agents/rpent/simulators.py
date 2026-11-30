@@ -80,9 +80,14 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
                     f"Specify env.rpent.{field_name} when {total_groups} groups do not split evenly"
                 )
             values = [groups * group_size] * len(settings)
-        if any(type(v) is not int or v <= 0 or v % group_size for v in values):
+        allow_zero = async_mode and field_name == "rollout_episodes"
+        if any(
+            type(v) is not int or (v < 0 if allow_zero else v <= 0) or v % group_size
+            for v in values
+        ):
+            qual = "non-negative" if allow_zero else "positive"
             raise ValueError(
-                f"Each env.rpent.{field_name} must be a positive multiple of group_size={group_size}"
+                f"Each env.rpent.{field_name} must be a {qual} multiple of group_size={group_size}"
             )
         if async_mode and field_name == "rollout_episodes":
             if sum(values) > total_groups * group_size:
