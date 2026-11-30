@@ -401,6 +401,7 @@ class MegatronModelManager:
                 "expert_model_parallel_size",
                 "context_parallel_size",
                 "gradient_accumulation_fusion",
+                "attention_backend",
                 "moe_aux_loss_coeff",
                 "moe_router_bias_update_rate",
             }
