@@ -490,7 +490,7 @@ class MegatronModelManager:
 
         # Get Megatron Model
         with _bridge_shared_embeddings():
-            model = self.provider.provide_distributed_model(ddp_config=ddp_config)
+            model = self._provide_bridge_model(ddp_config)
         if self.trains_mtp:
             _install_mtp_logits_processor(model)
 
@@ -510,6 +510,9 @@ class MegatronModelManager:
         lr_scheduler = get_optimizer_param_scheduler(optimizer)
 
         return model, optimizer, lr_scheduler
+
+    def _provide_bridge_model(self, ddp_config):
+        return self.provider.provide_distributed_model(ddp_config=ddp_config)
 
     def model_provider_func(self, pre_process, post_process, config=None, **kwargs):
         """Model depends on pipeline paralellism.
