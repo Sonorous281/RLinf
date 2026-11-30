@@ -194,20 +194,23 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     ):
         """Project packed tokens and return scores in their original positions."""
         temperature = self.cfg.algorithm.sampling_params.temperature
+        response_only = getattr(self, "response_only_logits", False)
+        calculate_entropy = getattr(self, "calculate_entropy", False)
         positions = None
         projection = nullcontext()
-        if self.response_only_logits and module.post_process:
+        if response_only and module.post_process:
             positions = label_mask[0].nonzero(as_tuple=True)[0]
             if positions.numel() == 0:
                 positions = positions.new_zeros(1)
             projection = output_layer_positions(module, positions)
 
-        chunk_size = self.cfg.actor.get("logprob_chunk_size", 0)
-        scale_in_softmax = self.response_only_logits and not self.calculate_entropy
+        actor_cfg = self.cfg.get("actor") if hasattr(self.cfg, "get") else None
+        chunk_size = actor_cfg.get("logprob_chunk_size", 0) if actor_cfg else 0
+        scale_in_softmax = response_only and not calculate_entropy
 
         def process_logits(logits, label, label_mask):
             assert logits.shape[:2] == label.shape == label_mask.shape
-            if self.calculate_entropy:
+            if calculate_entropy:
                 entropy, log_probs = vocab_parallel_entropy_and_log_probs(
                     logits, label, calculate_entropy_loss=self.calculate_entropy_loss
                 )
@@ -286,7 +289,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         "packed_seq_params": packed_params,
                     }
                 )
-            if self.response_only_logits:
+            if getattr(self, "response_only_logits", False):
                 # Shift in each trajectory before the packing step inserts TP padding.
                 masks = [
                     torch.cat((mask[1:], mask.new_zeros(1))).to(input_ids.device)
@@ -308,7 +311,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     [torch.cat((mask[1:], mask.new_zeros(1))) for mask in response_rows]
                 )
             with inputs_ctx as model_inputs:
-                output = self._score_packed_tokens(
+                output = MAMegatronActor._score_packed_tokens(
+                    self,
                     model,
                     module,
                     model_inputs,

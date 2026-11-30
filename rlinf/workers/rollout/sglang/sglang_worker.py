@@ -64,6 +64,9 @@ def _server_argument_fields() -> set[str]:
     return {field.name for field in msgspec.structs.fields(ServerArgs)}
 
 
+_SERVER_ARGS_FIELDS = _server_argument_fields()
+
+
 class SGLangWorker(Worker):
     """SGLang-backed rollout worker for LLM response generation.
 
@@ -215,7 +218,7 @@ class SGLangWorker(Worker):
         Engine and Server backends consume the same product, so
         version-compatibility branches live here only once.
         """
-        server_fields = _server_argument_fields()
+        server_fields = _SERVER_ARGS_FIELDS
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
         enable_weights_cpu_backup = self._cfg_rollout.sglang.get(

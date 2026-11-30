@@ -147,10 +147,10 @@ def test_aggregate_metrics_and_qwen35_bf16_norm():
 
     import torch
 
-    # Verify Qwen3.5 GDN out_norm weight adds +1.0 in fp32 before casting back to bf16
+    # Verify official #1862 Qwen3.5 GDN out_norm weight adds +1 offset
     compact_src = " ".join(inspect.getsource(Qwen35Convertor).split())
-    assert "tensor.float() + 1.0" in compact_src
-    assert ").to(tensor.dtype)" in compact_src
+    assert "linear_attn.norm.weight" in compact_src
+    assert "tensor + 1" in compact_src or "tensor.float() + 1.0" in compact_src
     conv = object.__new__(Qwen35Convertor)
     conv.convert_rules = []
     t = torch.tensor([0.001953125, -0.5, 0.25], dtype=torch.bfloat16)

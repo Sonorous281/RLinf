@@ -328,12 +328,13 @@ class Scheduler(_Scheduler):
             f"{sorted(already_offloaded)} already offloaded. "
             f"offload_state={self.offloaded_tags}"
         )
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        sync_draft = getattr(self, "_sync_draft_model", None)
+        if sync_draft is not None and "weights" in requested_tags:
             from sglang.srt.managers.scheduler_update_weights_mixin import (
                 _export_static_state,
             )
 
-            self._draft_static_state = _export_static_state(self._sync_draft_model)
+            self._draft_static_state = _export_static_state(sync_draft)
         result = getattr(self, "weight_updater", super()).release_memory_occupation(
             recv_req
         )
@@ -358,12 +359,13 @@ class Scheduler(_Scheduler):
         for tag in requested_tags:
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        sync_draft = getattr(self, "_sync_draft_model", None)
+        if sync_draft is not None and "weights" in requested_tags:
             from sglang.srt.managers.scheduler_update_weights_mixin import (
                 _import_static_state,
             )
 
-            _import_static_state(self._sync_draft_model, self._draft_static_state)
+            _import_static_state(sync_draft, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
@@ -549,7 +551,9 @@ class Scheduler(_Scheduler):
         self._handle_cache_after_sync(recv_req.pause_mode)
         if recv_req.weight_version is not None:
             self._rlinf_weight_version = recv_req.weight_version
-        return SyncHFWeightOutput(weight_version=self._rlinf_weight_version)
+        return SyncHFWeightOutput(
+            weight_version=getattr(self, "_rlinf_weight_version", None)
+        )
 
     def maybe_collect_customized_info(self, i, req, logits_output):
         super().maybe_collect_customized_info(i, req, logits_output)
