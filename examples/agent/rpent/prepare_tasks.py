@@ -267,6 +267,65 @@ def write_maniskill_tasks(args: argparse.Namespace) -> None:
     write_task_pool(args.output_dir, args.split, rows, manifest)
 
 
+def write_robodojo_tasks(args: argparse.Namespace) -> None:
+    """Expand RoboDojo task names across official seeds (0..2) and layouts (0..19)."""
+    source = args.robodojo_tasks
+    if source.is_dir():
+        task_names = sorted(
+            p.stem for p in source.glob("*.yml") if p.stem != "_task"
+        )
+    else:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            task_names = sorted(raw.get("tasks") or raw.keys())
+        elif isinstance(raw, list):
+            task_names = sorted(str(x) for x in raw)
+        else:
+            raise ValueError(f"Unsupported RoboDojo task list format in {source}")
+    if not task_names:
+        raise ValueError(f"No RoboDojo tasks found in {source}")
+    seeds = parse_seeds(args.seeds) if args.seeds != "all" else [0, 1, 2]
+    if any(s not in (0, 1, 2) for s in seeds):
+        raise ValueError(
+            f"RoboDojo official layout groups require seeds in {{0, 1, 2}}, got {seeds}"
+        )
+    layouts = parse_seeds(args.layouts)
+    if any(not (0 <= lay <= 19) for lay in layouts):
+        raise ValueError(f"RoboDojo layouts must be in [0, 19], got {layouts}")
+    env_cfg_type = str(args.robodojo_env_cfg_type)
+    rows = []
+    for task_name in task_names:
+        pretty = task_name.replace("_", " ")
+        for seed in seeds:
+            for layout in layouts:
+                answer = {
+                    "environment": "robodojo",
+                    "task_name": task_name,
+                    "env_cfg_type": env_cfg_type,
+                    "seed": seed,
+                    "layout": layout,
+                }
+                rows.append(
+                    {
+                        "query_id": f"robodojo-{task_name}-s{seed}-l{layout}",
+                        "prompt": f"Complete the tabletop manipulation task: {pretty}.",
+                        "answer": json.dumps(answer, sort_keys=True),
+                    }
+                )
+    write_task_pool(
+        args.output_dir,
+        args.split,
+        rows,
+        {
+            "environment": "robodojo",
+            "env_cfg_type": env_cfg_type,
+            "task_count": len(task_names),
+            "seeds": seeds,
+            "layouts": layouts,
+        },
+    )
+
+
 def write_task_pool(
     output_dir: Path, split: str, rows: list[dict], manifest: dict
 ) -> None:
@@ -325,6 +384,27 @@ def main() -> None:
         help="Prepare ManiSkill tasks from the given JSON catalog",
     )
     mode.add_argument("--robolab-catalog", type=Path, help="RPent RoboLab task catalog")
+    mode.add_argument(
+        "--robodojo",
+        dest="robodojo_tasks",
+        type=Path,
+        help="RoboDojo task config dir (task/RoboDojo/config) or JSON task list",
+    )
+    mode.add_argument(
+        "--libero-10",
+        action="store_true",
+        help="Prepare LIBERO-Long (libero_10) suite tasks",
+    )
+    parser.add_argument(
+        "--layouts",
+        default="0-19",
+        help="RoboDojo layout indices or ranges within each seed (0-19)",
+    )
+    parser.add_argument(
+        "--robodojo-env-cfg-type",
+        default="arx_x5",
+        help="RoboDojo embodiment config type (default: arx_x5)",
+    )
     parser.add_argument(
         "--seeds", default="all", help="Native seeds or ranges, e.g. 0-1"
     )
@@ -340,6 +420,8 @@ def main() -> None:
                 "RoboLab requires explicit --seeds (for example, --seeds 0-2)."
             )
         write_robolab_tasks(args)
+    elif args.robodojo_tasks is not None:
+        write_robodojo_tasks(args)
     elif args.maniskill_catalog:
         if args.seeds == "all":
             parser.error(
@@ -349,6 +431,8 @@ def main() -> None:
     elif args.robotwin_seeds is not None:
         write_robotwin_tasks(args)
     else:
+        if args.libero_10:
+            args.suites = ("libero_10",)
         write_libero_tasks(args)
 
 

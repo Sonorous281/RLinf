@@ -470,10 +470,19 @@ def merge_prefix_turns(
                 last.version_end = turn.version_end
             last.response_text, last.is_end = turn.response_text, turn.is_end
             last.reward_score = turn.reward_score
+            merged_calls = int(last.extra_fields.get("generate_calls", 1)) + int(
+                turn.extra_fields.get("generate_calls", 1)
+            )
             last.extra_fields = {
                 **turn.extra_fields,
                 "turn_ids": last.extra_fields["turn_ids"]
                 + [turn.extra_fields.get("turn_id")],
+                "generate_calls": merged_calls,
+                **(
+                    {"rollout_weight_versions": list(last.response_weight_versions)}
+                    if last.response_weight_versions is not None
+                    else {}
+                ),
             }
             continue
         merged.append(
@@ -491,6 +500,12 @@ def merge_prefix_turns(
                 extra_fields={
                     **turn.extra_fields,
                     "turn_ids": [turn.extra_fields.get("turn_id")],
+                    "generate_calls": int(turn.extra_fields.get("generate_calls", 1)),
+                    **(
+                        {"rollout_weight_versions": list(turn.response_weight_versions)}
+                        if turn.response_weight_versions is not None
+                        else {}
+                    ),
                 },
             )
         )

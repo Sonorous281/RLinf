@@ -1,0 +1,208 @@
+# Stage 2 (Steps 81-200): Full 6-Env Scaling + Dual-Arm + LIBERO-10 — 88-GPU Async GRPO
+# Total: 64x H100 (8 training nodes) + 24x H100 (3 simulator nodes) = 88x H100 GPUs
+#
+# Resume from Stage 1 checkpoint via runner.resume_dir or rollout.model.model_path.
+# Active environments & 128-group target mix:
+# - robolab   (all 120 tasks, 640x360):                   min 24 / max 32 (target 28 = 21.9%)
+# - robotwin  (Large_D435 512x384, no TCP overlay):       min 20 / max 28 (target 24 = 18.8%)
+# - robodojo  (fixed home+open, settling, 512x384):       min 16 / max 24 (target 20 = 15.6%)
+# - maniskill (22 tasks incl. TwoRobot + so100 + draw):   min 16 / max 24 (target 20 = 15.6%)
+# - libero    (standard + libero_10 long-horizon):        min 16 / max 24 (target 20 = 15.6%)
+# - metaworld (controlled weight, strict cap 16):         min 12 / max 16 (target 16 = 12.5%)
+#
+# Hierarchical DifficultyAwareSampler is ENABLED (task_name EMA 4-bucket + query_id cooldown).
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - _self_
+
+cluster:
+  num_nodes: 8
+  component_placement:
+    actor: 0-63
+    rollout: 0-63
+    agentloop: 0-63
+    reward: 0-63
+
+runner:
+  synchronous: false
+  async_mode: true
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage2-6env-88gpu
+  max_epochs: 100
+  max_steps: 200
+  save_interval: 10
+  seq_length: 65536
+  max_tokens_per_mbs: 32768
+
+algorithm:
+  group_size: 8
+  n_minibatches: 2
+  shuffle_rollout: true
+  recompute_logprobs: false
+  importance_sampling_fix: false
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
+  down_sampling:
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
+  sampling_params:
+    max_new_tokens: 10240
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 84
+
+env:
+  rpent: ${stage2_6env_88gpu_pools}
+
+stage2_6env_88gpu_pools:
+  robolab:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 192     # min floor: 24 groups
+    sampling_episodes: 112    # max inflight: 14 groups (112 workers across 24 GPUs)
+  robotwin:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+    rollout_episodes: 160     # min floor: 20 groups
+    sampling_episodes: 128    # max inflight: 16 groups (128 workers)
+  robodojo:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/train.jsonl
+    rollout_episodes: 128     # min floor: 16 groups
+    sampling_episodes: 96     # max inflight: 12 groups (96 workers)
+  maniskill:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 128     # min floor: 16 groups
+    sampling_episodes: 112    # max inflight: 14 groups (112 workers)
+  libero:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/libero_10.jsonl
+    rollout_episodes: 128     # min floor: 16 groups
+    sampling_episodes: 128    # max inflight: 16 groups (128 workers)
+  metaworld:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 96      # min floor: 12 groups
+    sampling_episodes: 96     # max inflight: 12 groups (96 workers)
+
+rollout_buffer:
+  max_inflight_groups: 84
+  max_buffered_groups: 240
+  max_dropped_groups_per_step: 256
+  max_equal_reward_drops_per_step: 512
+  min_groups_per_task:
+    robolab: 24
+    robotwin: 20
+    robodojo: 16
+    maniskill: 16
+    libero: 16
+    metaworld: 12
+  max_groups_per_task:
+    robolab: 32
+    robotwin: 28
+    robodojo: 24
+    maniskill: 24
+    libero: 24
+    metaworld: 16
+  max_inflight_per_task:
+    robolab: 14
+    robotwin: 16
+    robodojo: 12
+    maniskill: 14
+    libero: 16
+    metaworld: 12
+  max_buffered_per_task:
+    robolab: 48
+    robotwin: 44
+    robodojo: 40
+    maniskill: 40
+    libero: 40
+    metaworld: 32
+  difficulty_sampler:
+    enabled: true
+    ema_alpha: 0.3
+    frontier_low: 0.10
+    frontier_high: 0.85
+    frontier_weight: 1.0
+    stretch_weight: 0.45
+    mastered_weight: 0.15
+    cold_zero_weight: 0.10
+    cold_zero_threshold: 3
+    max_cooldown_steps: 16
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 4
+  max_scored_tokens: 32768
+  mask_truncated_turn: false
+  history_compaction:
+    keep_messages: 6
+    keep_recent_images: 2
+    keep_recent_thinking: 2
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+
+tools:
+  rpent:
+    sleep_sim_pools_during_training: false
+    image_size: null
+
+rollout:
+  gpu_memory_utilization: 0.80
+  pause_mode: retract
+  enforce_eager: false
+  validate_weight_first_sync: true
+  model:
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+  sglang:
+    torch_compile_max_bs: 48
+    context_length: 65536
+  tensor_parallel_size: 2
+  max_running_requests: 48
+  cuda_graph_max_bs: 48
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+
+actor:
+  model:
+    tensor_model_parallel_size: 4
+    context_parallel_size: 2
+    freeze_vision_model: true
+    freeze_vision_projection: true
+  optim:
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 1.0
+    use_precision_aware_optimizer: true
+  lr_sched:
+    lr_decay_iters: 280
+  megatron:
+    ckpt_convertor:
+      model: Qwen3.5-27B
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True

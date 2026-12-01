@@ -590,13 +590,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         # pack traj
         dp_world_size = parallel_state.get_data_parallel_world_size()
+        # Use full-step trajectory count (rollout_batch_size * group_size) so
+        # Megatron's per-minibatch average over S_pad / n_minibatches microbatches
+        # does not introduce an unintended extra factor of n_minibatches.
         scale_context = {
             "folding_scale": [],
             "enable_scale_of_group": False,
             "actor_global_batch_size": (
                 self.cfg.data.rollout_batch_size
                 * self.cfg.algorithm.get("group_size", 1)
-                / self.cfg.algorithm.n_minibatches
             ),
             "data_parallel_world_size": dp_world_size,
             "uneven_dp_groups": self.cfg.data.rollout_batch_size % dp_world_size != 0,
@@ -609,6 +611,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 # PPO weights action tokens equally across folded turns.
                 batch["loss_scales"] = [mask.float() for mask in batch["response_mask"]]
         self._restore_source_normalization(batch, scale_context)
+        idx_to_traj = list(batch.get("idx_to_traj", []))
         for key in list(batch.keys()):
             if key == "idx_to_traj" or key.startswith("extra:"):
                 batch.pop(key, None)
@@ -618,14 +621,41 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._load_weight_and_optimizer()
         self._training_setup()
 
-        batch = self._pad_ragged_rows(batch)
-
-        global_batches = get_iterator_k_split(
-            batch,
-            num_splits=self.num_train_steps,
-            shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
-            shuffle_seed=self.cfg.actor.seed,
+        group_size = int(self.cfg.algorithm.get("group_size", 1))
+        dp_rank = parallel_state.get_data_parallel_rank()
+        step_seed = (
+            int(self.cfg.actor.seed)
+            + int(version if version is not None else getattr(self, "_train_step_counter", 0)) * 1009
+            + dp_rank
         )
+        self._train_step_counter = getattr(self, "_train_step_counter", 0) + 1
+        use_group_split = (
+            len(idx_to_traj) == len(batch["input_ids"])
+            and len({int(t) // max(group_size, 1) for t in idx_to_traj}) >= self.num_train_steps
+        )
+        if use_group_split:
+            from rlinf.data.schema.actor_batch import partition_group_minibatches
+
+            global_batches = partition_group_minibatches(
+                batch,
+                idx_to_traj=idx_to_traj,
+                group_size=group_size,
+                num_splits=self.num_train_steps,
+                shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+                shuffle_seed=step_seed,
+                micro_batch_size=self.role_cfg.micro_batch_size,
+                dp_group=parallel_state.get_data_parallel_group(),
+                device=self.torch_platform.current_device(),
+                min_row_len=self._dummy_row_len(),
+            )
+        else:
+            batch = self._pad_ragged_rows(batch)
+            global_batches = get_iterator_k_split(
+                batch,
+                num_splits=self.num_train_steps,
+                shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+                shuffle_seed=step_seed,
+            )
 
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
