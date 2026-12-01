@@ -24,7 +24,11 @@ from dataclasses import is_dataclass, replace
 
 import torch
 
-from ..qwen_vl import IMAGE_SPANS_PARAM, validate_image_spans
+from ..qwen_vl import (
+    IMAGE_SPANS_PARAM,
+    extract_span_tagged_image_data,
+    validate_image_spans,
+)
 
 _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS = 512
 
@@ -192,8 +196,16 @@ else:
         async def process_mm_data_async(
             self, image_data, input_text, request_obj, **kwargs
         ):
+            tagged_spans, image_data = extract_span_tagged_image_data(image_data)
             params = getattr(request_obj, "sampling_params", None) or {}
             spans = (params.get("custom_params") or {}).get(IMAGE_SPANS_PARAM)
+            if spans is None:
+                spans = tagged_spans
+            elif tagged_spans is not None and [list(s) for s in spans] != tagged_spans:
+                raise ValueError(
+                    f"Conflicting image spans between custom_params ({spans}) and "
+                    f"image_data tags ({tagged_spans})."
+                )
             if spans is None:
                 return await super().process_mm_data_async(
                     image_data, input_text, request_obj, **kwargs

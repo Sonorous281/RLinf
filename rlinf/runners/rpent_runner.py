@@ -751,13 +751,15 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
         stale_max = rollout_metrics.get("rollout/data_staleness/max", float("nan"))
         logger.info(
             "Async Step %d/%d | success_rate=%.2f%% | turns=%.1f | rows=%.1f | "
-            "wait_data=%.1fs | pause=%.1fs | offload=%.1fs | train=%.1fs | "
-            "sync=%.1fs | step=%.1fs | staleness=%.2f/%.0f | loss=%.4f",
+            "gen=%.1fs | sim=%.1fs | wait_data=%.1fs | pause=%.1fs | offload=%.1fs | "
+            "train=%.1fs | sync=%.1fs | step=%.1fs | staleness=%.2f/%.0f | loss=%.4f",
             self.global_steps,
             self.max_steps,
             100.0 * agent_metrics.get("rpent/success_rate", 0.0),
             agent_metrics.get("rpent/turns", 0.0),
             agent_metrics.get("rpent/rows", 0.0),
+            agent_metrics.get("rpent/time/generate_s", 0.0),
+            agent_metrics.get("rpent/time/sim_execute_s", 0.0),
             time_metrics.get("wait_data", 0.0),
             time_metrics.get("rollout/pause", 0.0),
             time_metrics.get("rollout/offload", 0.0),

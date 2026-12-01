@@ -640,7 +640,9 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         if cfg.model.head_dim is not None:
             cfg.model.kv_channels = cfg.model.head_dim
         if model_type == "qwen3_5":
-            cfg.model.attention_output_gate = hf_config.attn_output_gate
+            cfg.model.attention_output_gate = getattr(
+                hf_config, "attn_output_gate", False
+            )
             for key in (
                 "linear_conv_kernel_dim",
                 "linear_key_head_dim",
@@ -2784,7 +2786,12 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
                 "actor.model.lm_head_chunk_size bounds vocabulary projection memory."
             )
         if (
-            OmegaConf.select(cfg, "agentloop.merge_prefix_turns", default=True)
+            (
+                OmegaConf.select(cfg, "agentloop.merge_prefix_turns", default=True)
+                or OmegaConf.select(
+                    cfg, "session_server.fold_continuous_turns", default=False
+                )
+            )
             and OmegaConf.select(cfg, "actor.training_backend", default=None)
             == "megatron"
             and OmegaConf.select(cfg, "actor.model", default=None) is not None
@@ -2794,9 +2801,9 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
             <= 0
         ):
             raise ValueError(
-                "RPent merge_prefix_turns=True on Megatron requires "
-                "actor.model.lm_head_chunk_size > 0 to bound multi-turn vocabulary "
-                "projection memory."
+                "RPent turn folding (merge_prefix_turns or session_server.fold_continuous_turns) "
+                "on Megatron requires actor.model.lm_head_chunk_size > 0 to bound multi-turn "
+                "vocabulary projection memory."
             )
     if not cfg.runner.get("async_mode", False):
         return cfg
@@ -2997,6 +3004,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.fold_continuous_turns = bool(
+            session_cfg.get("fold_continuous_turns", False)
+        )
+        session_cfg.routing_granularity = str(
+            session_cfg.get("routing_granularity", "group")
+        )
+        session_cfg.minimum_output_tokens = int(
+            session_cfg.get("minimum_output_tokens", 0)
+        )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3015,10 +3031,33 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     reward_type = (
         reward_cfg.get("reward_type", None) if reward_cfg is not None else None
     )
-    if reward_type != "searchr1":
+    if reward_type not in (None, "searchr1"):
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
+            f"session_server.enable supports reward.reward_type 'searchr1' or None, "
             f"found {reward_type!r}."
+        )
+    if reward_cfg is not None and reward_cfg.get("use_reward_model", False):
+        raise ValueError(
+            "session_server.enable does not support reward.use_reward_model=True."
+        )
+    if cfg.session_server.routing_granularity not in (
+        "group",
+        "half_group",
+        "trajectory",
+    ):
+        raise ValueError(
+            "session_server.routing_granularity must be 'group', 'half_group', or "
+            f"'trajectory', found {cfg.session_server.routing_granularity!r}."
+        )
+    if cfg.session_server.minimum_output_tokens < 0:
+        raise ValueError(
+            "session_server.minimum_output_tokens must be >= 0, found "
+            f"{cfg.session_server.minimum_output_tokens}."
+        )
+    if cfg.session_server.verify_assembly and cfg.session_server.fold_continuous_turns:
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.fold_continuous_turns=True."
         )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -3174,6 +3213,18 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"{cfg.session_server.payload_shards}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if component_placement.is_collocated and (
+        min(generate_timeouts) < 1800.0
+        or float(cfg.rollout.router.request_timeout_secs) < 1800.0
+    ):
+        raise ValueError(
+            "Collocated async training with session_server.enable=True requires "
+            "session_server.generate_timeout_s (and every per_task timeout) >= 1800 "
+            "and rollout.router.request_timeout_secs >= 1800 so in-flight HTTP "
+            "/generate requests survive pause/offload, actor training, and weight sync "
+            f"(found min(generate_timeouts)={min(generate_timeouts)}, "
+            f"request_timeout_secs={cfg.rollout.router.request_timeout_secs})."
+        )
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -3332,9 +3383,11 @@ def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "Aligned multimodal rollouts require agentloop.is_dynamic_rollout_batch=True."
         )
-    if OmegaConf.select(cfg, "session_server.enable", default=False):
+    if OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ) and OmegaConf.select(cfg, "session_server.verify_assembly", default=False):
         raise ValueError(
-            "Aligned multimodal rollouts are not supported with session_server.enable=True."
+            "Aligned multimodal rollouts are not supported with session_server.verify_assembly=True."
         )
 
 

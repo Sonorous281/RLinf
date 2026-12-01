@@ -108,6 +108,8 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    image_input: Optional[dict] = None
+    token_weight_versions: Optional[list[int]] = None
 
 
 @dataclass
@@ -372,21 +374,48 @@ class PayloadWriter:
 
 
 def _estimate_part_bytes(part: PayloadPart) -> int:
-    """Rough byte cost of a part's serialized token and logprob lists."""
+    """Estimate in-flight token lists and newly attached multimodal tensors."""
     nbytes = (len(part.input_ids) + len(part.output_ids)) * _BYTES_PER_LIST_ELEMENT
     if part.logprobs is not None:
         nbytes += len(part.logprobs) * _BYTES_PER_LIST_ELEMENT
+    if part.token_weight_versions is not None:
+        nbytes += len(part.token_weight_versions) * _BYTES_PER_LIST_ELEMENT
+    if part.image_input is not None:
+        entry = part.image_input
+        for pixels, grid_thw in (entry.get("new_images") or {}).values():
+            for tensor in (pixels, grid_thw):
+                if tensor is not None:
+                    nbytes += tensor.numel() * tensor.element_size()
+        nbytes += len(entry.get("image_spans", [])) * 2 * _BYTES_PER_LIST_ELEMENT
+        nbytes += sum(len(d) for d in entry.get("digests", []))
     return nbytes + _PART_OVERHEAD_BYTES
 
 
-def routing_key_for(group_id: int) -> int:
-    """Return the key that pins a group's requests to one engine instance.
+def routing_key_for(
+    group_id: int,
+    traj_index: int = 0,
+    group_size: int = 1,
+    granularity: str = "group",
+) -> int:
+    """Return the key pinning a request to a rollout engine instance.
 
-    The granularity is the group, so all generates of a group stay on one
-    server and share the first-turn prefix. Changing the routing granularity
-    means changing this function only.
+    ``granularity='group'`` pins the entire group to one engine; ``'half_group'``
+    splits a group across two engines (e.g. 4+4 when ``group_size=8``) so
+    opening KV/GDN prefixes are still shared 4-way without concentrating all
+    stragglers of one group on a single replica; ``'trajectory'`` spreads each
+    trajectory independently.
     """
-    return group_id
+    if granularity == "group":
+        return group_id
+    if granularity == "half_group":
+        half = max(1, int(group_size) // 2)
+        return group_id * 2 + (max(0, int(traj_index)) // half)
+    if granularity == "trajectory":
+        return group_id * max(1, int(group_size)) + max(0, int(traj_index))
+    raise ValueError(
+        f"Unsupported routing granularity {granularity!r}; expected "
+        "'group', 'half_group', or 'trajectory'."
+    )
 
 
 def payload_key_for(group_id: int) -> int:

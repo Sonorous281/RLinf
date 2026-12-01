@@ -231,6 +231,38 @@ class SGLangServerBackend(RolloutBackend):
             return (None, None)
         return self._process.poll_child_failure()
 
+    def _build_server_extra_env(
+        self, *, session_server_enabled: bool
+    ) -> Optional[dict[str, str]]:
+        """Assemble environment overrides for spawned ``sglang.launch_server`` processes."""
+        from rlinf.config import rollout_aligns_multimodal_inputs
+
+        sglang_cfg = OmegaConf.select(
+            self._rlinf_ctx.cfg, "rollout.sglang", default=None
+        )
+        engine_keep_alive_s = (
+            self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+            if session_server_enabled
+            else None
+        )
+        extra_env = (
+            resolve_extra_env(
+                sglang_cfg,
+                session_server_enabled=session_server_enabled,
+                engine_keep_alive_s=engine_keep_alive_s,
+            )
+            or {}
+        )
+        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                EXTERNAL_MM_PROCESSOR_PACKAGE,
+            )
+
+            extra_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
+                EXTERNAL_MM_PROCESSOR_PACKAGE
+            )
+        return extra_env or None
+
     async def initialize(self) -> None:
         # Loopback unless the session server opens the data plane to
         # other nodes. advertise_host=None lets SGLangServerProcess
@@ -250,33 +282,9 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        sglang_cfg = OmegaConf.select(
-            self._rlinf_ctx.cfg, "rollout.sglang", default=None
+        extra_env = self._build_server_extra_env(
+            session_server_enabled=session_server_enabled
         )
-        engine_keep_alive_s = (
-            self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-            if session_server_enabled
-            else None
-        )
-        extra_env = (
-            resolve_extra_env(
-                sglang_cfg,
-                session_server_enabled=session_server_enabled,
-                engine_keep_alive_s=engine_keep_alive_s,
-            )
-            or {}
-        )
-        from rlinf.config import rollout_aligns_multimodal_inputs
-
-        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
-            from rlinf.hybrid_engines.sglang.multimodal import (
-                EXTERNAL_MM_PROCESSOR_PACKAGE,
-            )
-
-            extra_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
-                EXTERNAL_MM_PROCESSOR_PACKAGE
-            )
-        extra_env = extra_env or None
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,

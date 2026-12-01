@@ -22,7 +22,7 @@ from megatron.core import parallel_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training.training import unwrap_model
 from megatron.training.utils import average_losses_across_data_parallel_group
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -77,6 +77,7 @@ from rlinf.workers.actor.megatron_actor_worker import (
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import (
     assemble_group_payload,
+    fold_continuous_turns,
     verify_group_assembly,
 )
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
@@ -167,6 +168,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         verify = next(part.verify for part in payload.parts if part.last)
         if verify is not None:
             verify_group_assembly(result, verify, self.cfg)
+        elif OmegaConf.select(self.cfg, "session_server.fold_continuous_turns", default=False):
+            result = fold_continuous_turns(
+                result, max_seq_length=int(self.cfg.runner.seq_length)
+            )
         return result
 
     def _restore_source_normalization(

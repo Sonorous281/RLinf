@@ -1,0 +1,217 @@
+# Stage 1 (88-GPU): Colocated Async GRPO + Multimodal SessionServer + SGLangRouter + Inference-Only NEXTN MTP
+# Cluster layout: 8 training nodes (64x H100, actor/rollout collocated on 0-63) + 3 simulator nodes (24x H100).
+#
+# Key upgrades over v1 88-GPU config:
+# 1. Multimodal SessionServer + SGLangRouter (half_group routing, actor-side fold_continuous_turns, masked_turns).
+# 2. Decoupled inference-only NEXTN MTP (actor.model.load_mtp=false, rollout.sync_mtp=false).
+# 3. Context hysteresis in RPent (max_fraction=0.85, target_fraction=0.70, token_budget_trim=true).
+# 4. Colocated timeouts (generate_timeout_s=3600, request_timeout_secs=3600) so parked turns survive pause/retract -> offload -> train -> sync -> onload.
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - _self_
+
+cluster:
+  num_nodes: 8
+  component_placement:
+    actor: 0-63
+    rollout: 0-63
+    agentloop: 0-63
+
+runner:
+  synchronous: false
+  async_mode: true
+  experiment_name: rpent-qwen3.8-27b-async-stage1-session-mtp-88gpu
+  max_epochs: 100
+  max_steps: 80
+  save_interval: 10
+  seq_length: 65536
+  max_tokens_per_mbs: 32768
+
+algorithm:
+  group_size: 8
+  n_minibatches: 2
+  shuffle_rollout: true
+  recompute_logprobs: false
+  importance_sampling_fix: false
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
+  down_sampling:
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
+  sampling_params:
+    max_new_tokens: 10240
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 67
+
+env:
+  rpent: ${stage1_4env_88gpu_pools}
+
+stage1_4env_88gpu_pools:
+  robolab:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train_stage1.jsonl
+    rollout_episodes: 256
+    sampling_episodes: 128
+  maniskill:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 224
+    sampling_episodes: 120
+  libero:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+    rollout_episodes: 224
+    sampling_episodes: 144
+  metaworld:
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 192
+    sampling_episodes: 144
+
+rollout_buffer:
+  max_inflight_groups: 96
+  max_buffered_groups: 256
+  max_dropped_groups_per_step: 256
+  max_equal_reward_drops_per_step: 512
+  min_groups_per_task:
+    robolab: 32
+    maniskill: 28
+    libero: 28
+    metaworld: 24
+  max_groups_per_task:
+    robolab: 40
+    maniskill: 36
+    libero: 36
+    metaworld: 28
+  max_inflight_per_task:
+    robolab: 16
+    maniskill: 15
+    libero: 18
+    metaworld: 18
+  max_buffered_per_task:
+    robolab: 64
+    maniskill: 64
+    libero: 64
+    metaworld: 64
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 2
+  mask_truncated_turn: true
+  merge_prefix_turns: false
+  history_compaction:
+    strategy: dynamic
+    keep_messages: 6
+    keep_recent_images: 2
+    keep_recent_thinking: 2
+    context_window: 65536
+    max_fraction: 0.85
+    target_fraction: 0.70
+    token_budget_trim: true
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+
+tools:
+  rpent:
+    sleep_sim_pools_during_training: false
+    image_size: null
+
+rollout:
+  gpu_memory_utilization: 0.75
+  pause_mode: retract
+  enforce_eager: false
+  return_logprobs: true
+  validate_weight_first_sync: true
+  sync_mtp: false
+  model:
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+  sglang:
+    backend_type: server
+    align_multimodal_inputs: true
+    enable_weights_cpu_backup: true
+    attention_backend: triton
+    mamba_scheduler_strategy: extra_buffer
+    torch_compile_max_bs: 32
+    context_length: 65536
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+  tensor_parallel_size: 4
+  max_running_requests: 32
+  cuda_graph_max_bs: 32
+  router:
+    type: sglang
+    policy: cache_aware
+    assignment_mode: min_load
+    request_timeout_secs: 3600
+    max_idle_secs: 900
+    disable_health_check: true
+    disable_retries: true
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    SGLANG_MM_BUFFER_SIZE_MB: "0"
+
+session_server:
+  enable: true
+  num_servers: 4
+  payload_shards: 2
+  generate_timeout_s: 3600
+  engine_keep_alive_s: 120
+  keep_alive_s: 15
+  routing_granularity: half_group
+  fold_continuous_turns: true
+
+reward:
+  use_reward_model: false
+  reward_type: null
+
+actor:
+  model:
+    lm_head_chunk_size: 256
+    load_mtp: false
+    tensor_model_parallel_size: 4
+    context_parallel_size: 2
+    recompute_granularity: selective
+    recompute_method: null
+    recompute_num_layers: null
+    freeze_vision_model: true
+    freeze_vision_projection: true
+  optim:
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 1.0
+    use_precision_aware_optimizer: true
+  lr_sched:
+    lr_decay_iters: 280
+  megatron:
+    ckpt_convertor:
+      model: Qwen3.5-27B
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True

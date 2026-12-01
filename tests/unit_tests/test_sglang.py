@@ -618,3 +618,26 @@ def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkey
     assert [it.offsets for it in out3.mm_items] == [[(s, e - 1)] for s, e in sp3]
     assert torch.equal(out3.mm_items[0].image_grid_thw.cpu(), gr1)
     assert torch.equal(out3.mm_items[1].image_grid_thw.cpu(), gr2)
+
+    # Turn 4 simulates sglang_router stripping sampling_params.custom_params:
+    # RFC 2397 rlinf_span tags on image_data preserve spans and hit the exact same cache.
+    from rlinf.hybrid_engines.sglang.multimodal import encode_span_tagged_image_data
+
+    tagged_imgs = encode_span_tagged_image_data([img1, img2], sp3)
+    router_stripped_req = SimpleNamespace(
+        video_data=None, audio_data=None, rid="req-router", sampling_params={}
+    )
+    out4 = asyncio.run(
+        processor.process_mm_data_async(tagged_imgs, ids3, router_stripped_req)
+    )
+    assert call_img_counts == [1, 1]
+    assert [it.offsets for it in out4.mm_items] == [[(s, e - 1)] for s, e in sp3]
+    assert torch.equal(out4.mm_items[0].feature.cpu(), px1)
+    assert torch.equal(out4.mm_items[1].feature.cpu(), px2)
+
+    with pytest.raises(ValueError, match="Conflicting image spans"):
+        asyncio.run(
+            processor.process_mm_data_async(
+                tagged_imgs, ids3, make_req([[s + 1, e] for s, e in sp3])
+            )
+        )

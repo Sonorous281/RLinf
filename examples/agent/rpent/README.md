@@ -186,7 +186,7 @@ Multi-turn embodied episodes vary widely in horizon length and visual token coun
 | **`AttributeError` in `rlinf/utils/patcher.py` on H100 (Hopper)** | Hopper's `deep_gemm` inserts non-module sentinel objects lacking `__dict__` into `sys.modules`. | Guarded `_Patcher` in `rlinf/utils/patcher.py` with `if not hasattr(value, "__dict__"): continue`. |
 | **CUDA IPC weight sync fails on `535.x` drivers (`storage._share_cuda_()`)** | PyTorch expandable allocator segments are incompatible with CUDA IPC handle export on older drivers. | Set `PYTORCH_ALLOC_CONF=expandable_segments:False` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in rollout & actor `env_vars`. |
 | **CUDA 12.8 / `cutlass.cute` / `libcuda` symbol mismatch** | Placing `/usr/lib/x86_64-linux-gnu` before `/usr/local/cuda/compat` loads older host `libcuda.so` on `535.x` nodes. | Put `/usr/local/cuda/compat` **first** in `LD_LIBRARY_PATH` for SGLang/Megatron RL workers, while keeping simulator pool venvs on native host `LD_LIBRARY_PATH` (never mix `compat` into EGL/Vulkan simulators). |
-| **SGLang CUDA Graph decode acceleration & legacy `535.x` fallback** | CUDA Graphs (`enforce_eager: false` + `cuda_graph_max_bs`) are enabled by default across all Harness v2 configs (~3× faster decode). Only legacy `535.x` drivers + `torch 2.11+cu128` may exhibit graph corruption across offload/reload cycles. | Keep `rollout.enforce_eager: false` with `rollout.cuda_graph_max_bs` and `rollout.sglang.enable_memory_saver: true` on `570.x+` drivers; fall back to `rollout.enforce_eager: true` only if a legacy `535.x` cluster reproduces illegal memory access on reload. |
+| **SGLang CUDA Graph decode acceleration & legacy `535.x` fallback** | CUDA Graphs (`enforce_eager: false` + `cuda_graph_max_bs`) are enabled by default across all Harness v2 configs (~3× faster decode). Only legacy `535.x` drivers + `torch 2.11+cu128` may exhibit graph corruption across offload/reload cycles. | Keep `rollout.enforce_eager: false` with `rollout.cuda_graph_max_bs` (`enable_memory_saver` is managed automatically by `rollout.enforce_eager`) on `570.x+` drivers; fall back to `rollout.enforce_eager: true` only if a legacy `535.x` cluster reproduces illegal memory access on reload. |
 | **SGLang multimodal shared-buffer corruption** | SGLang's multimodal embedding ring buffer can collide under concurrent image batches and sleep/wake cycles. | Export `SGLANG_MM_BUFFER_SIZE_MB="0"` in `rollout.env_vars`. |
 | **`json.decoder.JSONDecodeError` in Triton `l2norm_fwd_kernel`** | Abrupt pod termination leaves 0-byte `*.json` cache files under `/root/.triton/cache`. | Before launch, audit and purge 0-byte files (`find ~/.triton/cache -type f -size 0 -delete`). |
 | **Transient SGLang `TCPStore EADDRINUSE` during 24+ replica launch** | Concurrent multi-replica startup can occasionally collide on ephemeral TCP ports. | Cleanly retry launch once `ray status` reports `0.0/<N> GPU` used and simulator pools report `active_sessions: 0`. |
@@ -231,9 +231,18 @@ bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_grpo
   +env.rpent.robotwin.rollout_episodes=2 +env.rpent.robotwin.sampling_episodes=2
 ```
 
+### 9. Colocated Async GRPO with Multimodal SessionServer & Decoupled MTP
+
+Multi-turn embodied rollouts generate repetitive prompt prefixes and multi-megabyte visual payloads across up to 50 simulator turns per episode. Routing trajectories through the multimodal `SessionServer` + `SGLangRouter` moves image preprocessing, weight-version tracking, and payload sharding out of the Ray control plane, while `session_server.fold_continuous_turns` folds append-only turns on the Megatron actor up to `runner.seq_length`. Pair this with inference-only `NEXTN` MTP (`actor.model.load_mtp: false`, `rollout.sync_mtp: false`) and long colocated timeouts (`generate_timeout_s: 3600`, `request_timeout_secs: 3600`) so in-flight HTTP `/generate` requests survive `retract -> offload -> train -> weight sync -> onload` without dropping turns.
+
+Ready-to-run configs:
+- 88-GPU Stage 1 (64 RL GPUs + 24 Sim GPUs): [`train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml)
+- 8-GPU single-node verification (27B + NEXTN MTP): [`train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml`](config/train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml)
+- 4-GPU RL + LIBERO smoke (4B): [`train_qwen3.5_4b_rpent_async_session_ningxia.yaml`](config/train_qwen3.5_4b_rpent_async_session_ningxia.yaml)
+
 ## Unit Tests
 
 ```bash
 PYTHONPATH=/path/to/RLinf:/path/to/RPent:/path/to/Megatron-LM \
-  pytest tests/unit_tests/test_rpent_grpo.py tests/unit_tests/test_rollout_buffer.py -v
+  pytest tests/unit_tests/test_rpent_grpo.py tests/unit_tests/test_session_server.py tests/unit_tests/test_rollout_buffer.py -v
 ```

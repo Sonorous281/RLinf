@@ -2437,3 +2437,93 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert admitted == {"robolab": 16, "maniskill": 15, "libero": 18, "metaworld": 18}
     next_task, block_reason = buf.select_next_task()
     assert next_task is None and block_reason == "inflight_limit"
+
+
+def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+    from transformers import Qwen3_5Config
+
+    import rlinf.config as rlinf_cfg
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.session_server_client = object()
+    t1 = AgentLoopOutput(
+        prompt_ids=[1, 2],
+        response_ids=[3, 4],
+        response_text="ok",
+        is_end=True,
+        extra_fields={"chain_id": 1, "turn_id": 0},
+    )
+    traj = MultiAgentLoopOutput(
+        single_turn_outputs=[t1],
+        extra_fields={
+            "success": True,
+            "environment": "libero",
+            "infra_retry_errors": [],
+            "turns": 1,
+            "chains": 1,
+            "elapsed_s": 5.0,
+            "generate_s": 2.0,
+            "sim_execute_s": 1.5,
+        },
+    )
+    turn, traj_f, group_f, train_f = worker.gen_extra_fields([traj], "{}")
+    assert turn is None and traj_f is None and group_f is None
+    assert train_f == {"idx_to_sub_traj": [0]}
+
+    metrics = worker.get_session_group_metrics([traj], "{}")
+    assert metrics["__mean__/rpent/success_rate"] == (1, 1)
+    assert metrics["__mean__/rpent/time/generate_s"] == (2.0, 1)
+    assert metrics["__mean__/rpent/time/sim_execute_s"] == (1.5, 1)
+
+    model_dir = tmp_path / "qwen3_5_model"
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+        },
+    ).save_pretrained(model_dir)
+    monkeypatch.setenv("RPENT_MODEL_PATH", str(model_dir))
+    monkeypatch.setattr(rlinf_cfg, "Cluster", lambda *a, **kw: object())
+    cfg_dir = str(
+        (Path(__file__).resolve().parents[2] / "examples/agent/rpent/config").resolve()
+    )
+    for cfg_name, dp_size, instances in (
+        ("train_qwen3.5_4b_rpent_async_session_ningxia", 2, 2),
+        ("train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu", 2, 2),
+        ("train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu", 8, 16),
+    ):
+        monkeypatch.setattr(
+            rlinf_cfg,
+            "ModelParallelComponentPlacement",
+            lambda cfg, cluster, _dp=dp_size, _inst=instances: SimpleNamespace(
+                is_collocated=True,
+                is_disaggregated=False,
+                placement_mode=PlacementMode.COLLOCATED,
+                has_dedicated_actor_inference=False,
+                actor_dp_size=_dp,
+                rollout_num_model_instances=_inst,
+                rollout_nnodes_per_model_instance=1,
+                get_hardware_ranks=lambda role: list(range(8)),
+            ),
+        )
+        with initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+            cfg = compose(config_name=cfg_name)
+        validated = rlinf_cfg.validate_cfg(cfg)
+        assert validated.session_server.enable is True
+        assert validated.session_server.fold_continuous_turns is True
+        sims = mixed_simulators(validated)
+        assert sims, f"Expected non-empty simulators for {cfg_name}"

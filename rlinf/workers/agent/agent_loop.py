@@ -417,13 +417,15 @@ class AgentLoopWorker(Worker):
                 prompt_ids, sampling_params, rollout_name, **multimodal
             )
         if self.session_server_client is not None:
-            if multimodal:
+            if multimodal and getattr(self, "_verify_assembly", False):
                 raise ValueError(
-                    "Aligned image inputs are not supported with the session server transport."
+                    "Aligned image inputs are not supported with session_server.verify_assembly=True."
                 )
             binding = self._session_binding.get()
             assert binding is not None
-            return await self._generate_on_session(binding, prompt_ids, sampling_params)
+            return await self._generate_on_session(
+                binding, prompt_ids, sampling_params, **multimodal
+            )
         request: dict[str, Any] = {
             "prompt_ids": prompt_ids,
             "sampling_params": sampling_params,
@@ -501,10 +503,15 @@ class AgentLoopWorker(Worker):
         binding: SessionBinding,
         prompt_ids: list[int],
         sampling_params: Optional[dict],
+        **multimodal: Any,
     ):
         try:
             result = await self.session_server_client.generate(
-                binding.group_id, binding.session_id, prompt_ids, sampling_params
+                binding.group_id,
+                binding.session_id,
+                prompt_ids,
+                sampling_params,
+                **multimodal,
             )
         except SessionDiscardedError as exc:
             # Same meaning as the channel path's error report: the group
@@ -1131,6 +1138,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     traj_fields_slices[index],
                     verify,
                     is_end=close_fields.get("is_end", {}),
+                    masked_turns=close_fields.get("masked_turns"),
                 )
                 await self.session_server_client.reward(
                     group_id, binding.session_id, reward
@@ -1144,6 +1152,16 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 f"server discarded it ({exc.reason})."
             )
             return {}
+        return (
+            self.get_session_group_metrics(task_results, answer)
+            if any(agent_side)
+            else {}
+        )
+
+    def get_session_group_metrics(
+        self, task_results: list[MultiAgentLoopOutput], answer: Any
+    ) -> dict:
+        """Hook for subclasses to emit group-level metrics on the session path."""
         return {}
 
     async def _run_session_query(
@@ -1200,13 +1218,21 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             ``algorithm.loss_scales`` includes ``agent_level``.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-        close_fields = {
+        masked_turns = [
+            turn_index
+            for turn_index, turn_output in enumerate(output.single_turn_outputs)
+            if turn_output.response_mask is not None
+            and not any(turn_output.response_mask)
+        ]
+        close_fields: dict[str, Any] = {
             "kept_lens": self._declared_kept_lens(binding, output),
             "is_end": {
                 turn_index: turn_output.is_end
                 for turn_index, turn_output in enumerate(output.single_turn_outputs)
             },
         }
+        if masked_turns:
+            close_fields["masked_turns"] = masked_turns
         return output, close_fields, self._trajectory_reward(output)
 
     def _declared_kept_lens(

@@ -14,10 +14,12 @@
 
 """Pure-CPU Qwen-VL image preprocessing and span helpers for SGLang alignment."""
 
+import base64
 import hashlib
 import inspect
 import io
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import MutableMapping, Sequence
@@ -30,6 +32,9 @@ EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processo
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
 _DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
 _IMAGE_CACHE_LOCK = threading.Lock()
+_SPAN_TAG_RE = re.compile(
+    r"^data:[^;,]*;rlinf_span=(\d+)-(\d+);base64,(.+)$", re.DOTALL
+)
 
 
 def qwen_image_processor_policy(
@@ -200,3 +205,59 @@ def validate_image_spans(
         validated.append((start, end))
         cursor = end + 1
     return validated
+
+
+def encode_span_tagged_image_data(
+    raw_images: Sequence[bytes],
+    spans: Sequence[Sequence[int]],
+) -> list[str]:
+    """Encode raw image bytes as RFC 2397 data URLs carrying ``rlinf_span=start-end``.
+
+    ``sglang_router`` deserializes ``POST /generate`` into a typed Rust struct
+    that strips ``sampling_params.custom_params`` while preserving ``image_data``
+    strings verbatim. Tagging each ``image_data`` entry preserves explicit token
+    spans across the router without relying on untyped sampling fields.
+    """
+    if len(raw_images) != len(spans):
+        raise ValueError(
+            f"raw_images ({len(raw_images)}) and spans ({len(spans)}) length mismatch."
+        )
+    encoded: list[str] = []
+    for raw, span in zip(raw_images, spans, strict=True):
+        if (
+            not isinstance(span, (list, tuple))
+            or len(span) != 2
+            or type(span[0]) is not int
+            or type(span[1]) is not int
+            or span[0] < 0
+            or span[1] <= span[0]
+        ):
+            raise ValueError(f"Invalid [start, end) image span: {span!r}.")
+        b64 = base64.b64encode(bytes(raw)).decode("ascii")
+        encoded.append(f"data:image/png;rlinf_span={span[0]}-{span[1]};base64,{b64}")
+    return encoded
+
+
+def extract_span_tagged_image_data(
+    image_data: Any,
+) -> tuple[list[list[int]] | None, Any]:
+    """Unwrap ``rlinf_span=start-end`` data URLs into ``(spans, raw_bytes_list)``."""
+    if not isinstance(image_data, (list, tuple)) or not image_data:
+        return None, image_data
+    matches = [
+        _SPAN_TAG_RE.match(item) if isinstance(item, str) else None
+        for item in image_data
+    ]
+    if not any(matches):
+        return None, image_data
+    if not all(matches):
+        raise ValueError(
+            "Mixed span-tagged and untagged items in image_data are not supported."
+        )
+    spans = [[int(m.group(1)), int(m.group(2))] for m in matches if m is not None]
+    clean_images = [
+        base64.b64decode(m.group(3), validate=True)
+        for m in matches
+        if m is not None
+    ]
+    return spans, clean_images

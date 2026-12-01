@@ -168,7 +168,6 @@ rollout:
     backend_type: server
     align_multimodal_inputs: true
     enable_weights_cpu_backup: true
-    enable_memory_saver: true
     attention_backend: triton
     decode_log_interval: 500000
     use_torch_compile: false

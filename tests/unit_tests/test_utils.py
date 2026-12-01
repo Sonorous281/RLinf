@@ -2193,14 +2193,14 @@ class TestMegatronModelConfig:
                 },
                 False,
             ),
-            (False, {"speculative_algorithm": "NEXTN"}, False),
+            (False, {"speculative_algorithm": "NEXTN"}, True),
             (
                 False,
                 {
                     "speculative_algorithm": "EAGLE",
                     "speculative_draft_model_path": "/unused/checkpoint",
                 },
-                False,
+                True,
             ),
             (
                 False,
