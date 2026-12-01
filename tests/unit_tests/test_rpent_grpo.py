@@ -46,7 +46,7 @@ def test_episode_task_parsing():
         episode_task([raw, raw])
 
 
-def test_merge_prefix_turns_respects_chain_and_budget():
+def test_merge_prefix_turns_respects_chain_prefix_and_seq_length():
     t0 = AgentLoopOutput(
         prompt_ids=[1, 2, 3],
         response_ids=[4, 5],
@@ -86,7 +86,7 @@ def test_merge_prefix_turns_respects_chain_and_budget():
         reward_score=1.0,
         extra_fields={"turn_id": 2, "chain_id": 1, "tool_names": []},
     )
-    merged = merge_prefix_turns([t0, t1, t2], max_scored_tokens=16)
+    merged = merge_prefix_turns([t0, t1, t2])
     assert len(merged) == 2
     assert merged[0].prompt_ids == [1, 2, 3]
     assert merged[0].response_ids == [4, 5, 99, 98, 6, 7]
@@ -95,10 +95,29 @@ def test_merge_prefix_turns_respects_chain_and_budget():
     assert merged[0].multi_modal_inputs == {"k": 1}
     assert merged[0].extra_fields["turn_ids"] == [0, 1]
     assert merged[1].extra_fields["turn_ids"] == [2]
+    # Caller turn buffers are never mutated in place.
+    assert t0.prompt_ids == [1, 2, 3]
+    assert t0.response_ids == [4, 5]
 
-    # Budget split: max_scored_tokens=3 forces t0 and t1 into separate rows.
-    split = merge_prefix_turns([t0, t1], max_scored_tokens=3)
-    assert len(split) == 2
+    # Sequence-length ceiling: len(t1.prompt_ids) + len(t1.response_ids) == 9.
+    assert len(merge_prefix_turns([t0, t1], max_seq_length=8)) == 2
+    assert len(merge_prefix_turns([t0, t1], max_seq_length=9)) == 1
+    with pytest.raises(ValueError, match="max_seq_length"):
+        merge_prefix_turns([t0, t1], max_seq_length=0)
+
+    # Missing logprobs on a subsequent turn clears response_logprobs cleanly.
+    t1_no_lp = AgentLoopOutput(
+        prompt_ids=[1, 2, 3, 4, 5, 99, 98],
+        response_ids=[6, 7],
+        response_text="b",
+        response_logprobs=None,
+        response_weight_versions=None,
+        extra_fields={"turn_id": 1, "chain_id": 0},
+    )
+    merged_no_lp = merge_prefix_turns([t0, t1_no_lp])
+    assert len(merged_no_lp) == 1
+    assert merged_no_lp[0].response_logprobs is None
+    assert merged_no_lp[0].response_weight_versions is None
 
 
 @pytest.mark.parametrize("second", ["robotwin", "metaworld", "maniskill"])
@@ -1841,7 +1860,7 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
         multi_modal_inputs=mm1,
         extra_fields={"turn_id": 1, "chain_id": hist.chain_id},
     )
-    merged = merge_prefix_turns([t0, t1], max_scored_tokens=16)
+    merged = merge_prefix_turns([t0, t1])
     assert len(merged) == 1
     assert merged[0].multi_modal_inputs["mm_token_type_ids"].shape == (
         len(merged[0].prompt_ids) + len(merged[0].response_ids),
@@ -1999,7 +2018,7 @@ def test_rpent_history_alignment_and_rollback() -> None:
         version_end=3,
         extra_fields={"turn_id": 1, "chain_id": 1},
     )
-    merged = merge_prefix_turns([t0, t1], max_scored_tokens=100)
+    merged = merge_prefix_turns([t0, t1])
     assert len(merged) == 1
     assert merged[0].version_start == 2
     assert merged[0].version_end == 3
@@ -2049,6 +2068,29 @@ def test_rpent_config_guards_and_runner_resume() -> None:
     )
     with pytest.raises(ValueError, match="synchronous=False"):
         validate_rpent_async_cfg(bad_async_cfg)
+
+    removed_scored_cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False, "synchronous": True},
+            "tools": {"rpent": {"max_episode_steps": 100}},
+            "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
+            "agentloop": {"max_scored_tokens": 32768},
+        }
+    )
+    with pytest.raises(ValueError, match="max_scored_tokens"):
+        validate_rpent_async_cfg(removed_scored_cfg)
+
+    unchunked_merge_cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False, "synchronous": True},
+            "tools": {"rpent": {"max_episode_steps": 100}},
+            "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
+            "agentloop": {"merge_prefix_turns": True},
+            "actor": {"training_backend": "megatron", "model": {"lm_head_chunk_size": 0}},
+        }
+    )
+    with pytest.raises(ValueError, match="lm_head_chunk_size"):
+        validate_rpent_async_cfg(unchunked_merge_cfg)
 
     # AsyncAgentRunner._load_dataloader_checkpoint delegates to _load_buffer_checkpoint.
     runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
@@ -2292,7 +2334,8 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
     assert int(cfg.algorithm.sampling_params.max_new_tokens) == 10240
     assert int(cfg.agentloop.max_actor_accept_staleness) == 4
-    assert int(cfg.agentloop.max_scored_tokens) == 32768
+    assert "max_scored_tokens" not in cfg.agentloop
+    assert int(cfg.actor.model.lm_head_chunk_size) == 256
     assert int(cfg.agentloop.history_compaction.keep_messages) == 6
     assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
     assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2

@@ -411,35 +411,53 @@ def build_turn_multimodal_inputs(
 
 
 def merge_prefix_turns(
-    turns: list[AgentLoopOutput], max_scored_tokens: int
+    turns: list[AgentLoopOutput], max_seq_length: int | None = None
 ) -> list[AgentLoopOutput]:
-    """Fold consecutive prefix-compatible turns in the same chain into one training row."""
+    """Fold consecutive append-only turns in the same chain up to ``max_seq_length``."""
+    if max_seq_length is not None and max_seq_length <= 0:
+        raise ValueError(f"max_seq_length must be positive, got {max_seq_length}")
     merged: list[AgentLoopOutput] = []
     for turn in turns:
         mask = list(turn.response_mask or [1] * len(turn.response_ids))
         last = merged[-1] if merged else None
-        history = last.prompt_ids + last.response_ids if last else None
+        p_len = len(last.prompt_ids) if last is not None else 0
+        history_len = p_len + len(last.response_ids) if last is not None else 0
         if (
             last is not None
             and turn.extra_fields.get("chain_id") == last.extra_fields.get("chain_id")
-            and turn.prompt_ids[: len(history)] == history
-            and sum(last.response_mask) + sum(mask) <= max_scored_tokens
+            and len(turn.prompt_ids) >= history_len
+            and (
+                max_seq_length is None
+                or len(turn.prompt_ids) + len(turn.response_ids) <= max_seq_length
+            )
+            and turn.prompt_ids[:p_len] == last.prompt_ids
+            and turn.prompt_ids[p_len:history_len] == last.response_ids
         ):
-            gap = len(turn.prompt_ids) - len(history)
-            last.response_ids = (turn.prompt_ids + turn.response_ids)[
-                len(last.prompt_ids) :
-            ]
-            last.response_mask += [0] * gap + mask
+            gap = len(turn.prompt_ids) - history_len
+            if gap > 0:
+                last.response_ids.extend(turn.prompt_ids[history_len:])
+                last.response_mask.extend([0] * gap)
+            last.response_ids.extend(turn.response_ids)
+            last.response_mask.extend(mask)
             if last.response_logprobs is not None:
-                last.response_logprobs += [0.0] * gap + list(turn.response_logprobs)
+                if turn.response_logprobs is None:
+                    last.response_logprobs = None
+                else:
+                    if gap > 0:
+                        last.response_logprobs.extend([0.0] * gap)
+                    last.response_logprobs.extend(turn.response_logprobs)
             if last.response_weight_versions is not None:
                 if turn.response_weight_versions is None:
                     last.response_weight_versions = None
                 else:
-                    carried = last.response_weight_versions[-1]
-                    last.response_weight_versions += [carried] * gap + list(
-                        turn.response_weight_versions
-                    )
+                    if gap > 0:
+                        carried = (
+                            last.response_weight_versions[-1]
+                            if last.response_weight_versions
+                            else (turn.version_start or 0)
+                        )
+                        last.response_weight_versions.extend([carried] * gap)
+                    last.response_weight_versions.extend(turn.response_weight_versions)
             if turn.multi_modal_inputs is not None:
                 last.multi_modal_inputs = turn.multi_modal_inputs
             if last.version_start is not None and turn.version_start is not None:
@@ -461,6 +479,8 @@ def merge_prefix_turns(
         merged.append(
             replace(
                 turn,
+                prompt_ids=list(turn.prompt_ids),
+                response_ids=list(turn.response_ids),
                 response_mask=mask,
                 response_logprobs=None
                 if turn.response_logprobs is None

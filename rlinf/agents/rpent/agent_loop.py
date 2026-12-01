@@ -557,13 +557,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         reward = float(success)
         for turn in turns:
             turn.reward_score = reward
-        max_scored = int(
-            self.cfg.agentloop.get(
-                "max_scored_tokens", self.cfg.algorithm.sampling_params.max_new_tokens
-            )
-        )
+        raw_seq_len = OmegaConf.select(self.cfg, "runner.seq_length", default=None)
+        max_seq_len = None if raw_seq_len is None else int(raw_seq_len)
         output_turns = (
-            merge_prefix_turns(turns, max_scored)
+            merge_prefix_turns(turns, max_seq_length=max_seq_len)
             if self.cfg.agentloop.get("merge_prefix_turns", True)
             else turns
         )

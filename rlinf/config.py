@@ -2763,6 +2763,27 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
                 "loss_scales=['group_level', 'agent_level', 'turn_level'] with "
                 "use_valid_token_scale=False."
             )
+        if OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None) is not None:
+            raise ValueError(
+                "agentloop.max_scored_tokens has been removed; merge_prefix_turns "
+                "folds append-only turns up to runner.seq_length while "
+                "actor.model.lm_head_chunk_size bounds vocabulary projection memory."
+            )
+        if (
+            OmegaConf.select(cfg, "agentloop.merge_prefix_turns", default=True)
+            and OmegaConf.select(cfg, "actor.training_backend", default=None)
+            == "megatron"
+            and OmegaConf.select(cfg, "actor.model", default=None) is not None
+            and int(
+                OmegaConf.select(cfg, "actor.model.lm_head_chunk_size", default=0) or 0
+            )
+            <= 0
+        ):
+            raise ValueError(
+                "RPent merge_prefix_turns=True on Megatron requires "
+                "actor.model.lm_head_chunk_size > 0 to bound multi-turn vocabulary "
+                "projection memory."
+            )
     if not cfg.runner.get("async_mode", False):
         return cfg
     if cfg.runner.get("synchronous", True):
