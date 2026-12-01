@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import dataclasses
 import os
 import time
 from typing import Any, Optional
@@ -37,6 +38,18 @@ from rlinf.workers.rollout_buffer.difficulty_sampler import (
     DifficultySamplerConfig,
     HierarchicalDifficultySampler,
 )
+
+
+def _with_sample_idx(raw_item: Any, idx: int) -> Any:
+    """Return a copy of a dataset entry (``DatasetItem`` dataclass or dict) with ``idx`` set."""
+    if isinstance(raw_item, dict):
+        item = dict(raw_item)
+        item["idx"] = idx
+        return item
+    if dataclasses.is_dataclass(raw_item) and not isinstance(raw_item, type):
+        return dataclasses.replace(raw_item, idx=idx)
+    raw_item.idx = idx
+    return raw_item
 
 
 class RolloutBuffer:
@@ -966,8 +979,7 @@ class RolloutBufferWorker(Worker):
 
             def _draw_single():
                 idx = sampler.sample_index(step_now)
-                item = dict(ds[idx])
-                item["idx"] = idx
+                item = _with_sample_idx(ds[idx], idx)
                 return collate_fn([item])
 
             return await self._run_fetch(_draw_single)
@@ -1012,8 +1024,7 @@ class RolloutBufferWorker(Worker):
 
             def _draw():
                 idx = sampler.sample_index(step_now)
-                item = dict(sub_ds[idx])
-                item["idx"] = idx
+                item = _with_sample_idx(sub_ds[idx], idx)
                 return collate_fn([item])
 
             return await self._run_fetch(_draw)
