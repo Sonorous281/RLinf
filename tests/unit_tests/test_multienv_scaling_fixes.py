@@ -423,7 +423,7 @@ def test_append_only_history_merges_rollout_weight_versions_and_generate_calls()
         is_end=True,
         extra_fields={"chain_id": 0, "turn_id": 1, "generate_calls": 1},
     )
-    merged = merge_prefix_turns([t0, t1], max_scored_tokens=64)
+    merged = merge_prefix_turns([t0, t1], max_seq_length=64)
     assert len(merged) == 1
     row = merged[0]
     assert row.response_ids == [4, 5, 6, 7, 8, 9]

@@ -20,14 +20,14 @@ This example trains Vision-Language-Action reasoning models (`Qwen3.5-4B` throug
 
 | Config | Model / Scale | Mode | Simulators | Key Parallelism & Batching |
 | :--- | :--- | :--- | :--- | :--- |
-| `train_qwen3.8_27b_rpent_async_grpo_6env.yaml` | **27B** (`6` RL nodes = `48× H100` + dedicated Env node) | **Collocated Async GRPO** | All 6 (`libero`, `robotwin`, `robodojo`, `robolab`, `metaworld`, `maniskill`) | Hydra overlay on `5env`: `bs=32 × G=4` (`4`/env floor × 6 = 24 + 8 FCFS), `max_inflight/buffered=40/72`, Trajectory-Mean GRPO, `reject_equal_reward=true` |
-| `train_qwen3.8_27b_rpent_async_grpo_5env.yaml` | **27B** (`6` RL nodes = `48× H100` + `1` dedicated 8-GPU Env node) | **Collocated Async GRPO** | 5 (`libero`, `robotwin`, `robodojo`, `robolab`, `metaworld`) | Rollout `TP=2` (24 replicas), Actor `TP=4, SP=true, CP=2, DP=6`, `agentloop=0-17`, `bs=32 × G=4 = 128` (`4`/env floor + `12` FCFS), `max_inflight/buffered=36/68` |
+| `train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu.yaml` | **27B** (`8` RL nodes = `64× H100` + `3` Env nodes = `24× H100`) | **Collocated Async GRPO** | Stage 1: 4 single-arm envs (`robolab`, `maniskill`, `libero`, `metaworld`) | Rollout `TP=2`, Actor `TP=4, SP=true, CP=2, DP=8`, `bs=128 × G=8`, `max_inflight/buffered=67/195`, CPU optimizer offload, chunked LM head (`256`), aligned multimodal inputs |
+| `train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu.yaml` | **27B** (`64× H100` RL + `24× H100` Env) | **Collocated Async GRPO** | Stage 2: all 6 envs (`robolab`, `robotwin`, `robodojo`, `maniskill`, `libero` + `libero_10`, `metaworld`) | `bs=128 × G=8`, `max_inflight/buffered=84/212`, `HierarchicalDifficultySampler` enabled, strict per-env floor & cap |
+| `train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu.yaml` | **27B** (`64× H100` RL + `24× H100` Env) | **Collocated Async GRPO** | Stage 3: Sim2Real annealing mix across all 6 envs (`robolab` 34%, `metaworld` capped at 6%) | `bs=128 × G=8`, `max_inflight/buffered=78/206`, pairs with `RPENT_SIM2REAL_CONFIG=stage3` + `RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1` |
 | `train_qwen3.5_4b_rpent_grpo.yaml` | **4B** (`1` node: GPUs `0–3` RL, `4–7` Sim/SAM3) | Sync GRPO + oversampling | `libero`, `robotwin` | Base Hydra config: Rollout `TP=1`, Actor `TP=2, SP=true, DP=2`, Trajectory-Mean GRPO (`loss_scales=[group,agent,turn]`, `use_valid_token_scale=false`), `context_window=65536`, `infra_retry_backoff_s=5.0` |
 | `train_qwen3.5_4b_rpent_async_grpo.yaml` | **4B** (`1` node: GPUs `0–3` RL, `4–7` Sim/SAM3) | Collocated Async GRPO | `libero`, `robotwin` | Overlay on base: `pause_mode=retract`, `reject_equal_reward=true`, `max_inflight/buffered=6/10`, `bs=4 × G=8` |
 | `train_qwen3.5_4b_rpent_grpo_5env.yaml` | **4B** (Sync 5-Env) | Sync GRPO + oversampling | 5 (`libero`..`metaworld`) | Overlay on base: `bs=5 × G=8` (`1` group/env, oversampled `10 × 8`) |
 | `train_qwen3.5_4b_rpent_grpo_48gpu.yaml` | **4B** (`4` RL nodes = `32× H100` + dedicated Sim nodes) | Sync GRPO + oversampling | `libero`, `robotwin` | Overlay on base: Rollout `TP=1` (32 replicas), Actor `TP=2, DP=16`, `32 × 8` oversampled `48 × 8 = 384`, collocated `/pool/{sleep,wake}` |
 | `train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml` | **4B** (`4` RL nodes = `32× H100` + dedicated Sim nodes) | Collocated Async GRPO | `libero`, `robotwin` | Overlay on `48gpu`: `reject_equal_reward=true`, `max_inflight/buffered=54/86`, `save_interval=3`, CUDA graphs enabled |
-| `train_qwen3.5_4b_rpent_robolab_smoke.yaml` | **4B** (`4` RL GPUs smoke test) | Sync GRPO | `robolab`, `robotwin` | `max_steps=1`, `bs=2 × G=2`, `seq_length=16384` |
 
 ## Harness v2 Protocol Highlights (F1–F5)
 
@@ -106,7 +106,7 @@ export LD_LIBRARY_PATH="/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/lo
 export PYTHONPATH="${RPENT_ROOT}/envs/rl-overlay:${RPENT_ROOT}/repos/RLinf:${RPENT_ROOT}/repos/RPent:/opt/venv/reason/Megatron-LM"
 
 python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_5env
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu
 ```
 
 For single-node 8-GPU 4B training (sync or async):
@@ -219,13 +219,16 @@ python examples/agent/rpent/prepare_tasks.py \
 From the RLinf checkout, set `RPENT_ROOT` to the directory containing both checkouts and run one training step with the two-pool configuration:
 
 ```bash
-bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_robolab_smoke \
+bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_grpo \
   runner.experiment_name=rpent-maniskill-robotwin-smoke \
+  runner.max_steps=1 data.rollout_batch_size=2 data.sampling_batch_size=2 algorithm.group_size=2 \
   '~env.rpent' \
   "+env.rpent.maniskill.endpoint=${MANISKILL_POOL_URL:-http://127.0.0.1:28567}" \
   "+env.rpent.maniskill.train_data_paths=$PWD/data/maniskill/train.jsonl" \
   +env.rpent.maniskill.rollout_episodes=2 +env.rpent.maniskill.sampling_episodes=2 \
-  '+env.rpent.robotwin=${smoke_pools.robotwin}'
+  "+env.rpent.robotwin.endpoint=${ROBOTWIN_POOL_URL:-http://127.0.0.1:28562}" \
+  "+env.rpent.robotwin.train_data_paths=$PWD/data/robotwin/train.jsonl" \
+  +env.rpent.robotwin.rollout_episodes=2 +env.rpent.robotwin.sampling_episodes=2
 ```
 
 ## Unit Tests

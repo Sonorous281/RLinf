@@ -7,8 +7,8 @@
 # - libero    (agentview + wrist, 512x512):                      min 28 / max 36 (target 32 = 25.0%)
 # - metaworld (controlled weight, capped at 28):                 min 24 / max 28 (target 28 = 21.9%)
 #
-# Concurrency (24x H100 env fleet -> 672 concurrent physical slots = 84 inflight groups):
-# - robolab: 144w (18g) | maniskill: 144w (18g) | libero: 192w (24g) | metaworld: 192w (24g)
+# Concurrency (fits 1:1 on the shared 24x H100 6-env fleet -> 536 active slots = 67 inflight groups):
+# - robolab: 128s (16g) | maniskill: 120s (15g) | libero: 144s (18g) | metaworld: 144s (18g)
 # - DifficultyAwareSampler defaults to false in Stage 1 (uniform exploration); set
 #   rollout_buffer.difficulty_sampler.enabled=true on CLI to activate frontier weighting early.
 defaults:
@@ -53,7 +53,7 @@ algorithm:
 
 data:
   rollout_batch_size: 128
-  sampling_batch_size: 84
+  sampling_batch_size: 67
 
 env:
   rpent: ${stage1_4env_88gpu_pools}
@@ -63,26 +63,26 @@ stage1_4env_88gpu_pools:
     endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train_stage1.jsonl
     rollout_episodes: 256     # min floor: 32 groups x 8 episodes
-    sampling_episodes: 144    # max inflight: 18 groups x 8 episodes (6w/GPU x 24 GPUs)
+    sampling_episodes: 128    # max inflight: 16 groups x 8 episodes (16 Cohort-8 workers across 24 GPUs)
   maniskill:
     endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
     rollout_episodes: 224     # min floor: 28 groups x 8 episodes
-    sampling_episodes: 144    # max inflight: 18 groups x 8 episodes (6w/GPU x 24 GPUs)
+    sampling_episodes: 120    # max inflight: 15 groups x 8 episodes (5w/GPU x 24 GPUs)
   libero:
     endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
     rollout_episodes: 224     # min floor: 28 groups x 8 episodes
-    sampling_episodes: 192    # max inflight: 24 groups x 8 episodes (8w/GPU x 24 GPUs)
+    sampling_episodes: 144    # max inflight: 18 groups x 8 episodes (6w/GPU x 24 GPUs)
   metaworld:
     endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
     rollout_episodes: 192     # min floor: 24 groups x 8 episodes
-    sampling_episodes: 192    # max inflight: 24 groups x 8 episodes (8w/GPU x 24 GPUs)
+    sampling_episodes: 144    # max inflight: 18 groups x 8 episodes (6w/GPU x 24 GPUs)
 
 rollout_buffer:
-  max_inflight_groups: 84
-  max_buffered_groups: 220
+  max_inflight_groups: 67
+  max_buffered_groups: 195
   max_dropped_groups_per_step: 256        # infra/runtime error circuit breaker only
   max_equal_reward_drops_per_step: 512    # surplus throttle without hard crash
   min_groups_per_task:
@@ -96,15 +96,15 @@ rollout_buffer:
     libero: 36
     metaworld: 28
   max_inflight_per_task:
-    robolab: 18
-    maniskill: 18
-    libero: 24
-    metaworld: 24
+    robolab: 16
+    maniskill: 15
+    libero: 18
+    metaworld: 18
   max_buffered_per_task:
-    robolab: 60
-    maniskill: 56
-    libero: 56
-    metaworld: 48
+    robolab: 54
+    maniskill: 48
+    libero: 48
+    metaworld: 45
   difficulty_sampler:
     enabled: false
     ema_alpha: 0.3
@@ -120,7 +120,6 @@ rollout_buffer:
 agentloop:
   task_name: rpent
   max_actor_accept_staleness: 4
-  max_scored_tokens: 32768
   mask_truncated_turn: false
   history_compaction:
     keep_messages: 6
