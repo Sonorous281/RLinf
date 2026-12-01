@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+from rlinf.workers.rollout.sglang_server_args import resolve_extra_env
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
 from . import Engine, io_struct
@@ -230,34 +231,6 @@ class SGLangServerBackend(RolloutBackend):
             return (None, None)
         return self._process.poll_child_failure()
 
-    def _build_server_extra_env(self, session_server_enabled: bool) -> dict[str, str]:
-        """Build subprocess environment overrides for the spawned SGLang server."""
-        # With the session server, the router's forwarding client holds
-        # idle connections to the engines for 50 s (sgl-model-gateway
-        # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
-        # sglang-router 0.3.x; the CLI flag of newer routers defaults to
-        # the same). The engine's uvicorn keep-alive must outlive that or
-        # the router reuses a connection the engine just closed
-        # (ECONNRESET race); validate_session_server_cfg checks the
-        # configured values. Without the session server, uvicorn's
-        # default of 5 s stays.
-        extra_env: dict[str, str] = {}
-        if session_server_enabled:
-            extra_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = str(
-                self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-            )
-        from rlinf.config import rollout_aligns_multimodal_inputs
-
-        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
-            from rlinf.hybrid_engines.sglang.multimodal import (
-                EXTERNAL_MM_PROCESSOR_PACKAGE,
-            )
-
-            extra_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
-                EXTERNAL_MM_PROCESSOR_PACKAGE
-            )
-        return extra_env
-
     async def initialize(self) -> None:
         # Loopback unless the session server opens the data plane to
         # other nodes. advertise_host=None lets SGLangServerProcess
@@ -268,15 +241,42 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
+        # With the session server, the router's forwarding client holds
+        # idle connections to the engines for 50 s (sgl-model-gateway
+        # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
+        # sglang-router 0.3.x; the CLI flag of newer routers defaults to
+        # the same). The engine's uvicorn keep-alive must outlive that or
+        # the router reuses a connection the engine just closed
+        # (ECONNRESET race); validate_session_server_cfg checks the
+        # configured values. Without the session server, uvicorn's
+        # default of 5 s stays.
+        sglang_cfg = OmegaConf.select(
+            self._rlinf_ctx.cfg, "rollout.sglang", default=None
+        )
+        engine_keep_alive_s = (
+            self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+            if session_server_enabled
+            else None
+        )
+        extra_env = (
+            resolve_extra_env(
+                sglang_cfg,
+                session_server_enabled=session_server_enabled,
+                engine_keep_alive_s=engine_keep_alive_s,
             )
-        extra_env = self._build_server_extra_env(session_server_enabled)
+            or {}
+        )
+        from rlinf.config import rollout_aligns_multimodal_inputs
+
+        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                EXTERNAL_MM_PROCESSOR_PACKAGE,
+            )
+
+            extra_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
+                EXTERNAL_MM_PROCESSOR_PACKAGE
+            )
+        extra_env = extra_env or None
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,

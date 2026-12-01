@@ -402,6 +402,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                 "Aligned multimodal rollouts require the default SGLang rollout worker, "
                 f"got rollout.sglang.serving_mode={serving_mode!r}."
             )
+        from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
+
+        validate_sglang_config(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -466,22 +469,22 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "Qwen3.5 does not support an external draft checkpoint; "
                     f"expected {cfg.model.model_path!r}, got {draft_path!r}."
                 )
-                if not load_mtp:
-                    assert algorithm is None and draft_path is None, (
-                        "Qwen3.5 speculative decoding requires load_mtp=True; "
-                        f"got algorithm={algorithm!r}, draft={draft_path!r}."
-                    )
-                if load_mtp:
-                    assert algorithm is None or algorithm.upper() in (
+                spec_enabled = (
+                    algorithm is not None and str(algorithm).upper() != "NONE"
+                )
+                if load_mtp or spec_enabled:
+                    assert algorithm is None or str(algorithm).upper() in (
                         "NEXTN",
                         "EAGLE",
                     ), (
-                        "actor.model.load_mtp=True requires NEXTN or its EAGLE "
+                        "Qwen3.5 speculative decoding requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
-                    if mamba_strategy is None:
-                        mamba_strategy = "no_buffer"
+                    mamba_strategy = (
+                        cfg.sglang.get("mamba_scheduler_strategy")
+                        or cfg.sglang.get("mamba_radix_cache_strategy")
+                        or "no_buffer"
+                    )
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -493,6 +496,17 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+                    if (
+                        not load_mtp
+                        and mamba_strategy == "no_buffer"
+                        and not cfg.sglang.get("disable_radix_cache", False)
+                    ):
+                        raise ValueError(
+                            "Inference-only MTP (actor.model.load_mtp=False) with prefix "
+                            "caching enabled requires mamba_scheduler_strategy='extra_buffer' "
+                            "(or mamba_radix_cache_strategy='extra_buffer') to avoid severe "
+                            "throughput degradation on hybrid Mamba/GDN models."
+                        )
 
         else:
             if qwen_megatron and load_mtp:
@@ -3136,6 +3150,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"({router_pool_idle}): the router's forwarding client would "
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
+        )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
         )
     try:
         import sglang_router  # noqa: F401
