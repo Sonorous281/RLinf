@@ -17,6 +17,7 @@ import contextvars
 import copy
 import json
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -314,7 +315,7 @@ class AgentLoopWorker(Worker):
         self._idle_seconds = 0.0
         self._idle_window_start = None
         self._idle_since = None
-        self._multimodal_image_cache: dict = {}
+        self._multimodal_image_cache: OrderedDict = OrderedDict()
 
     def init_worker(
         self,

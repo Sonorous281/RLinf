@@ -1313,7 +1313,6 @@ class DynamicRolloutResult:
             for key in (
                 "response_mask",
                 "recomputed_logprobs",
-                "ref_logprobs",
                 "rollout_logprobs",
                 "ref_logprobs",
                 "advantages",
@@ -1333,7 +1332,6 @@ class DynamicRolloutResult:
             # Copy fixed token targets at each turn's disjoint action positions.
             for key in [
                 "recomputed_logprobs",
-                "ref_logprobs",
                 "rollout_logprobs",
                 "ref_logprobs",
                 "advantages",
@@ -1517,8 +1515,6 @@ class DynamicRolloutResult:
             ),
         )
 
-        for result in rollout_results:
-            result._validate_image_rows()
         carry_payloads = any(
             _has_image_payload(res.multi_modal_inputs) for res in rollout_results
         )
