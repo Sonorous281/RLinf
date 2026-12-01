@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from typing import Optional
 
 import torch
@@ -42,11 +42,8 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.hybrid_engines.megatron.utils import (
     align_next_token_scores,
-    output_layer_positions,
     postprocess_ragged_seqs,
-    prepare_ragged_model_inputs,
     preprocess_ragged_seqs,
-    supports_fp32_output,
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.data_iter_utils import (
@@ -84,17 +81,19 @@ from rlinf.workers.rollout.session_server.assembly import (
 )
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
-_RESPONSE_LOGPROB_CHUNK_SIZE = 256
-
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     """The class for running the actor training using Megatron."""
+
+    lm_head_chunk_size: int = 0
 
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement, role="actor"
     ):
         super().__init__(cfg, placement)
-        self.response_only_logits = cfg.actor.get("response_only_logits", False)
+        self.lm_head_chunk_size = (
+            cfg.actor.model.get("lm_head_chunk_size", 0) if role == "actor" else 0
+        )
         self._init_auto_scheduler(role)
         # Set by run_training for the duration of a training call and read
         # by _assemble_delivery.
@@ -181,79 +180,115 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.torch_platform.current_device(),
         )
 
+    def model_provider_func(self, pre_process, post_process, config=None, **kwargs):
+        model = super().model_provider_func(pre_process, post_process, config, **kwargs)
+        if self.lm_head_chunk_size and post_process:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            install_chunked_projection(model)
+        return model
+
+    def _provide_bridge_model(self, ddp_config):
+        if self.lm_head_chunk_size:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            def prepare(models):
+                for model in models:
+                    install_chunked_projection(model, bridge=True)
+                return models
+
+            self.provider.register_pre_wrap_hook(prepare)
+        return super()._provide_bridge_model(ddp_config)
+
     def _score_packed_tokens(
         self,
         model,
-        module,
-        model_inputs,
+        input_ids,
+        attention_mask,
+        position_ids,
+        packed_params,
         label,
         label_mask,
         *,
         mtp_labels=None,
         mtp_loss_mask=None,
+        **model_forward_kwargs,
     ):
-        """Project packed tokens and return scores in their original positions."""
         temperature = self.cfg.algorithm.sampling_params.temperature
-        response_only = getattr(self, "response_only_logits", False)
-        calculate_entropy = getattr(self, "calculate_entropy", False)
-        positions = None
-        projection = nullcontext()
-        if response_only and module.post_process:
-            positions = label_mask[0].nonzero(as_tuple=True)[0]
-            if positions.numel() == 0:
-                positions = positions.new_zeros(1)
-            projection = output_layer_positions(module, positions)
+        chunk_size = getattr(self, "lm_head_chunk_size", 0)
+        if chunk_size:
+            module = unwrap_model(model)
+            if module.post_process:
+                from rlinf.hybrid_engines.megatron.output_projection import (
+                    chunked_scoring,
+                )
 
-        actor_cfg = self.cfg.get("actor") if hasattr(self.cfg, "get") else None
-        chunk_size = actor_cfg.get("logprob_chunk_size", 0) if actor_cfg else 0
-        scale_in_softmax = response_only and not calculate_entropy
+                ddp_config = getattr(model, "ddp_config", None)
+                need_dummy_grad = (
+                    bool(ddp_config.overlap_grad_reduce)
+                    if ddp_config is not None
+                    else True
+                )
+                forward_kwargs = dict(model_forward_kwargs)
+                if mtp_labels is not None:
+                    forward_kwargs["labels"] = mtp_labels
+                    if mtp_loss_mask is not None:
+                        forward_kwargs["loss_mask"] = mtp_loss_mask.float()
+                with chunked_scoring(
+                    module,
+                    labels=label,
+                    label_mask=label_mask,
+                    temperature=temperature,
+                    chunk_size=chunk_size,
+                    calculate_entropy=self.calculate_entropy,
+                    need_dummy_grad=need_dummy_grad,
+                ) as captured:
+                    scores = model(
+                        input_ids=input_ids.contiguous(),
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        packed_seq_params=packed_params,
+                        **forward_kwargs,
+                    )
+                output = {"log_probs": scores.squeeze(-1).contiguous()}
+                if self.calculate_entropy:
+                    output["entropy"] = captured["entropy"].detach().contiguous()
+                return output
 
         def process_logits(logits, label, label_mask):
             assert logits.shape[:2] == label.shape == label_mask.shape
-            if calculate_entropy:
+            if self.calculate_entropy:
                 entropy, log_probs = vocab_parallel_entropy_and_log_probs(
                     logits, label, calculate_entropy_loss=self.calculate_entropy_loss
                 )
-                output = {"entropy": entropy}
-            else:
-                log_probs = vocab_parallel_log_probs_from_logits(
-                    logits,
-                    label,
-                    chunk_size=chunk_size
-                    or (_RESPONSE_LOGPROB_CHUNK_SIZE if scale_in_softmax else 0),
-                    temperature=temperature if scale_in_softmax else 1.0,
-                )
-                output = {}
-            output["log_probs"] = log_probs.masked_fill(~label_mask, 0.0)
-            return output
+                return {
+                    "log_probs": log_probs.masked_fill(~label_mask, 0.0),
+                    "entropy": entropy,
+                }
+            log_probs = vocab_parallel_log_probs_from_logits(logits, label)
+            return {"log_probs": log_probs.masked_fill(~label_mask, 0.0)}
 
-        with projection:
-            output = self.custom_forward(
-                model,
-                **model_inputs,
-                sequence_parallel=self.transformer_config.sequence_parallel,
-                logits_processor=process_logits,
-                logits_processor_args={
-                    "label": label if positions is None else label[:, positions],
-                    "label_mask": label_mask
-                    if positions is None
-                    else label_mask[:, positions],
-                },
-                mtp_labels=mtp_labels,
-                mtp_loss_mask=mtp_loss_mask,
-                temperature=1.0 if scale_in_softmax else temperature,
-                **(
-                    {"fp32_output": False}
-                    if scale_in_softmax and supports_fp32_output(model)
-                    else {}
-                ),
-            )
-        if positions is None:
-            return output
-        return {
-            key: value.new_zeros(label.shape).index_copy(1, positions, value)
-            for key, value in output.items()
-        }
+        return self.custom_forward(
+            model,
+            input_ids,
+            attention_mask,
+            position_ids,
+            sequence_parallel=self.transformer_config.sequence_parallel,
+            logits_processor=process_logits,
+            logits_processor_args={
+                "label": label,
+                "label_mask": label_mask,
+            },
+            mtp_labels=mtp_labels,
+            mtp_loss_mask=mtp_loss_mask,
+            temperature=temperature,
+            packed_seq_params=packed_params,
+            **model_forward_kwargs,
+        )
 
     def get_forward_step_func(self):
         """Acquire the forward step function for the model."""
@@ -268,38 +303,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             lengths = [len(row) for row in rows]
             labels = [torch.cat((row[1:], row.new_zeros(1))) for row in rows]
             label, _ = preprocess_ragged_seqs(labels)
-            module = unwrap_model(model)
-            if "multi_modal_inputs" in batch:
-                input_ids, packed_params = preprocess_ragged_seqs(rows)
-                position_ids, _ = preprocess_ragged_seqs(
-                    [torch.arange(n, device=input_ids.device) for n in lengths]
-                )
-                inputs_ctx = self.ragged_model_inputs(
-                    batch, module, input_ids, position_ids, packed_params
-                )
-            else:
-                input_ids, attention_mask, position_ids, packed_params = (
-                    prepare_ragged_model_inputs(rows, model)
-                )
-                inputs_ctx = nullcontext(
-                    {
-                        "input_ids": input_ids,
-                        "attention_mask": attention_mask,
-                        "position_ids": position_ids,
-                        "packed_seq_params": packed_params,
-                    }
-                )
-            if getattr(self, "response_only_logits", False):
-                # Shift in each trajectory before the packing step inserts TP padding.
-                masks = [
-                    torch.cat((mask[1:], mask.new_zeros(1))).to(input_ids.device)
-                    for mask in batch["response_mask"]
-                ]
-            else:
-                masks = [
-                    torch.arange(n, device=input_ids.device) < n - 1 for n in lengths
-                ]
-            label_mask, _ = preprocess_ragged_seqs(masks)
+            label_mask, _ = preprocess_ragged_seqs(
+                [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
+            )
             train_mtp = self.return_loss and getattr(self, "trains_mtp", False)
             mtp_mask = None
             if train_mtp:
@@ -310,17 +316,35 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 mtp_mask, _ = preprocess_ragged_seqs(
                     [torch.cat((mask[1:], mask.new_zeros(1))) for mask in response_rows]
                 )
-            with inputs_ctx as model_inputs:
-                output = MAMegatronActor._score_packed_tokens(
-                    self,
-                    model,
-                    module,
-                    model_inputs,
-                    label,
-                    label_mask,
-                    mtp_labels=label if train_mtp else None,
-                    mtp_loss_mask=mtp_mask,
+            module = unwrap_model(model)
+            model_inputs = self.ragged_model_inputs(batch, module, rows)
+            packed_params = model_inputs["packed_seq_params"]
+            extra_forward = {
+                key: value
+                for key, value in model_inputs.items()
+                if key
+                not in (
+                    "input_ids",
+                    "attention_mask",
+                    "position_ids",
+                    "packed_seq_params",
                 )
+            }
+            score_tokens = getattr(self, "_score_packed_tokens", None)
+            if score_tokens is None:
+                score_tokens = partial(MAMegatronActor._score_packed_tokens, self)
+            output = score_tokens(
+                model,
+                model_inputs["input_ids"],
+                model_inputs["attention_mask"],
+                model_inputs["position_ids"],
+                packed_params,
+                label,
+                label_mask,
+                mtp_labels=label if train_mtp else None,
+                mtp_loss_mask=mtp_mask,
+                **extra_forward,
+            )
 
             if module.post_process:
                 output_rows = {
@@ -339,7 +363,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     )
                 width = self.cfg.actor.model.encoder_seq_length
                 output = DynamicRolloutResult.materialize_actor_batch(
-                    output_rows, width, 0, input_ids.device
+                    output_rows, width, 0, rows[0].device
                 )
                 batch = DynamicRolloutResult.materialize_actor_batch(
                     {
@@ -356,7 +380,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     },
                     width,
                     self.tokenizer.eos_token_id,
-                    input_ids.device,
+                    rows[0].device,
                 )
 
             if not self.return_loss:
@@ -537,9 +561,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._payload_channels = payload_channels
 
         batch, rollout_results = self.get_step_batch(input_channel)
-        from rlinf.utils.image_replay import cleanup_replay_dirs, collect_replay_dirs
-
-        step_replay_dirs = collect_replay_dirs(batch.get("multi_modal_inputs"))
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -636,14 +657,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         # Gather weights if overlap_param_gather before the next weight sync
         self._gather_weights_among_dp()
-
-        if step_replay_dirs and (self.cfg.actor.get("multimodal") or {}).get(
-            "cleanup_after_step", True
-        ):
-            # Ensure every TP/CP/PP/DP rank has finished reading replay files.
-            torch.distributed.barrier()
-            if self.is_data_io_rank:
-                cleanup_replay_dirs(step_replay_dirs)
 
         if fixed_ppo_targets:
             clear_memory()

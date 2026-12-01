@@ -13,8 +13,8 @@
 # limitations under the License.
 
 import time
-from contextlib import contextmanager, nullcontext
-from functools import cached_property, partial
+from contextlib import nullcontext
+from functools import partial
 from typing import Callable, ContextManager, Iterator, Optional
 
 import torch
@@ -42,7 +42,10 @@ from rlinf.data.schema.reasoning_results import (
 from rlinf.hybrid_engines.megatron.megatron_model_manager import (
     MegatronModelManager,
 )
-from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
+from rlinf.hybrid_engines.megatron.utils import (
+    collect_mtp_loss,
+    prepare_ragged_model_inputs,
+)
 from rlinf.scheduler import Channel, Worker
 from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_channel,
@@ -1447,44 +1450,32 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
-    @cached_property
-    def multimodal_preparer(self):
-        from rlinf.utils.multimodal import MultimodalBatchPreparer
-
-        settings = self.role_cfg.get("multimodal") or {}
-        return MultimodalBatchPreparer(
-            self.cfg.rollout.model.model_path,
-            prefetch_batches=settings.get("prefetch_batches", 0),
-            prefetch_bytes=settings.get("prefetch_bytes", 0),
-        )
-
-    @contextmanager
-    def data_iterator_context(self, iterator):
-        settings = self.role_cfg.get("multimodal") or {}
-        if not settings.get("prefetch_batches", 0):
-            with super().data_iterator_context(iterator) as data:
-                yield data
-            return
-        with self.multimodal_preparer.iterator_context(iterator) as prepared:
-            yield self.make_data_iterator_list(prepared)
-
-    def ragged_model_inputs(self, batch, model, input_ids, position_ids, packed_params):
+    def ragged_model_inputs(
+        self, batch: DynamicActorBatch, model: torch.nn.Module, rows: list[torch.Tensor]
+    ) -> dict:
+        """Prepare ragged forward inputs for text-only or multimodal microbatches."""
         if "multi_modal_inputs" in batch:
-            from rlinf.hybrid_engines.megatron.qwen_vl_inputs import (
-                ragged_qwen_vl_inputs,
+            from rlinf.config import rollout_aligns_multimodal_inputs
+
+            if not rollout_aligns_multimodal_inputs(self.cfg):
+                raise ValueError(
+                    f"Received multi_modal_inputs on {self.role} with "
+                    "rollout.sglang.align_multimodal_inputs disabled."
+                )
+            from rlinf.hybrid_engines.megatron.multimodal_inputs import (
+                ragged_multimodal_inputs,
             )
 
-            return ragged_qwen_vl_inputs(
-                batch, self.multimodal_preparer, model, packed_params, input_ids.device
-            )
-        return nullcontext(
-            {
-                "input_ids": input_ids,
-                "position_ids": position_ids,
-                "attention_mask": None,
-                "packed_seq_params": packed_params,
-            }
+            return ragged_multimodal_inputs(batch, model, rows, aligned_mode=True)
+        input_ids, attention_mask, position_ids, packed_params = (
+            prepare_ragged_model_inputs(rows, model)
         )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "packed_seq_params": packed_params,
+        }
 
     def _receive_rollout_result(
         self, channel: Channel

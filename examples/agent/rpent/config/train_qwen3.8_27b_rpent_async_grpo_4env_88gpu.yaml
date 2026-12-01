@@ -104,7 +104,6 @@ rollout_buffer:
 agentloop:
   task_name: rpent
   max_actor_accept_staleness: 4
-  max_scored_tokens: 32768
   history_compaction:
     keep_messages: 6
     keep_recent_images: 2

@@ -12,4 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SGLang external processors for token-preserving agent rollouts."""
+"""CPU helpers and constants for span-aligned SGLang multimodal rollouts.
+
+External SGLang processors live under ``rlinf.hybrid_engines.sglang.multimodal.processors``
+so CPU agent/worker processes do not import ``sglang.srt.*`` eagerly.
+"""
+
+from .qwen_vl import (
+    EXTERNAL_MM_PROCESSOR_PACKAGE,
+    IMAGE_SPANS_PARAM,
+    MIN_MULTIMODAL_SGLANG_VERSION,
+    ensure_multimodal_processor_env,
+    process_single_image,
+    qwen_image_processor_policy,
+    validate_image_spans,
+)
+
+__all__ = [
+    "EXTERNAL_MM_PROCESSOR_PACKAGE",
+    "IMAGE_SPANS_PARAM",
+    "MIN_MULTIMODAL_SGLANG_VERSION",
+    "ensure_multimodal_processor_env",
+    "process_single_image",
+    "qwen_image_processor_policy",
+    "validate_image_spans",
+]

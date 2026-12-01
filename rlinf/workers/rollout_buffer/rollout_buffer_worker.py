@@ -981,20 +981,14 @@ class RolloutBufferWorker(Worker):
     async def _release_payload(
         self, metadata: GroupMetadata, result: Any = None
     ) -> None:
-        """Drop a discarded group's payload from its channel and clean disk replay images.
+        """Drop a discarded group's payload from its channel.
 
         The actor fetches payloads by key, so a group dropped here would
         never be fetched and its queue would hold the container forever.
         Metadata without a payload ref (the channel path) owns nothing to
-        release from channels, but may still own on-disk image replay files.
+        release from channels.
         """
-        if result is not None:
-            from rlinf.utils.image_replay import (
-                cleanup_replay_dirs,
-                collect_result_replay_dirs,
-            )
-
-            cleanup_replay_dirs(collect_result_replay_dirs(result))
+        _ = result
         ref = metadata.payload_ref
         if ref is None:
             return
@@ -1126,17 +1120,6 @@ class RolloutBufferWorker(Worker):
             self.buffer.dataloader.load_state_dict(state_dict)
 
     async def stop(self):
-        """Cancel the resident coroutines and clean up buffered replay images."""
+        """Cancel the resident coroutines."""
         if self._resident_task is not None and not self._resident_task.done():
             self._resident_task.cancel()
-        from rlinf.utils.image_replay import (
-            cleanup_replay_dirs,
-            collect_result_replay_dirs,
-        )
-
-        replay_dirs: set = set()
-        for task in self.buffer.tasks.values():
-            for _metadata, buffered_result in task["buffer"].values():
-                replay_dirs.update(collect_result_replay_dirs(buffered_result))
-        if replay_dirs:
-            cleanup_replay_dirs(replay_dirs)

@@ -37,17 +37,47 @@ if TYPE_CHECKING:
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo, get_batch_size
 
 
+def _has_image_payload(payloads: Optional[list[Optional[dict]]]) -> bool:
+    """Return True when at least one row carries a non-empty multimodal payload."""
+    return payloads is not None and any(payloads)
+
+
+def _validate_image_rows(
+    payloads: Optional[list[Optional[dict]]], num_sequence: int
+) -> None:
+    if payloads is not None and len(payloads) != num_sequence:
+        raise ValueError(
+            "multi_modal_inputs must contain one entry per sequence (use None for text rows): "
+            f"expected {num_sequence}, got {len(payloads)}."
+        )
+
+
 def _align_image_batches(batches: list[dict]) -> list[dict]:
     """Supply empty slots only for batches that have no image column at all."""
     if not any("multi_modal_inputs" in batch for batch in batches):
         return batches
+    has_images = False
+    for batch in batches:
+        if "multi_modal_inputs" in batch:
+            nrows = len(batch["input_ids"])
+            payloads = batch["multi_modal_inputs"]
+            if len(payloads) != nrows:
+                raise ValueError(
+                    "multi_modal_inputs must contain one entry per sequence: "
+                    f"expected {nrows}, got {len(payloads)}."
+                )
+            if _has_image_payload(payloads):
+                has_images = True
+    if not has_images:
+        return [
+            {key: value for key, value in batch.items() if key != "multi_modal_inputs"}
+            for batch in batches
+        ]
     aligned = []
     for batch in batches:
         nrows = len(batch["input_ids"])
         if "multi_modal_inputs" not in batch:
             batch = {**batch, "multi_modal_inputs": [None] * nrows}
-        elif len(batch["multi_modal_inputs"]) != nrows:
-            raise ValueError("multi_modal_inputs must contain one entry per sequence")
         aligned.append(batch)
     return aligned
 
@@ -90,13 +120,7 @@ class RolloutResult:
     task_name: Optional[str] = None
 
     def _validate_image_rows(self) -> None:
-        if (
-            self.multi_modal_inputs is not None
-            and len(self.multi_modal_inputs) != self.num_sequence
-        ):
-            raise ValueError(
-                "multi_modal_inputs must contain one entry per sequence (use None for text rows)"
-            )
+        _validate_image_rows(self.multi_modal_inputs, self.num_sequence)
 
     @property
     def batch_size(self):
@@ -311,7 +335,7 @@ class RolloutResult:
         # One decision for the whole list: a result without images still pads
         # its rows once any result carries payloads.
         carry_payloads = any(
-            res.multi_modal_inputs is not None for res in rollout_results
+            _has_image_payload(res.multi_modal_inputs) for res in rollout_results
         )
         for res in rollout_results:
             merged_result.prompt_lengths.extend(res.prompt_lengths)
@@ -365,8 +389,8 @@ class RolloutResult:
                 )
             # Rows without images keep their slot, so the merged list stays
             # aligned with the merged row order.
-            payloads = res.multi_modal_inputs
-            if payloads is not None or carry_payloads:
+            if carry_payloads:
+                payloads = res.multi_modal_inputs
                 if payloads is None:
                     payloads = [None] * res.num_sequence
                 if merged_result.multi_modal_inputs is None:
@@ -690,9 +714,7 @@ class RolloutResult:
         self._validate_image_rows()
         # Rows are aligned with the payload list, so any row with images makes
         # the entry meaningful; a leading text-only row must not hide it.
-        if self.multi_modal_inputs is not None and any(
-            entry is not None for entry in self.multi_modal_inputs
-        ):
+        if _has_image_payload(self.multi_modal_inputs):
             batch["multi_modal_inputs"] = list(self.multi_modal_inputs)
 
         if self.advantages is not None:
@@ -991,6 +1013,9 @@ class DynamicRolloutResult:
     extra_fields_traj: Optional[dict] = None  # [group_size]
     extra_fields_group: Optional[dict] = None  # [1]
 
+    def _validate_image_rows(self) -> None:
+        _validate_image_rows(self.multi_modal_inputs, self.num_sequence)
+
     def group_metadata(self) -> GroupMetadata:
         """Summarize this group for routing and filtering decisions.
 
@@ -1054,9 +1079,8 @@ class DynamicRolloutResult:
                         "Response mask length must match the response span"
                     )
                 target[start:] = torch.as_tensor(mask, dtype=torch.bool)
-        if self.multi_modal_inputs is not None:
-            if len(self.multi_modal_inputs) != self.num_sequence:
-                raise ValueError("Image payload count must match the number of rows")
+        self._validate_image_rows()
+        if _has_image_payload(self.multi_modal_inputs):
             batch["multi_modal_inputs"] = list(self.multi_modal_inputs)
         if self.rewards is not None:
             batch["rewards"] = (
@@ -1289,8 +1313,8 @@ class DynamicRolloutResult:
             for key in (
                 "response_mask",
                 "recomputed_logprobs",
-                "ref_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",
@@ -1308,8 +1332,8 @@ class DynamicRolloutResult:
             # Copy fixed token targets at each turn's disjoint action positions.
             for key in [
                 "recomputed_logprobs",
-                "ref_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",
@@ -1466,6 +1490,8 @@ class DynamicRolloutResult:
         """
 
         assert len(rollout_results) > 0, "No rollout results to merge."
+        for res in rollout_results:
+            res._validate_image_rows()
         if len(rollout_results) == 1:
             return rollout_results[0]
 
@@ -1490,7 +1516,7 @@ class DynamicRolloutResult:
         )
 
         carry_payloads = any(
-            res.multi_modal_inputs is not None for res in rollout_results
+            _has_image_payload(res.multi_modal_inputs) for res in rollout_results
         )
         if any(res.response_mask is not None for res in rollout_results):
             merged_result.response_mask = [
@@ -1527,10 +1553,6 @@ class DynamicRolloutResult:
                 payloads = res.multi_modal_inputs
                 if payloads is None:
                     payloads = [None] * res.num_sequence
-                elif len(payloads) != res.num_sequence:
-                    raise ValueError(
-                        "Image payload count must match the number of rows"
-                    )
                 merged_result.multi_modal_inputs = (
                     merged_result.multi_modal_inputs or []
                 ) + list(payloads)
@@ -1593,6 +1615,7 @@ class DynamicRolloutResult:
             A list of split DynamicRolloutResult objects
         """
 
+        rollout_result._validate_image_rows()
         num_sequence = rollout_result.num_sequence
         if sum(num_sequence_per_group) != num_sequence:
             raise ValueError("sum(num_sequence_per_group) != num_sequence")
@@ -1640,6 +1663,12 @@ class DynamicRolloutResult:
             if rollout_result.ref_logprobs is not None:
                 split_ref_logprobs = rollout_result.ref_logprobs[start_idx:end_idx]
 
+            split_multi_modal_inputs = None
+            if rollout_result.multi_modal_inputs is not None:
+                slice_payloads = rollout_result.multi_modal_inputs[start_idx:end_idx]
+                if _has_image_payload(slice_payloads):
+                    split_multi_modal_inputs = slice_payloads
+
             # construct the split DynamicRolloutResult
             split_result = DynamicRolloutResult(
                 num_sequence=split_size,
@@ -1647,9 +1676,7 @@ class DynamicRolloutResult:
                 idx_to_traj=split_idx_to_traj,
                 input_ids=split_input_ids,
                 rollout_logprobs=split_rollout_logprobs,
-                multi_modal_inputs=rollout_result.multi_modal_inputs[start_idx:end_idx]
-                if rollout_result.multi_modal_inputs is not None
-                else None,
+                multi_modal_inputs=split_multi_modal_inputs,
                 recomputed_logprobs=split_recomputed_logprobs,
                 ref_logprobs=split_ref_logprobs,
                 prompt_lengths=split_prompt_lengths,

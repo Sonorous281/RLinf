@@ -46,14 +46,14 @@ def test_episode_task_parsing():
         episode_task([raw, raw])
 
 
-def test_merge_prefix_turns_respects_chain_and_budget():
+def test_merge_prefix_turns_respects_chain_prefix_and_seq_length():
     t0 = AgentLoopOutput(
         prompt_ids=[1, 2, 3],
         response_ids=[4, 5],
         response_text="a",
         response_logprobs=[-0.1, -0.2],
         response_weight_versions=[0, 0],
-        response_images={"k": 0},
+        multi_modal_inputs={"k": 0},
         version_start=0,
         version_end=0,
         is_end=False,
@@ -66,7 +66,7 @@ def test_merge_prefix_turns_respects_chain_and_budget():
         response_text="b",
         response_logprobs=[-0.3, -0.4],
         response_weight_versions=[0, 0],
-        response_images={"k": 1},
+        multi_modal_inputs={"k": 1},
         version_start=0,
         version_end=0,
         is_end=False,
@@ -79,26 +79,45 @@ def test_merge_prefix_turns_respects_chain_and_budget():
         response_text="c",
         response_logprobs=[-0.5],
         response_weight_versions=[0],
-        response_images={"k": 2},
+        multi_modal_inputs={"k": 2},
         version_start=0,
         version_end=0,
         is_end=True,
         reward_score=1.0,
         extra_fields={"turn_id": 2, "chain_id": 1, "tool_names": []},
     )
-    merged = merge_prefix_turns([t0, t1, t2], max_scored_tokens=16)
+    merged = merge_prefix_turns([t0, t1, t2])
     assert len(merged) == 2
     assert merged[0].prompt_ids == [1, 2, 3]
     assert merged[0].response_ids == [4, 5, 99, 98, 6, 7]
     assert merged[0].response_mask == [1, 1, 0, 0, 1, 1]
     assert merged[0].response_logprobs == [-0.1, -0.2, 0.0, 0.0, -0.3, -0.4]
-    assert merged[0].response_images == {"k": 1}
+    assert merged[0].multi_modal_inputs == {"k": 1}
     assert merged[0].extra_fields["turn_ids"] == [0, 1]
     assert merged[1].extra_fields["turn_ids"] == [2]
+    # Caller turn buffers are never mutated in place.
+    assert t0.prompt_ids == [1, 2, 3]
+    assert t0.response_ids == [4, 5]
 
-    # Budget split: max_scored_tokens=3 forces t0 and t1 into separate rows.
-    split = merge_prefix_turns([t0, t1], max_scored_tokens=3)
-    assert len(split) == 2
+    # Sequence-length ceiling: len(t1.prompt_ids) + len(t1.response_ids) == 9.
+    assert len(merge_prefix_turns([t0, t1], max_seq_length=8)) == 2
+    assert len(merge_prefix_turns([t0, t1], max_seq_length=9)) == 1
+    with pytest.raises(ValueError, match="max_seq_length"):
+        merge_prefix_turns([t0, t1], max_seq_length=0)
+
+    # Missing logprobs on a subsequent turn clears response_logprobs cleanly.
+    t1_no_lp = AgentLoopOutput(
+        prompt_ids=[1, 2, 3, 4, 5, 99, 98],
+        response_ids=[6, 7],
+        response_text="b",
+        response_logprobs=None,
+        response_weight_versions=None,
+        extra_fields={"turn_id": 1, "chain_id": 0},
+    )
+    merged_no_lp = merge_prefix_turns([t0, t1_no_lp])
+    assert len(merged_no_lp) == 1
+    assert merged_no_lp[0].response_logprobs is None
+    assert merged_no_lp[0].response_weight_versions is None
 
 
 @pytest.mark.parametrize("second", ["robotwin", "metaworld", "maniskill"])
@@ -222,12 +241,14 @@ def test_validate_sim_pool_capacity(second):
 
 def test_zero_base64_conversation_history_and_local_staging():
 
-    from rlinf.agents.rpent.agent_loop import (
-        _BINARY_EXECUTE_MEDIA_TYPE,
-        _unpack_execute_response,
+    from robots.rl.protocol.wire import (
+        BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,
     )
+    from robots.rl.protocol.wire import (
+        unpack_execute_response as _unpack_execute_response,
+    )
+
     from rlinf.agents.rpent.history import AppendOnlyHistory, EpisodeConversation
-    from rlinf.hybrid_engines.sglang.multimodal.replay import stage_local_images
 
     class _FakeInnerTok:
         def convert_tokens_to_ids(self, tok: str) -> int:
@@ -331,15 +352,6 @@ def test_zero_base64_conversation_history_and_local_staging():
     assert r2.images == [png1, png2]
     assert r2.images[0] is png1 and r2.images[1] is png2
     assert hist.chain_id == 1
-
-    # Local staging writes once and returns stable .png file paths
-    staged_a = stage_local_images([png1, png2])
-    staged_b = stage_local_images([png1, png2])
-    assert staged_a == staged_b
-    assert all(
-        isinstance(p, str) and p.endswith(".png") and Path(p).read_bytes() == raw
-        for p, raw in zip(staged_a, [png1, png2])
-    )
 
     # Binary execute unpacker sanity
     import json
@@ -656,8 +668,12 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         assert cfg_obj.algorithm.use_valid_token_scale is False
         assert cfg_obj.agentloop.history_compaction.context_window == 65536
         assert cfg_obj.agentloop.infra_retry_backoff_s == 5.0
-        assert cfg_obj.actor.multimodal.prefetch_batches == 2
-        assert cfg_obj.actor.multimodal.cleanup_after_step is True
+        assert cfg_obj.rollout.sglang.align_multimodal_inputs is True
+        assert cfg_obj.actor.model.lm_head_chunk_size == 256
+        assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in (
+            cfg_obj.rollout.get("env_vars") or {}
+        )
+        cfg_mod.validate_multimodal_learner_cfg(cfg_obj)
 
     assert sync_cfg.runner.synchronous is True
     assert sync_cfg.agentloop.history_compaction.strategy == "dynamic"
@@ -1239,14 +1255,7 @@ def test_harness_v2_rlinf_rpent_parity_and_chain_switch() -> None:
     assert len(r0.image_spans) == 2
     assert hist.chain_id == 1
 
-    # Simulate accept_capture expanding <|image_pad|> tokens on Turn 0
     expanded_ids = list(r0.input_ids)
-    captured = {
-        "prompt_token_ids": expanded_ids,
-        "image_spans": r0.image_spans,
-    }
-    assert hist.accept_capture(captured) == expanded_ids
-    hist.image_history = {"length": len(expanded_ids), "images": ["img0", "img1"]}
 
     # Run 5 turns adding images & thinking without compacting yet
     last_wire = conv.wire_messages()
@@ -1288,11 +1297,10 @@ def test_harness_v2_rlinf_rpent_parity_and_chain_switch() -> None:
     assert conv.images() == [png_open_0, png_open_1, step_imgs[-2], step_imgs[-1]]
     # AppendOnlyHistory's saved prefix must not have been mutated
     assert len(hist._messages) == saved_len  # type: ignore[arg-type]
-    # Next render_turn must detect prefix break, increment chain_id, and reset image_history
+    # Next render_turn must detect prefix break and increment chain_id
     assert hist._continues(conv.wire_messages(), conv.tools) is False
     r_after = hist.render_turn(conv.wire_messages(), conv.tools, conv.images())
     assert hist.chain_id == 2
-    assert hist.image_history is None
     assert r_after.prefix_length == 0
     assert len(r_after.image_spans) == len(r_after.images) == 4
 
@@ -1300,6 +1308,8 @@ def test_harness_v2_rlinf_rpent_parity_and_chain_switch() -> None:
     try:
         from robots.rl.conversation import (
             CompactionConfig as RPentCompactionConfig,
+        )
+        from robots.rl.conversation import (
             EpisodeConversation as RPentEpisodeConversation,
         )
     except ImportError:
@@ -1351,11 +1361,11 @@ def test_harness_v2_5env_mixed_simulators_and_binary_open() -> None:
     import struct
 
     import httpx
-
-    from rlinf.agents.rpent.agent_loop import (
-        _BINARY_EXECUTE_MEDIA_TYPE,
-        RPentAgentLoopWorker,
+    from robots.rl.protocol.wire import (
+        BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,
     )
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
 
     cfg = OmegaConf.create(
         {
@@ -1654,63 +1664,209 @@ def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
         asyncio.run(sync_worker.run_one_query([], [task_json]))
 
 
-def test_image_replay_bf16_storage_and_safe_cleanup(tmp_path) -> None:
-    """store_pixels persists BF16 tensors and cleanup_replay_dirs removes only training_images."""
-    import torch
-    from safetensors.torch import load_file
+def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
+    """History strips literal media markers, expands image spans via CPU processor, and merges turns."""
+    import io
 
-    from rlinf.utils.image_replay import (
-        cleanup_replay_dirs,
-        collect_replay_dirs,
-        collect_result_replay_dirs,
-        replay_pixels,
-        store_pixels,
+    import torch
+    from PIL import Image
+
+    from rlinf.agents.rpent.history import (
+        AppendOnlyHistory,
+        EpisodeConversation,
+        _normalize_message,
+        build_turn_multimodal_inputs,
+        merge_prefix_turns,
+    )
+    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import validate_image_spans
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput
+
+    # 1. Literal visual markers in user/tool messages are stripped; assistant text is preserved.
+    sanitized_user = _normalize_message(
+        {"role": "user", "content": "hi <|vision_start|><|image_pad|><|video_pad|><|vision_end|> there"}
+    )
+    assert sanitized_user["content"] == "hi  there"
+    sanitized_tool = _normalize_message(
+        {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "obs <|image_pad|><|vision_start|>ok"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ],
+        }
+    )
+    assert sanitized_tool["content"][0]["text"] == "obs ok"
+    kept_asst = _normalize_message(
+        {"role": "assistant", "content": "<|image_pad|> keep"}
+    )
+    assert kept_asst["content"] == "<|image_pad|> keep"
+
+    # 2. CPU span expansion, LRU feature caching, validate_image_spans, and merge_prefix_turns.
+    vocab = {"<|vision_start|>": 900, "<|image_pad|>": 999, "<|vision_end|>": 901}
+
+    class _FakeTok:
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return vocab.get(tok, 1)
+
+        def __call__(self, text: str, add_special_tokens: bool = False):
+            ids = []
+            for part in text.split():
+                ids.append(
+                    vocab[part] if part in vocab else (abs(hash(part)) % 100 + 10)
+                )
+            return {"input_ids": ids}
+
+    class _FakeAgenticTok:
+        def __init__(self):
+            self.tokenizer = _FakeTok()
+
+        def apply_chat_template(
+            self, messages, tools=None, tokenize=False, add_generation_prompt=True
+        ):
+            chunks = []
+            for m in messages:
+                c = m.get("content", "")
+                if isinstance(c, list):
+                    for part in c:
+                        if part.get("type") == "image_url":
+                            chunks.append("<|vision_start|> <|image_pad|> <|vision_end|>")
+                        else:
+                            chunks.append(part.get("text", ""))
+                else:
+                    chunks.append(str(c))
+            return " ".join(chunks)
+
+        def render_incremental(self, delta_msgs):
+            return self.tokenizer(self.apply_chat_template(delta_msgs))["input_ids"]
+
+        def join_increment(self, prefix_ids, increment):
+            return [*prefix_ids, *increment]
+
+    class _FakeImageProcessor:
+        patch_size = 14
+        merge_size = 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 28 * 28 * 1280}
+
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, *, images, return_tensors="pt", size=None):
+            self.calls += 1
+            w, h = images[0].size
+            grid_h, grid_w = h // 14, w // 14
+            num_patches = grid_h * grid_w
+            return {
+                "pixel_values": torch.full((num_patches, 8), float(self.calls)),
+                "image_grid_thw": torch.tensor([[1, grid_h, grid_w]], dtype=torch.long),
+            }
+
+    def _png(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img0 = _png(56, 56, (10, 20, 30))   # 4*4 // 4 = 4 image tokens
+    img1 = _png(84, 56, (40, 50, 60))   # 4*6 // 4 = 6 image tokens
+    fake_proc = _FakeImageProcessor()
+    cache: dict = {}
+
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="OBS0",
+        tools=[],
+        environment="libero",
+        initial_images=[img0],
+        initial_image_cameras=["agentview"],
+    )
+    hist = AppendOnlyHistory(_FakeAgenticTok())
+
+    m0 = conv.wire_messages()
+    r0 = hist.render_turn(
+        m0,
+        conv.tools,
+        conv.images(),
+        processor=fake_proc,
+        pixel_dtype=torch.bfloat16,
+        image_cache=cache,
+    )
+    assert fake_proc.calls == 1
+    assert len(r0.image_spans) == 1
+    assert r0.image_spans[0][1] - r0.image_spans[0][0] == 4
+    assert r0.pixel_values[0].dtype == torch.bfloat16
+    assert validate_image_spans(
+        r0.input_ids,
+        r0.image_spans,
+        vision_start_id=900,
+        image_pad_id=999,
+        vision_end_id=901,
+        image_count=1,
+    )
+    mm0 = build_turn_multimodal_inputs(r0, response_len=2)
+    assert mm0 is not None
+    assert mm0["mm_token_type_ids"].shape == (len(r0.input_ids) + 2,)
+    assert int((mm0["mm_token_type_ids"] == 1).sum().item()) == 4
+
+    resp0 = [101, 102]
+    a0 = {
+        "role": "assistant",
+        "content": "call",
+        "tool_calls": [
+            {
+                "id": "c0",
+                "type": "function",
+                "function": {"name": "view_env", "arguments": "{}"},
+            }
+        ],
+    }
+    hist.record(m0, conv.tools, r0.input_ids, resp0, a0)
+    conv.append_assistant(a0)
+    conv.append_tool_result(
+        tool_name="view_env", tool_call_id="c0", text="ok", images=[img1]
     )
 
-    ep_dir = tmp_path / "ep_abc123"
-    img_dir = ep_dir / "training_images"
-    fp32_pixels = torch.randn(8, 12, dtype=torch.float32)
-    entry = {
-        "pixel_values": fp32_pixels,
-        "image_grid_thw": torch.tensor([[1, 2, 4]], dtype=torch.long),
-    }
-    store_pixels(entry, img_dir)
+    r1 = hist.render_turn(
+        conv.wire_messages(),
+        conv.tools,
+        conv.images(),
+        processor=fake_proc,
+        pixel_dtype=torch.bfloat16,
+        image_cache=cache,
+    )
+    assert fake_proc.calls == 2
+    assert len(r1.image_spans) == 2
+    assert r1.image_spans[1][1] - r1.image_spans[1][0] == 6
+    assert validate_image_spans(
+        r1.input_ids,
+        r1.image_spans,
+        vision_start_id=900,
+        image_pad_id=999,
+        vision_end_id=901,
+        image_count=2,
+    )
+    resp1 = [103, 104, 105]
+    mm1 = build_turn_multimodal_inputs(r1, response_len=len(resp1))
+    assert mm1 is not None
 
-    assert "pixel_values" not in entry
-    assert len(entry["pixel_refs"]) == 1
-    saved_path = Path(entry["pixel_refs"][0]["path"])
-    assert load_file(str(saved_path))["pixels"].dtype == torch.bfloat16
-    replayed = replay_pixels(entry)
-    assert replayed.dtype == torch.bfloat16
-    assert torch.equal(replayed, fp32_pixels.to(torch.bfloat16))
-
-    # Artifact file in ep_dir must be preserved when training_images is deleted.
-    artifact_file = ep_dir / "trajectory.json"
-    artifact_file.write_text("{}")
-    other_dir = tmp_path / "do_not_delete"
-    other_dir.mkdir()
-    (other_dir / "keep.txt").write_text("keep")
-
-    dirs = collect_replay_dirs([entry])
-    assert dirs == {img_dir.resolve()}
-    assert collect_result_replay_dirs({"multi_modal_inputs": [entry]}) == {img_dir.resolve()}
-
-    removed = cleanup_replay_dirs([*dirs, other_dir])
-    assert removed == 1
-    assert not img_dir.exists()
-    assert artifact_file.exists()
-    assert (other_dir / "keep.txt").exists()
-
-    # Without extra artifacts, empty episode dir is also removed cleanly.
-    ep2_dir = tmp_path / "ep_empty"
-    img2_dir = ep2_dir / "training_images"
-    entry2 = {
-        "pixel_values": fp32_pixels,
-        "image_grid_thw": torch.tensor([[1, 2, 4]], dtype=torch.long),
-    }
-    store_pixels(entry2, img2_dir)
-    assert cleanup_replay_dirs(collect_replay_dirs([entry2])) == 1
-    assert not ep2_dir.exists()
+    t0 = AgentLoopOutput(
+        prompt_ids=r0.input_ids,
+        response_ids=resp0,
+        multi_modal_inputs=mm0,
+        extra_fields={"turn_id": 0, "chain_id": hist.chain_id},
+    )
+    t1 = AgentLoopOutput(
+        prompt_ids=r1.input_ids,
+        response_ids=resp1,
+        multi_modal_inputs=mm1,
+        extra_fields={"turn_id": 1, "chain_id": hist.chain_id},
+    )
+    merged = merge_prefix_turns([t0, t1])
+    assert len(merged) == 1
+    assert merged[0].multi_modal_inputs["mm_token_type_ids"].shape == (
+        len(merged[0].prompt_ids) + len(merged[0].response_ids),
+    )
+    assert int((merged[0].multi_modal_inputs["mm_token_type_ids"] == 1).sum().item()) == 10
+    assert merged[0].multi_modal_inputs["image_grid_thw"].shape == (2, 3)
 
 
 def test_qwen35_parser_null_before_string_and_oneof() -> None:
@@ -1729,6 +1885,7 @@ def test_qwen35_parser_null_before_string_and_oneof() -> None:
 def test_restore_source_dp_normalization_always_uniform(monkeypatch) -> None:
     """restore_source_dp_normalization applies uniform global scaling even for even DP groups."""
     import torch
+
     from rlinf.algorithms.loss_scales import restore_source_dp_normalization
 
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 4)
@@ -1756,6 +1913,7 @@ def test_restore_source_dp_normalization_always_uniform(monkeypatch) -> None:
 def test_rpent_history_alignment_and_rollback() -> None:
     """Verify Qwen3.5 smart_resize tokens, retry cutoff, NaN guard, and request() rollback."""
     import io
+
     from PIL import Image
 
     from rlinf.agents.rpent.history import (
@@ -1860,7 +2018,7 @@ def test_rpent_history_alignment_and_rollback() -> None:
         version_end=3,
         extra_fields={"turn_id": 1, "chain_id": 1},
     )
-    merged = merge_prefix_turns([t0, t1], max_scored_tokens=100)
+    merged = merge_prefix_turns([t0, t1])
     assert len(merged) == 1
     assert merged[0].version_start == 2
     assert merged[0].version_end == 3
@@ -1870,7 +2028,9 @@ def test_unpack_execute_response_strict_bounds() -> None:
     """Truncated or trailing binary execute frames raise ValueError cleanly."""
     import struct
 
-    from rlinf.agents.rpent.agent_loop import _unpack_execute_response
+    from robots.rl.protocol.wire import (
+        unpack_execute_response as _unpack_execute_response,
+    )
 
     meta = b'{"ok":true}'
     valid = struct.pack("!I", len(meta)) + meta + struct.pack("!I", 1) + struct.pack("!I", 3) + b"abc"
@@ -1909,6 +2069,29 @@ def test_rpent_config_guards_and_runner_resume() -> None:
     with pytest.raises(ValueError, match="synchronous=False"):
         validate_rpent_async_cfg(bad_async_cfg)
 
+    removed_scored_cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False, "synchronous": True},
+            "tools": {"rpent": {"max_episode_steps": 100}},
+            "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
+            "agentloop": {"max_scored_tokens": 32768},
+        }
+    )
+    with pytest.raises(ValueError, match="max_scored_tokens"):
+        validate_rpent_async_cfg(removed_scored_cfg)
+
+    unchunked_merge_cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False, "synchronous": True},
+            "tools": {"rpent": {"max_episode_steps": 100}},
+            "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
+            "agentloop": {"merge_prefix_turns": True},
+            "actor": {"training_backend": "megatron", "model": {"lm_head_chunk_size": 0}},
+        }
+    )
+    with pytest.raises(ValueError, match="lm_head_chunk_size"):
+        validate_rpent_async_cfg(unchunked_merge_cfg)
+
     # AsyncAgentRunner._load_dataloader_checkpoint delegates to _load_buffer_checkpoint.
     runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
     called = []
@@ -1922,7 +2105,9 @@ def test_rpent_config_guards_and_runner_resume() -> None:
 
 def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None:
     """Disaggregated mode (offload_grad=False) must not offload grads after save_checkpoint."""
-    from rlinf.hybrid_engines.megatron.megatron_model_manager import MegatronModelManager
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
 
     mgr = MegatronModelManager.__new__(MegatronModelManager)
     mgr.is_weight_offloaded = False
@@ -2149,7 +2334,8 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
     assert int(cfg.algorithm.sampling_params.max_new_tokens) == 10240
     assert int(cfg.agentloop.max_actor_accept_staleness) == 4
-    assert int(cfg.agentloop.max_scored_tokens) == 32768
+    assert "max_scored_tokens" not in cfg.agentloop
+    assert int(cfg.actor.model.lm_head_chunk_size) == 256
     assert int(cfg.agentloop.history_compaction.keep_messages) == 6
     assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
     assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2

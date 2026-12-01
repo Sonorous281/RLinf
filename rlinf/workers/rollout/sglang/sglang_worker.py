@@ -24,7 +24,7 @@ from sglang.srt.server_args import ServerArgs
 from transformers import AutoTokenizer
 
 from rlinf.config import (
-    release_image_replay_enabled,
+    align_multimodal_inputs_enabled,
     torch_dtype_from_precision,
 )
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
@@ -38,6 +38,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.backend import RlinfContext
+from rlinf.workers.rollout.sglang import sglang_version
 from rlinf.workers.rollout.sglang.backends import make_backend
 from rlinf.workers.rollout.sglang.rendezvous import (
     broadcast_instance_readiness,
@@ -280,6 +281,13 @@ class SGLangWorker(Worker):
                     f"sglang ServerArgs has no field {name!r}; "
                     f"the configured value {value!r} is ignored"
                 )
+
+        if align_multimodal_inputs_enabled(self._cfg_rollout.sglang):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                ensure_multimodal_processor_env,
+            )
+
+            ensure_multimodal_processor_env(sglang_version)
 
         # SGLang 0.5.19 renamed this field; both release APIs use the same limit.
         graph_limit_name = (
@@ -864,7 +872,7 @@ class SGLangWorker(Worker):
         prompt_ids: list[int],
         sampling_params: Optional[dict] = None,
         image_data: Optional[list] = None,
-        capture_images: Optional[dict] = None,
+        image_spans: Optional[list] = None,
         cohort_id: Optional[str] = None,
         reply_started: Optional[asyncio.Event] = None,
     ):
@@ -890,31 +898,35 @@ class SGLangWorker(Worker):
 
         try:
             version_start = self._weight_version
-            captured = None
-            if capture_images is not None:
-                from rlinf.hybrid_engines.sglang.multimodal.replay import (
-                    generate_with_capture,
+            align_enabled = align_multimodal_inputs_enabled(self._cfg_rollout.sglang)
+            if image_spans is not None:
+                from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
+
+                if not align_enabled:
+                    raise ValueError(
+                        "Span-aligned image requests require "
+                        "rollout.sglang.align_multimodal_inputs=True."
+                    )
+                if not image_data or len(image_data) != len(image_spans):
+                    raise ValueError(
+                        "Span-aligned requests require non-empty image_spans and matching image_data."
+                    )
+                final_sampling_params = copy.deepcopy(final_sampling_params)
+                custom = dict(final_sampling_params.get("custom_params") or {})
+                custom[IMAGE_SPANS_PARAM] = image_spans
+                final_sampling_params["custom_params"] = custom
+            elif image_data and align_enabled:
+                raise ValueError(
+                    "Image requests require image_spans when "
+                    "rollout.sglang.align_multimodal_inputs=True."
                 )
 
-                if not release_image_replay_enabled(self._cfg_rollout):
-                    raise ValueError(
-                        "Image capture requires SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=rlinf.hybrid_engines.sglang.multimodal"
-                    )
-                result, captured, history = await generate_with_capture(
-                    self._backend.async_generate,
-                    prompt_ids,
-                    image_data,
-                    final_sampling_params,
-                    capture_images,
-                    self._return_logprobs,
-                )
-            else:
-                result = await self._backend.async_generate(
-                    input_ids=prompt_ids,
-                    sampling_params=final_sampling_params,
-                    image_data=image_data or None,
-                    return_logprob=self._return_logprobs,
-                )
+            result = await self._backend.async_generate(
+                input_ids=prompt_ids,
+                sampling_params=final_sampling_params,
+                image_data=image_data or None,
+                return_logprob=self._return_logprobs,
+            )
             if cohort_id is not None and cohort_id in self._closed_generation_cohorts:
                 await send({"error": "synchronous_oversample_drop"})
                 return
@@ -924,12 +936,6 @@ class SGLangWorker(Worker):
             result_dict.update(
                 version_start=version_start, version_end=self._weight_version
             )
-            if captured is not None:
-                result_dict.update(
-                    multimodal_input=captured,
-                    image_history=history,
-                    prompt_token_ids=captured["prompt_token_ids"],
-                )
         except asyncio.CancelledError:
             if (
                 cohort_id is None
@@ -982,7 +988,7 @@ class SGLangWorker(Worker):
                     prompt_ids=request["prompt_ids"],
                     sampling_params=request.get("sampling_params"),
                     image_data=request.get("image_data"),
-                    capture_images=request.get("capture_images"),
+                    image_spans=request.get("image_spans"),
                     cohort_id=request.get("cohort_id"),
                     reply_started=reply_started,
                 )

@@ -25,10 +25,10 @@ from typing import Any
 
 from robots.rl.protocol.conversation import (
     DEFAULT_IMAGE_TOKENS as _DEFAULT_IMAGE_TOKENS,
+)
+from robots.rl.protocol.conversation import (
     IMAGE_PLACEHOLDER_PREFIX,
-    MAX_IMAGE_PIXELS as _SMART_RESIZE_MAX_PIXELS,
     MERGE_SIZE,
-    MIN_IMAGE_PIXELS as _SMART_RESIZE_MIN_PIXELS,
     PATCH_SIZE,
     TOOL_RESPONSE_CLOSE,
     TOOL_RESPONSE_OPEN,
@@ -38,8 +38,18 @@ from robots.rl.protocol.conversation import (
     _parse_opening_cameras,
     _strip_message_images,
     _strip_message_thinking,
-    count_image_tokens as _image_tokens,
     find_safe_cutoff,
+)
+from robots.rl.protocol.conversation import (
+    MAX_IMAGE_PIXELS as _SMART_RESIZE_MAX_PIXELS,
+)
+from robots.rl.protocol.conversation import (
+    MIN_IMAGE_PIXELS as _SMART_RESIZE_MIN_PIXELS,
+)
+from robots.rl.protocol.conversation import (
+    count_image_tokens as _image_tokens,
+)
+from robots.rl.protocol.conversation import (
     smart_resize_dimensions as _smart_resize_dimensions,
 )
 from robots.rl.protocol.validation import argument_hint as _argument_hint
@@ -49,6 +59,12 @@ from rlinf.workers.agent.agent_loop import AgentLoopOutput
 
 IMAGE_DATA_PREFIX = "data:"
 _PATCH_BLOCK = PATCH_SIZE * MERGE_SIZE
+_LITERAL_VISUAL_MARKERS = (
+    "<|vision_start|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|vision_end|>",
+)
 
 __all__ = [
     "AppendOnlyHistory",
@@ -71,11 +87,19 @@ __all__ = [
     "_smart_resize_dimensions",
     "_strip_message_images",
     "_strip_message_thinking",
+    "build_turn_multimodal_inputs",
     "find_safe_cutoff",
     "merge_prefix_turns",
     "message_images",
     "template_messages",
 ]
+
+
+def _sanitize_visual_markers(text: str) -> str:
+    for marker in _LITERAL_VISUAL_MARKERS:
+        if marker in text:
+            text = text.replace(marker, "")
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +135,19 @@ def _normalize_message(raw: dict[str, Any]) -> dict[str, Any]:
         msg.pop("reasoning_content", None)
     if msg.get("content") is None:
         msg["content"] = ""
+    if msg.get("role") != "assistant":
+        content = msg["content"]
+        if isinstance(content, str):
+            msg["content"] = _sanitize_visual_markers(content)
+        elif isinstance(content, list):
+            msg["content"] = [
+                {**part, "text": _sanitize_visual_markers(part["text"])}
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                else part
+                for part in content
+            ]
     if isinstance(msg["content"], list) or not msg.get("tool_calls"):
         return msg
     calls, malformed = [], []
@@ -138,11 +175,13 @@ def template_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]
 
 @dataclass
 class RenderedTurn:
-    """Compact-marker prompt tokens and ordered image bytes for one turn."""
+    """Prompt token IDs, ordered raw image bytes, spans, and cached visual features."""
 
     input_ids: list[int]
     images: list[bytes] = field(default_factory=list)
-    image_spans: list[tuple[int, int]] = field(default_factory=list)
+    image_spans: list[list[int]] = field(default_factory=list)
+    pixel_values: list[Any] = field(default_factory=list)
+    image_grids: list[Any] = field(default_factory=list)
     prefix_length: int = 0
 
 
@@ -157,7 +196,6 @@ class AppendOnlyHistory:
         self._assistant_message: dict[str, Any] | None = None
         self._ids: list[int] | None = None
         self._rendered: RenderedTurn | None = None
-        self.image_history: dict[str, Any] | None = None
         self._chain_id = 0
 
     @property
@@ -170,7 +208,7 @@ class AppendOnlyHistory:
 
     @contextmanager
     def request(self):
-        prev = (self._rendered, self.image_history, self._chain_id)
+        prev = (self._rendered, self._chain_id)
         committed = False
 
         def _commit() -> None:
@@ -181,12 +219,11 @@ class AppendOnlyHistory:
             yield _commit
         finally:
             if not committed:
-                self._rendered, self.image_history, self._chain_id = prev
+                self._rendered, self._chain_id = prev
 
     def _begin_chain(self) -> None:
         self._chain_id += 1
         self._rendered = None
-        self.image_history = None
 
     def _continues(
         self, messages: Sequence[dict[str, Any]], tools: list[dict[str, Any]] | None
@@ -206,22 +243,39 @@ class AppendOnlyHistory:
         messages: Sequence[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         images: Sequence[bytes] | None = None,
+        *,
+        processor: Any | None = None,
+        pixel_dtype: Any | None = None,
+        image_cache: dict | None = None,
     ) -> RenderedTurn:
-        """Render prompt IDs with compact <|image_pad|> spans for SGLang expansion.
+        """Render prompt IDs and optionally expand Qwen-VL image spans on CPU.
 
         When ``images`` is provided, raw PNG bytes are reused directly by reference
-        without Base64 encoding/decoding or deep copying.
+        without Base64 encoding/decoding or deep copying. When ``processor`` is
+        supplied, each ``<|vision_start|><|image_pad|><|vision_end|>`` marker is
+        pre-expanded into exact processor token spans so SGLang rollout and
+        Megatron training share identical token IDs and ``mm_token_type_ids``.
         """
         continues = self._continues(messages, tools)
         delta_msgs = template_messages(
             messages[len(self._messages) + 1 :] if continues else messages
         )
         if continues:
-            increment = self.tokenizer.render_incremental(delta_msgs)
-            ids = self.tokenizer.join_increment(self._ids, increment)
-            offset = len(ids) - len(increment)
-            old_images = self._rendered.images if self._rendered is not None else []
-            old_spans = self._rendered.image_spans if self._rendered is not None else []
+            raw_increment = self.tokenizer.render_incremental(delta_msgs)
+            old_images = (
+                list(self._rendered.images) if self._rendered is not None else []
+            )
+            old_spans = (
+                list(self._rendered.image_spans) if self._rendered is not None else []
+            )
+            old_pixels = (
+                list(self._rendered.pixel_values)
+                if self._rendered is not None
+                else []
+            )
+            old_grids = (
+                list(self._rendered.image_grids) if self._rendered is not None else []
+            )
             prefix_length = len(self._ids)
             delta_images = (
                 list(images[len(old_images) :])
@@ -233,45 +287,94 @@ class AppendOnlyHistory:
             text = self.tokenizer.apply_chat_template(
                 delta_msgs, tools=tools, tokenize=False, add_generation_prompt=True
             )
-            ids = self.tokenizer.tokenizer(text, add_special_tokens=False)["input_ids"]
-            increment, offset = ids, 0
-            old_images, old_spans, prefix_length = [], [], 0
+            raw_increment = self.tokenizer.tokenizer(
+                text, add_special_tokens=False
+            )["input_ids"]
+            old_images, old_spans, old_pixels, old_grids, prefix_length = (
+                [],
+                [],
+                [],
+                [],
+                0,
+            )
             delta_images = (
                 list(images) if images is not None else message_images(delta_msgs)
             )
 
-        spans = [
-            (offset + i, offset + i + 1)
-            for i, tok in enumerate(increment)
-            if tok == self._image_pad_id
+        marker_positions = [
+            i for i, tok in enumerate(raw_increment) if tok == self._image_pad_id
         ]
-        if len(spans) != len(delta_images):
+        if len(marker_positions) != len(delta_images):
             raise ValueError(
-                f"Structured images ({len(delta_images)}) and <|image_pad|> markers ({len(spans)}) disagree"
+                f"Structured images ({len(delta_images)}) and <|image_pad|> markers ({len(marker_positions)}) disagree"
             )
+
+        new_pixels: list[Any] = []
+        new_grids: list[Any] = []
+        if processor is not None and delta_images:
+            from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import (
+                process_single_image,
+            )
+
+            vision_start_id = self.tokenizer.tokenizer.convert_tokens_to_ids(
+                "<|vision_start|>"
+            )
+            vision_end_id = self.tokenizer.tokenizer.convert_tokens_to_ids(
+                "<|vision_end|>"
+            )
+            expanded_inc: list[int] = []
+            rel_spans: list[tuple[int, int]] = []
+            img_iter = iter(delta_images)
+            for pos, tok in enumerate(raw_increment):
+                if tok != self._image_pad_id:
+                    expanded_inc.append(tok)
+                    continue
+                if (
+                    pos == 0
+                    or pos + 1 >= len(raw_increment)
+                    or raw_increment[pos - 1] != vision_start_id
+                    or raw_increment[pos + 1] != vision_end_id
+                ):
+                    raise ValueError(
+                        "Each <|image_pad|> marker must be wrapped by <|vision_start|> and <|vision_end|>"
+                    )
+                pixels, grid_thw, num_tokens = process_single_image(
+                    next(img_iter),
+                    processor,
+                    dtype=pixel_dtype,
+                    cache=image_cache,
+                )
+                start = len(expanded_inc)
+                expanded_inc.extend([self._image_pad_id] * num_tokens)
+                end = len(expanded_inc)
+                rel_spans.append((start, end))
+                new_pixels.append(pixels)
+                new_grids.append(grid_thw)
+            ids = (
+                self.tokenizer.join_increment(self._ids, expanded_inc)
+                if continues
+                else expanded_inc
+            )
+            offset = len(ids) - len(expanded_inc)
+            new_spans = [[offset + s, offset + e] for s, e in rel_spans]
+        else:
+            ids = (
+                self.tokenizer.join_increment(self._ids, raw_increment)
+                if continues
+                else raw_increment
+            )
+            offset = len(ids) - len(raw_increment)
+            new_spans = [[offset + pos, offset + pos + 1] for pos in marker_positions]
+
         self._rendered = RenderedTurn(
             input_ids=ids,
             images=old_images + delta_images,
-            image_spans=[*old_spans, *spans],
+            image_spans=[*old_spans, *new_spans],
+            pixel_values=old_pixels + new_pixels,
+            image_grids=old_grids + new_grids,
             prefix_length=prefix_length,
         )
         return self._rendered
-
-    def accept_capture(self, captured: dict[str, Any]) -> list[int]:
-        """Adopt SGLang's expanded image token IDs and spans while asserting prefix invariance."""
-        assert self._rendered is not None
-        ids = captured["prompt_token_ids"]
-        if (
-            ids[: self._rendered.prefix_length]
-            != self._rendered.input_ids[: self._rendered.prefix_length]
-        ):
-            raise ValueError("SGLang image expansion altered the sampled token prefix")
-        self._rendered = replace(
-            self._rendered,
-            input_ids=ids,
-            image_spans=[tuple(s) for s in captured["image_spans"]],
-        )
-        return ids
 
     def record(
         self,
@@ -289,37 +392,74 @@ class AppendOnlyHistory:
         self._ids = [*prompt_ids, *response_ids]
 
 
+def build_turn_multimodal_inputs(
+    rendered: RenderedTurn, response_len: int
+) -> dict[str, Any] | None:
+    """Assemble aligned ``multi_modal_inputs`` metadata for one sampled turn."""
+    if not rendered.pixel_values:
+        return None
+    import torch
+
+    from rlinf.utils.multimodal import build_mm_token_type_ids
+
+    seq_len = len(rendered.input_ids) + response_len
+    return {
+        "pixel_values": list(rendered.pixel_values),
+        "image_grid_thw": torch.cat(rendered.image_grids, dim=0),
+        "mm_token_type_ids": build_mm_token_type_ids(seq_len, rendered.image_spans),
+    }
+
+
 def merge_prefix_turns(
-    turns: list[AgentLoopOutput], max_scored_tokens: int
+    turns: list[AgentLoopOutput], max_seq_length: int | None = None
 ) -> list[AgentLoopOutput]:
-    """Fold consecutive prefix-compatible turns in the same chain into one training row."""
+    """Fold consecutive append-only turns in the same chain up to ``max_seq_length``."""
+    if max_seq_length is not None and max_seq_length <= 0:
+        raise ValueError(f"max_seq_length must be positive, got {max_seq_length}")
     merged: list[AgentLoopOutput] = []
     for turn in turns:
         mask = list(turn.response_mask or [1] * len(turn.response_ids))
         last = merged[-1] if merged else None
-        history = last.prompt_ids + last.response_ids if last else None
+        p_len = len(last.prompt_ids) if last is not None else 0
+        history_len = p_len + len(last.response_ids) if last is not None else 0
         if (
             last is not None
             and turn.extra_fields.get("chain_id") == last.extra_fields.get("chain_id")
-            and turn.prompt_ids[: len(history)] == history
-            and sum(last.response_mask) + sum(mask) <= max_scored_tokens
+            and len(turn.prompt_ids) >= history_len
+            and (
+                max_seq_length is None
+                or len(turn.prompt_ids) + len(turn.response_ids) <= max_seq_length
+            )
+            and turn.prompt_ids[:p_len] == last.prompt_ids
+            and turn.prompt_ids[p_len:history_len] == last.response_ids
         ):
-            gap = len(turn.prompt_ids) - len(history)
-            last.response_ids = (turn.prompt_ids + turn.response_ids)[
-                len(last.prompt_ids) :
-            ]
-            last.response_mask += [0] * gap + mask
+            gap = len(turn.prompt_ids) - history_len
+            if gap > 0:
+                last.response_ids.extend(turn.prompt_ids[history_len:])
+                last.response_mask.extend([0] * gap)
+            last.response_ids.extend(turn.response_ids)
+            last.response_mask.extend(mask)
             if last.response_logprobs is not None:
-                last.response_logprobs += [0.0] * gap + list(turn.response_logprobs)
+                if turn.response_logprobs is None:
+                    last.response_logprobs = None
+                else:
+                    if gap > 0:
+                        last.response_logprobs.extend([0.0] * gap)
+                    last.response_logprobs.extend(turn.response_logprobs)
             if last.response_weight_versions is not None:
                 if turn.response_weight_versions is None:
                     last.response_weight_versions = None
                 else:
-                    carried = last.response_weight_versions[-1]
-                    last.response_weight_versions += [carried] * gap + list(
-                        turn.response_weight_versions
-                    )
-            last.response_images = turn.response_images
+                    if gap > 0:
+                        carried = (
+                            last.response_weight_versions[-1]
+                            if last.response_weight_versions
+                            else (turn.version_start or 0)
+                        )
+                        last.response_weight_versions.extend([carried] * gap)
+                    last.response_weight_versions.extend(turn.response_weight_versions)
+            if turn.multi_modal_inputs is not None:
+                last.multi_modal_inputs = turn.multi_modal_inputs
             if last.version_start is not None and turn.version_start is not None:
                 last.version_start = min(last.version_start, turn.version_start)
             elif turn.version_start is not None:
@@ -339,6 +479,8 @@ def merge_prefix_turns(
         merged.append(
             replace(
                 turn,
+                prompt_ids=list(turn.prompt_ids),
+                response_ids=list(turn.response_ids),
                 response_mask=mask,
                 response_logprobs=None
                 if turn.response_logprobs is None
