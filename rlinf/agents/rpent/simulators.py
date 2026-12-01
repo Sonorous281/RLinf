@@ -96,10 +96,13 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
                     f"rollout_batch_size * group_size = {total_groups * group_size}"
                 )
         elif async_mode and field_name == "sampling_episodes":
-            if sum(values) < rollout_total * group_size:
+            # In async mode, sampling_episodes reflects concurrent physical
+            # worker slots per simulator; RolloutBuffer streams multiple waves
+            # to satisfy rollout_batch_size when heavy sims have fewer live
+            # slots than the batch floor (e.g. IsaacSim RoboLab/RoboDojo).
+            if sum(values) <= 0:
                 raise ValueError(
-                    f"env.rpent.{field_name} total {sum(values)} must be at least "
-                    f"{rollout_total * group_size} episodes in async mode"
+                    f"env.rpent.{field_name} total must be positive in async mode"
                 )
         elif sum(values) != total_groups * group_size:
             raise ValueError(
@@ -115,7 +118,7 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
         paths = entry["train_data_paths"]
         eff = quotas["rollout_episodes"][idx]
         cand = quotas["sampling_episodes"][idx]
-        if cand < eff:
+        if not async_mode and cand < eff:
             raise ValueError(f"env.rpent.{name} needs sampling_groups >= {eff}")
         result[name] = SimulatorSpec(
             name=name,

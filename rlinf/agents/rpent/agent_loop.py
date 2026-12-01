@@ -52,7 +52,7 @@ from rlinf.workers.agent.agent_loop import (
 )
 
 _THINK_END = "</think>"
-_RETRY_KINDS = ("env_setup", "model_transport", "tool_transport")
+_RETRY_KINDS = ("env_setup", "model_transport", "tool_transport", "episode_timeout")
 _MIN_RETRIED_EPISODES = 3
 
 
@@ -126,7 +126,16 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 visual_ids.add(tid)
         self._visual_special_token_ids: frozenset[int] = frozenset(visual_ids)
 
-        self.extra_keys_turn = ["turn_id", "turn_ids", "tool_names"]
+        self.extra_keys_turn = [
+            "turn_id",
+            "turn_ids",
+            "tool_names",
+            "generate_calls",
+            "rollout_weight_versions",
+        ]
+        self._mask_truncated_turn = bool(
+            cfg.agentloop.get("mask_truncated_turn", False)
+        )
         self.extra_keys_traj = [
             "success",
             "truncated",
@@ -409,6 +418,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         "turn_id": turn_idx,
                         "tool_names": [call["name"] for call in calls],
                         "chain_id": history.chain_id,
+                        "generate_calls": 1,
+                        **(
+                            {"rollout_weight_versions": list(weight_versions)}
+                            if weight_versions is not None
+                            else {}
+                        ),
                     },
                 )
                 finish = generated.get("finish_reason", "stop")
@@ -456,18 +471,24 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             else:
                 reason = "planner_completed"
             est_at_last_record = 0
+            active_elapsed_s = 0.0
+            turn_active_start = time.monotonic()
 
             try:
                 while not done and len(turns) < max_turns:
-                    if time.monotonic() - started > episode_timeout_s:
-                        reason = "episode_timeout"
-                        break
+                    active_elapsed_s += max(0.0, time.monotonic() - turn_active_start)
+                    if active_elapsed_s > episode_timeout_s:
+                        raise RPentEpisodeError(
+                            f"Episode {episode_id} exceeded active timeout {episode_timeout_s:.0f}s",
+                            kind="episode_timeout",
+                        )
                     if history.token_length > 0:
                         delta_est = max(0, conv.estimate_tokens() - est_at_last_record)
                         proactive_tokens: int | None = history.token_length + delta_est
                     else:
                         proactive_tokens = None
                     conv.maybe_compact(current_tokens=proactive_tokens)
+                    sample_started = time.monotonic()
                     (
                         turn_output,
                         calls,
@@ -481,6 +502,19 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         history=history,
                         weight_version=weight_version,
                     )
+                    # Exclude collocated training pause time from episode active timeout:
+                    # if a single generate call spanned a weight version bump, cap its
+                    # active charge so training pauses never trigger spurious timeouts.
+                    sample_dt = max(0.0, time.monotonic() - sample_started)
+                    if (
+                        turn_output is not None
+                        and turn_output.version_start is not None
+                        and turn_output.version_end is not None
+                        and turn_output.version_end > turn_output.version_start
+                    ):
+                        sample_dt = min(sample_dt, 120.0)
+                    active_elapsed_s += sample_dt
+                    turn_active_start = time.monotonic()
                     if turn_output is None:
                         reason = finish
                         break
@@ -492,6 +526,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     est_at_last_record = conv.estimate_tokens()
                     if finish == "length":
+                        if self._mask_truncated_turn:
+                            turn_output.response_mask = [0] * len(
+                                turn_output.response_ids
+                            )
                         reason = "response_truncated"
                         break
                     if not calls:
@@ -503,6 +541,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     if err_kind is not None:
                         if should_retry:
+                            # Never positively reinforce an invalid tool-call turn
+                            # if the subsequent retry leads to episode success.
+                            turn_output.response_mask = [0] * len(
+                                turn_output.response_ids
+                            )
                             continue
                         reason = err_kind
                         break
@@ -670,6 +713,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
     def gen_extra_fields(self, task_results, answer):
         turn, traj, _group, train = super().gen_extra_fields(task_results, answer)
+        if turn and "rollout_weight_versions" in turn:
+            vals = turn["rollout_weight_versions"]
+            if any(v is None for v in vals):
+                turn.pop("rollout_weight_versions", None)
         group = {"task": episode_task(answer)}
         train["idx_to_sub_traj"] = [
             0 for result in task_results for _ in result.single_turn_outputs
