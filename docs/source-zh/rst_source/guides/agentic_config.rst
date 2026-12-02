@@ -171,7 +171,7 @@ rollout
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
    * - ``rollout.sglang.align_multimodal_inputs``
-     - 对齐 SGLang rollout 与 Megatron-Bridge 训练间的图像输入和 token；详见 :ref:`passing-image-inputs`。
+     - 对齐 SGLang rollout 与 Megatron-Bridge 训练之间的图像输入与图像占位 token；详见 :ref:`passing-image-inputs`。
    * - ``rollout.sglang.env``
      - 注入到 ``server`` 子进程的字符串环境变量（YAML 中数字须加引号，如 ``"1"``\ ）；``session_server.enable`` 为 ``true`` 时禁止设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``\ 。
    * - ``rollout.sglang.<option>``
