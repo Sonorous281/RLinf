@@ -440,9 +440,7 @@ class AgentLoopWorker(Worker):
             input_channel = self.generate_input_channel
             traj_key_var = getattr(self, "_traj_rollout_key", None)
             traj_key = traj_key_var.get() if traj_key_var is not None else None
-            request_key = (
-                traj_key if traj_key is not None else self.rollout_request_key
-            )
+            request_key = traj_key if traj_key is not None else self.rollout_request_key
         else:
             input_channel = self.solid_generate_input_channels[rollout_name]
             request_key = DEFAULT_KEY
@@ -1002,7 +1000,15 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         ]
 
         try:
-            task_results = await asyncio.gather(*rollout_tasks)
+            try:
+                task_results = await asyncio.gather(*rollout_tasks)
+            finally:
+                # Trajectories cannot outlive a failed or cancelled group.
+                pending = [task for task in rollout_tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
             # For eval mode, allow multiple samples (group_size=k) to compute pass@k and avg@k
             extra_fields = self.gen_extra_fields(task_results, answer)
@@ -1020,9 +1026,6 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             # letting them finish generating and throwing the data away.
             if group_id is None:
                 raise
-            for task in rollout_tasks:
-                task.cancel()
-            await asyncio.gather(*rollout_tasks, return_exceptions=True)
             agent_metrics = {}
             await output_channel.put(
                 DiscardedGroup(group_id=group_id, reason=e.reason),

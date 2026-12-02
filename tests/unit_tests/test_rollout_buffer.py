@@ -33,6 +33,7 @@ from torch.utils.data import Dataset
 
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
+from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.scheduler import Worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
@@ -1325,6 +1326,77 @@ class TestRejectEqualReward:
 
         asyncio.run(run())
 
+    def test_fractional_allclose_admission_and_received_denominator(self):
+        """Reject a near-equal paint group and count the replacement and failure."""
+
+        def result(group_id, rewards):
+            return DynamicRolloutResult(
+                group_id=group_id,
+                task_name="robopaint",
+                group_size=4,
+                num_sequence=4,
+                input_ids=[[1, 2]] * 4,
+                idx_to_traj=list(range(4)),
+                prompt_lengths=[1] * 4,
+                response_lengths=[1] * 4,
+                is_end=[True] * 4,
+                rewards=rewards,
+            )
+
+        async def run():
+            worker = _make_worker(
+                rollout_batch_size=1,
+                max_inflight_groups=1,
+                reject_equal_reward=True,
+                task_name="robopaint",
+            )
+            worker.cfg.algorithm.group_size = 4
+            dataloader, completed, actor = (_QueueChannel() for _ in range(3))
+            resident = asyncio.create_task(
+                worker.run_continuously(completed, dataloader, actor)
+            )
+
+            async def next_group():
+                request = await asyncio.wait_for(dataloader._queue.get(), timeout=5)
+                assert request.n == 4 and request.task_names == ["robopaint"]
+                return request.group_ids[0]
+
+            try:
+                first = await next_group()
+                near_equal = [0.3, 0.300001, 0.299999, 0.300002]
+                assert len(set(near_equal)) == 4
+                completed.put(result(first, near_equal))
+                second = await next_group()
+                assert worker.buffer._buffered_groups() == 0
+                assert _task_state(worker.buffer, "robopaint")[
+                    "num_dropped_groups"
+                ] == {"equal_reward": 1}
+
+                await worker.release_batch(version=0)
+                spread = [0.15, 0.25, 0.35, 0.45]
+                completed.put(result(second, spread))
+                selected = await asyncio.wait_for(actor._queue.get(), timeout=5)
+                assert selected.group_id == second
+                assert selected.group_metadata().rewards == spread
+
+                third = await next_group()
+                completed.put(
+                    DiscardedGroup(group_id=third, reason="rpent_tool_transport")
+                )
+                assert await next_group() != third
+                metrics = worker.buffer.get_step_metrics()
+                assert metrics["received_groups"] == 3
+                assert metrics["issued_groups"] >= 4
+                assert metrics["dropped_equal_reward"] == 1
+                assert metrics["equal_reward_drop_rate"] == pytest.approx(1 / 3)
+                assert metrics["rpent_failure_rate"] == pytest.approx(1 / 3)
+                assert worker.buffer.get_step_metrics()["received_groups"] == 0
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
 
 class TestStalenessDrops:
     """Receive-time first pass and release-time authoritative staleness."""
@@ -1583,11 +1655,11 @@ class TestMultiTaskMinQuotaAndFCFS:
             max_buffered_groups=max_buffered_groups,
         )
         with open_dict(cfg):
-            cfg.rollout_buffer.min_groups_per_task = {e: min_per_env for e in envs}
+            cfg.rollout_buffer.min_groups_per_task = dict.fromkeys(envs, min_per_env)
             if max_inflight_per_env is not None:
-                cfg.rollout_buffer.max_inflight_per_task = {
-                    e: max_inflight_per_env for e in envs
-                }
+                cfg.rollout_buffer.max_inflight_per_task = dict.fromkeys(
+                    envs, max_inflight_per_env
+                )
         return cfg, envs
 
     def test_can_release_waits_for_every_env_floor_and_fills_fcfs(self):
@@ -1639,10 +1711,10 @@ class TestMultiTaskMinQuotaAndFCFS:
         assert sum(env_counts.values()) == 16
         assert env_counts == {
             "metaworld": 6,  # 2 floor + 4 earliest FCFS
-            "libero": 4,     # 2 floor + 2 next earliest FCFS
-            "robotwin": 2,   # 2 floor
-            "robodojo": 2,   # 2 floor
-            "robolab": 2,    # 2 floor
+            "libero": 4,  # 2 floor + 2 next earliest FCFS
+            "robotwin": 2,  # 2 floor
+            "robodojo": 2,  # 2 floor
+            "robolab": 2,  # 2 floor
         }
         metrics = buf.get_step_metrics()
         for e, expected in env_counts.items():

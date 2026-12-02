@@ -27,7 +27,11 @@ from rlinf.agents.rpent import (
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
 from rlinf.models.tokenization.hf import hf_tokenizer
-from rlinf.runners.rpent_runner import RPentAsyncGRPORunner, RPentGRPORunner
+from rlinf.runners.rpent_runner import (
+    RPentAsyncGRPORunner,
+    RPentGRPORunner,
+    validate_rpent_runner_mode,
+)
 from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
@@ -50,6 +54,7 @@ def _env_vars(section) -> dict[str, str] | None:
 )
 @output_redirector
 def main(cfg) -> None:
+    async_mode = validate_rpent_runner_mode(cfg.runner)
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
     cfg = validate_cfg(cfg)
@@ -90,7 +95,7 @@ def main(cfg) -> None:
         env_vars=_env_vars(cfg.actor),
     )
 
-    if cfg.runner.get("async_mode", False):
+    if async_mode:
         rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
             cluster,
             name="RolloutBuffer",

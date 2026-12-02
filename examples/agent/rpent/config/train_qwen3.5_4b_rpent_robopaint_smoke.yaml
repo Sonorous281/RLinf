@@ -1,0 +1,62 @@
+# Actor TP=2, PP=1, CP=1 and DP=1 on two training GPUs.
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-1
+    rollout: 0-1
+    reward: 0-1
+    agentloop: 0-1
+
+runner:
+  experiment_name: rpent-robopaint-smoke
+  synchronous: true
+  async_mode: false
+  max_steps: 1
+  seq_length: 16384
+  max_tokens_per_mbs: 16384
+
+algorithm:
+  group_size: 2
+  sampling_params:
+    max_new_tokens: 2048
+
+data:
+  rollout_batch_size: 1
+  sampling_batch_size: 1
+  shuffle: false
+
+env:
+  rpent: ${robopaint_smoke_pools}
+
+robopaint_smoke_pools:
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://127.0.0.1:28567}
+    train_data_paths: ${oc.env:ROBOPAINT_TRAIN_PATH,data/robopaint-smoke/train.jsonl}
+    rollout_episodes: 2
+    sampling_episodes: 2
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+
+agentloop:
+  max_turns: 80
+  history_compaction:
+    context_window: 16384
+    max_tokens: 12000
+    max_fraction: 0.75
+
+tools:
+  rpent:
+    include_jaw_mm: false
+    sleep_sim_pools_during_training: true
+
+rollout:
+  gpu_memory_utilization: 0.45
+  max_running_requests: 4
+  cuda_graph_max_bs: 4
+  sglang:
+    context_length: 16384

@@ -33,9 +33,95 @@ from rlinf.agents.rpent import (
     merge_prefix_turns,
     mixed_simulators,
 )
-from rlinf.runners.rpent_runner import _aggregate_metrics
+from rlinf.runners.rpent_runner import _aggregate_metrics, validate_rpent_runner_mode
 from rlinf.utils.convertor.utils import Qwen35Convertor
 from rlinf.workers.agent.agent_loop import AgentLoopOutput
+
+
+def test_robopaint_mixed_simulator_options_and_runner_mode():
+    cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": False, "synchronous": True},
+            "algorithm": {"group_size": 2},
+            "data": {"rollout_batch_size": 2, "sampling_batch_size": 2},
+            "tools": {"rpent": {"max_actions_per_call": 3, "image_size": None}},
+            "env": {
+                "rpent": {
+                    "libero": {
+                        "endpoint": "http://localhost:28561",
+                        "train_data_paths": "libero.jsonl",
+                    },
+                    "robopaint": {
+                        "endpoint": "http://localhost:28567",
+                        "train_data_paths": "paint.jsonl",
+                        "max_actions_per_call": 17,
+                        "max_episode_steps": 32,
+                        "image_size": 512,
+                    },
+                }
+            },
+        }
+    )
+    assert validate_rpent_runner_mode(cfg.runner) is False
+    specs = mixed_simulators(cfg)
+    assert (specs["libero"].max_actions_per_call, specs["libero"].image_size) == (
+        None,
+        None,
+    )
+    paint = specs["robopaint"]
+    assert (paint.max_actions_per_call, paint.max_episode_steps, paint.image_size) == (
+        17,
+        32,
+        512,
+    )
+    cfg.env.rpent.robopaint.max_actions_per_call = None
+    cfg.tools.rpent.max_actions_per_call = 33
+    with pytest.raises(ValueError, match=r"\[1, 32\]"):
+        mixed_simulators(cfg)
+    cfg.env.rpent.robopaint.image_size = True
+    cfg.tools.rpent.max_actions_per_call = 3
+    with pytest.raises(ValueError, match="positive integer"):
+        mixed_simulators(cfg)
+    cfg.runner.async_mode = True
+    with pytest.raises(ValueError, match="runner.synchronous"):
+        validate_rpent_runner_mode(cfg.runner)
+    cfg.runner.synchronous = False
+    assert validate_rpent_runner_mode(cfg.runner) is True
+
+
+def test_robopaint_catalog_uses_relative_verified_metadata_without_dataset_root(
+    tmp_path, monkeypatch
+):
+    script = (
+        Path(__file__).resolve().parents[2] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    write_tasks = runpy.run_path(str(script))["write_robopaint_tasks"]
+    monkeypatch.setenv("ROBOPAINT_DATASET_ROOT", str(tmp_path / "missing"))
+    catalog = tmp_path / "catalog.jsonl"
+    output = tmp_path / "out"
+    task = {
+        "task_name": "house",
+        "dataset_version": "v1",
+        "goal": "Paint the house.",
+        "reference_image": "stage2/house/reference.png",
+        "reference_sha256": "a" * 64,
+        "subject_mask": "stage2/house/subject_mask.png",
+        "subject_mask_sha256": "b" * 64,
+    }
+    catalog.write_text(json.dumps(task) + "\n", encoding="utf-8")
+    args = SimpleNamespace(robopaint_catalog=catalog, output_dir=output, split="train")
+    write_tasks(args)
+    data = (output / "train.jsonl").read_bytes()
+    row = json.loads(data)
+    assert row["query_id"] == "robopaint:v1:house:seed107"
+    assert row["prompt"] == task["goal"]
+    assert episode_task(row["answer"])["subject_mask_sha256"] == "b" * 64
+    manifest = json.loads((output / "train-manifest.json").read_bytes())
+    assert manifest["files"]["train"]["sha256"] == hashlib.sha256(data).hexdigest()
+    task["reference_image"] = "../outside.png"
+    catalog.write_text(json.dumps(task) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        write_tasks(args)
 
 
 def test_episode_task_parsing():
@@ -240,7 +326,6 @@ def test_validate_sim_pool_capacity(second):
 
 
 def test_zero_base64_conversation_history_and_local_staging():
-
     from robots.rl.protocol.wire import (
         BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,
     )
@@ -469,13 +554,19 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
             self.reqs = [self.reqs[i] for i in keep_indices]
 
     req = Req(
-        "mm-active", "", [1, 2, 3, 4], SamplingParams(max_new_tokens=20), return_logprob=True
+        "mm-active",
+        "",
+        [1, 2, 3, 4],
+        SamplingParams(max_new_tokens=20),
+        return_logprob=True,
     )
     req.output_ids = [10, 11]
     req.output_token_logprobs_val = [-0.2, -0.3]
     req.logprob_start_len = 4
     # Simulate an already-extended M-RoPE tensor from a prior retraction (4 + 2 = 6 cols).
-    mm_item = SimpleNamespace(feature=torch.zeros(2, 4), precomputed_embeddings=None, image_grid_thw=None)
+    mm_item = SimpleNamespace(
+        feature=torch.zeros(2, 4), precomputed_embeddings=None, image_grid_thw=None
+    )
     req.multimodal_inputs = SimpleNamespace(
         mrope_positions=torch.arange(6).unsqueeze(0).expand(3, -1).clone(),
         mm_items=[mm_item],
@@ -513,9 +604,11 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
     monkeypatch.setattr(
         _Scheduler,
         "flush_cache",
-        lambda self: not self.waiting_queue
-        and not self.running_batch.reqs
-        and self.chunked_req is None,
+        lambda self: (
+            not self.waiting_queue
+            and not self.running_batch.reqs
+            and self.chunked_req is None
+        ),
     )
     monkeypatch.setattr(
         _Scheduler,
@@ -530,7 +623,11 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
     monkeypatch.setattr(
         _Scheduler,
         "release_memory_occupation",
-        lambda self, _r: None if self.is_fully_idle() else (_ for _ in ()).throw(AssertionError("not idle")),
+        lambda self, _r: (
+            None
+            if self.is_fully_idle()
+            else (_ for _ in ()).throw(AssertionError("not idle"))
+        ),
     )
     monkeypatch.setattr(_Scheduler, "resume_memory_occupation", lambda self, _r: None)
 
@@ -545,9 +642,7 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
 
     scheduler.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
     assert scheduler.waiting_queue == []
-    scheduler.resume_memory_occupation(
-        SimpleNamespace(tags=["kv_cache", "cuda_graph"])
-    )
+    scheduler.resume_memory_occupation(SimpleNamespace(tags=["kv_cache", "cuda_graph"]))
     assert scheduler.waiting_queue == [req, late]
 
     # Cycle 2: engine is idle at pause time -> late request arriving while offloaded is still parked!
@@ -651,9 +746,15 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         sync_5env_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_5env")
         sync_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu")
         async_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu_async")
-        stage1_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu")
-        stage2_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu")
-        stage3_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu")
+        stage1_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu"
+        )
+        stage2_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu"
+        )
+        stage3_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu"
+        )
 
     expected_scales = ["group_level", "agent_level", "turn_level"]
     for cfg_obj in (
@@ -689,7 +790,10 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         assert acfg.runner.async_mode is True
         assert acfg.rollout.pause_mode == "retract"
         assert acfg.algorithm.down_sampling.do_down_sampling is True
-        assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+        assert (
+            acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward
+            is True
+        )
         assert acfg.rollout_buffer.max_buffered_groups == (
             acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
         )
@@ -703,7 +807,8 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert (
         async_48gpu_cfg.env.rpent.libero.sampling_episodes
         + async_48gpu_cfg.env.rpent.robotwin.sampling_episodes
-        == async_48gpu_cfg.data.sampling_batch_size * async_48gpu_cfg.algorithm.group_size
+        == async_48gpu_cfg.data.sampling_batch_size
+        * async_48gpu_cfg.algorithm.group_size
     )
 
     assert stage2_cfg.rollout.tensor_parallel_size == 2
@@ -737,7 +842,9 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert "NCCL_IB_HCA" not in resolved_unset
     monkeypatch.setenv("NCCL_IB_HCA", "mlx5_0,mlx5_1")
     with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
-        stage2_with_hca = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu")
+        stage2_with_hca = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu"
+        )
     assert _env_vars(stage2_with_hca.rollout)["NCCL_IB_HCA"] == "mlx5_0,mlx5_1"
 
     monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **k: None)
@@ -768,6 +875,88 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     bad_cfg.rollout.pause_mode = "in_place"
     with pytest.raises(ValueError, match="pause_mode=retract"):
         cfg_mod.validate_rpent_async_cfg(bad_cfg)
+
+
+@pytest.mark.parametrize(
+    "suffix,overrides,workers,async_mode",
+    [
+        ("grpo", [], {"libero": 16, "robotwin": 16}, False),
+        ("robopaint_smoke", [], {"robopaint": 2}, False),
+        (
+            "robopaint_cluster",
+            ["runner.async_mode=false", "runner.synchronous=true"],
+            {"libero": 16, "robopaint": 16},
+            False,
+        ),
+        ("robopaint_cluster", [], {"libero": 16, "robopaint": 16}, True),
+    ],
+)
+def test_robopaint_configs_validate_pool_replacement(
+    monkeypatch, suffix, overrides, workers, async_mode
+):
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as cfg_mod
+    from rlinf.runners.rpent_runner import validate_sim_pool_capacity
+
+    cfg_dir = Path(__file__).parents[2] / "examples/agent/rpent/config"
+    with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
+        cfg = compose(
+            config_name=f"train_qwen3.5_4b_rpent_{suffix}", overrides=overrides
+        )
+    OmegaConf.resolve(cfg)
+    simulators = mixed_simulators(cfg)
+    assert set(simulators) == workers.keys()
+    assert validate_rpent_runner_mode(cfg.runner) is async_mode
+
+    if suffix.startswith("robopaint"):
+        paint = simulators["robopaint"]
+        assert (
+            paint.max_actions_per_call,
+            paint.max_episode_steps,
+            paint.image_size,
+        ) == (16, 32, 512)
+        assert cfg.agentloop.max_turns == 80
+    if suffix == "robopaint_smoke":
+        assert cfg.data.rollout_batch_size == cfg.data.sampling_batch_size == 1
+        assert cfg.agentloop.history_compaction.max_tokens == 12000
+        assert cfg.cluster.component_placement.actor == "0-1"
+        assert cfg.actor.model.tensor_model_parallel_size == 2
+    by_endpoint = {spec.endpoint: workers[name] for name, spec in simulators.items()}
+
+    def fetch_health(endpoint):
+        return {
+            "workers_total": by_endpoint[endpoint],
+            "workers_idle": by_endpoint[endpoint],
+        }
+
+    status = validate_sim_pool_capacity(
+        simulators=simulators,
+        default_endpoint=None,
+        sampling_groups=cfg.data.sampling_batch_size,
+        group_size=cfg.algorithm.group_size,
+        num_agent_workers=16,
+        episodes_per_worker=cfg.tools.rpent.episodes_per_worker,
+        fetch_health=fetch_health,
+    )
+    assert {name: info["required"] for name, info in status.items()} == workers
+    if async_mode:
+        assert cfg.cluster.num_nodes == 2
+        assert cfg.cluster.component_placement.actor == "0-15"
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda: None)
+        monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.12.post1")
+        monkeypatch.setattr(
+            cfg_mod,
+            "ModelParallelComponentPlacement",
+            lambda *_: SimpleNamespace(
+                is_collocated=True,
+                is_disaggregated=False,
+                placement_mode=SimpleNamespace(name="COLLOCATED"),
+                rollout_num_model_instances=16,
+                actor_dp_size=8,
+            ),
+        )
+    cfg_mod.validate_rpent_async_cfg(cfg)
 
 
 def test_versioned_trajectory_records_and_staleness_metrics():
@@ -1020,7 +1209,6 @@ def test_prepare_robolab_tasks(tmp_path) -> None:
 
 @pytest.fixture
 def mixed_robolab_cfg(monkeypatch):
-
     from hydra import compose, initialize_config_dir
 
     monkeypatch.setenv("ROBOLAB_POOL_URL", "http://robolab.invalid")
@@ -1185,6 +1373,643 @@ def test_robolab_episode_uses_native_outcome(mixed_robolab_cfg, outcome) -> None
         ]
 
     asyncio.run(run())
+
+
+_PAINT_TASK = {
+    "environment": "robopaint",
+    "task_name": "coarse-line",
+    "dataset_version": "fixture-v1",
+    "reference_image": "stage1/line.png",
+}
+_PAINT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    }
+    for name in ("view_env", "submit_painting")
+]
+
+
+def _painting_worker(*, synchronous=False):
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+
+    worker = object.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"synchronous": synchronous, "async_mode": not synchronous},
+            "algorithm": {"group_size": 2},
+            "data": {"rollout_batch_size": 1},
+            "env": {
+                "rpent": {
+                    "robopaint": {
+                        "endpoint": "http://unity.invalid",
+                        "train_data_paths": "/tmp/train.jsonl",
+                        "max_actions_per_call": 17,
+                        "max_episode_steps": 32,
+                        "image_size": 512,
+                    }
+                }
+            },
+            "tools": {
+                "rpent": {
+                    "tool_timeout_s": 2,
+                    "queue_timeout_s": 2,
+                    "open_timeout_s": 2,
+                }
+            },
+            "agentloop": {
+                "max_turns": 2,
+                "max_infra_retries": 2,
+                "infra_retry_backoff_s": 0.0,
+                "merge_prefix_turns": False,
+            },
+        }
+    )
+    worker._simulators = mixed_simulators(worker.cfg)
+    worker._episode_sem = None
+    worker._compaction = None
+    worker._thinking_enabled = True
+    worker.agentic_tokenizer = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 0)
+    )
+    worker.log_warning = lambda _: None
+    return worker
+
+
+def _paint_open(session_id="paint-episode"):
+    return {
+        "session_id": session_id,
+        "system_prompt": "Paint the reference.",
+        "user_message": "Paint a coarse line.",
+        "initial_observation": "A blank canvas.",
+        "tools": _PAINT_TOOLS,
+        "environment": "robopaint",
+        "done": False,
+        "success": False,
+        "truncated": False,
+    }
+
+
+def _paint_terminal(**overrides):
+    return {
+        "text": "The painting was finalized.",
+        "done": True,
+        "success": True,
+        "truncated": False,
+        "termination_reason": "submit_painting",
+        "canvas_sha256": "0" * 64,
+        **overrides,
+    }
+
+
+def _paint_turn(name, arguments=None):
+    return (
+        AgentLoopOutput(prompt_ids=[1], response_ids=[2]),
+        [{"name": name, "arguments": arguments or {}, "id": "call_0_0"}],
+        {},
+        "stop",
+        0,
+    )
+
+
+@pytest.mark.parametrize(
+    "reward_patch",
+    [
+        {},
+        {"reward": False},
+        {"reward": "0.3"},
+        {"reward": float("nan")},
+        {"reward": float("inf")},
+        {"reward": 1.01},
+        {"reward": -0.01},
+        {"done": False, "reward": None},
+    ],
+)
+def test_rpent_painting_bad_reward_is_fatal_and_closes(reward_patch):
+    import asyncio
+
+    import httpx
+
+    from rlinf.agents.rpent.agent_loop import RPentEpisodeError
+    from rlinf.workers.agent.agent_loop import GroupDiscarded
+
+    paths = []
+
+    def transport(request):
+        path = request.url.path
+        paths.append(path)
+        if path == "/sessions/open":
+            sent = json.loads(request.content)
+            assert sent["max_actions_per_call"] == 17
+            assert sent["max_episode_steps"] == 32
+            assert sent["image_size"] == 512
+            return httpx.Response(200, json=_paint_open())
+        if path.endswith("/execute"):
+            return httpx.Response(
+                200, content=json.dumps(_paint_terminal(**reward_patch))
+            )
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        async def policy(**_):
+            return _paint_turn("submit_painting")
+
+        worker = _painting_worker()
+        worker._sample_turn = policy
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            with pytest.raises(RPentEpisodeError, match="reward") as caught:
+                await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+        assert caught.value.retryable is False
+        assert not isinstance(caught.value, GroupDiscarded)
+        assert paths == [
+            "/sessions/open",
+            "/sessions/paint-episode/execute",
+            "/sessions/paint-episode/close",
+        ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "open_patch",
+    [{"done": True}, {"environment": "libero"}, {"reward": 0.0}, {"tools": None}],
+)
+def test_rpent_painting_rejects_opening_and_closes_allocated_session(open_patch):
+    import asyncio
+
+    import httpx
+
+    from rlinf.agents.rpent.agent_loop import RPentEpisodeError
+
+    paths = []
+
+    def transport(request):
+        path = request.url.path
+        paths.append(path)
+        if path == "/sessions/open":
+            return httpx.Response(200, json={**_paint_open(), **open_patch})
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        worker = _painting_worker()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            with pytest.raises(RPentEpisodeError, match="opening") as caught:
+                await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+        assert caught.value.retryable is False
+        assert paths == ["/sessions/open", "/sessions/paint-episode/close"]
+
+    asyncio.run(scenario())
+
+
+def test_rpent_painting_conversation_constructor_failure_releases_session(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from rlinf.agents.rpent import agent_loop
+
+    paths = []
+
+    def transport(request):
+        paths.append(request.url.path)
+        if request.url.path == "/sessions/open":
+            return httpx.Response(200, json=_paint_open())
+        return httpx.Response(200, json={"closed": True})
+
+    def broken_conversation(**kwargs):
+        assert kwargs["environment"] == "robopaint"
+        raise ValueError("cannot build conversation")
+
+    monkeypatch.setattr(agent_loop, "EpisodeConversation", broken_conversation)
+
+    async def scenario():
+        worker = _painting_worker()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            with pytest.raises(
+                agent_loop.RPentEpisodeError, match="cannot build conversation"
+            ) as caught:
+                await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+        assert caught.value.retryable is False
+        assert paths == ["/sessions/open", "/sessions/paint-episode/close"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "reward,reason,raw_success",
+    [(0.0, "submit_painting", True), (0.745321, "environment_step_limit", False)],
+)
+def test_rpent_painting_preserves_raw_score_and_native_reason(
+    reward, reason, raw_success
+):
+    import asyncio
+
+    import httpx
+
+    def transport(request):
+        if request.url.path == "/sessions/open":
+            return httpx.Response(200, json=_paint_open())
+        if request.url.path.endswith("/execute"):
+            return httpx.Response(
+                200,
+                json=_paint_terminal(
+                    reward=reward, success=raw_success, termination_reason=reason
+                ),
+            )
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        worker = _painting_worker(synchronous=True)
+
+        async def policy(**_):
+            return _paint_turn("submit_painting")
+
+        worker._sample_turn = policy
+        worker.extra_keys_turn = None
+        worker.print_outputs = False
+        worker.return_logprobs = False
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            answer = [json.dumps(_PAINT_TASK)]
+            output = await worker.run_one_query([], answer)
+        assert output.extra_fields["reward"] == reward
+        assert output.extra_fields["success"] is (reward >= 0.5)
+        assert output.extra_fields["truncated"] is (reason == "environment_step_limit")
+        assert output.extra_fields["termination_reason"] == reason
+        assert output.single_turn_outputs[0].reward_score == reward
+        worker.extra_keys_traj = list(output.extra_fields)
+        trajectory = worker.get_rollout_result(
+            [output], *worker.gen_extra_fields([output], answer)
+        )
+        metrics = worker.get_rollout_metrics(trajectory)
+        assert metrics["__mean__/rpent/mean_reward"] == (reward, 1)
+        assert metrics["__mean__/rpent/robopaint/mean_reward"] == (reward, 1)
+        assert trajectory.rewards == [reward] and trajectory.idx_to_traj == [0]
+
+    asyncio.run(scenario())
+
+
+def test_rpent_painting_uneven_rows_keep_trajectory_advantage_and_reward(
+    monkeypatch, tmp_path
+):
+    import torch
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.algorithms.advantages import (
+        compute_grpo_dynamic_advantages,
+        compute_grpo_turn_advantages,
+    )
+    from rlinf.algorithms.loss_scales import agent_scale, group_scale, turn_scale
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import compute_rollout_metrics_dynamic
+
+    rewards = [0.15, 0.25, 0.35, 0.45]
+    counts = [1, 2, 3, 4]
+    idx_to_traj = [idx for idx, count in enumerate(counts) for _ in range(count)]
+    masks = [[True, False, index % 2 == 0] for index in range(10)]
+    group = DynamicRolloutResult(
+        group_id=0,
+        task_name="robopaint",
+        group_size=4,
+        num_sequence=10,
+        idx_to_traj=idx_to_traj,
+        input_ids=[[1, 2, 3, 4, 5]] * 10,
+        prompt_lengths=[2] * 10,
+        response_lengths=[3] * 10,
+        response_mask=masks,
+        is_end=[True] * 10,
+        rewards=[rewards[idx] for idx in idx_to_traj],
+        extra_fields_train={"idx_to_sub_traj": [0] * 10},
+        extra_fields_traj={
+            "environment": ["robopaint"] * 4,
+            "reward": rewards,
+            "success": [False] * 4,
+            "turns": counts,
+            "infra_retry_errors": [[] for _ in rewards],
+            **{key: [0.0] * 4 for key in ("queue_s", "open_s", "tool_s", "gen_s")},
+        },
+    )
+    assert group.group_metadata().rewards == rewards
+    batch = group.to_actor_batch()
+    assert [row.tolist() for row in batch["response_mask"]] == [
+        [False, False, *row] for row in masks
+    ]
+    unsplit = compute_grpo_turn_advantages(
+        torch.tensor(rewards), 4, list(range(4)), "trajectory"
+    )
+    split, _ = compute_grpo_dynamic_advantages(
+        batch["rewards"], batch["response_mask"], 4, idx_to_traj, "trajectory"
+    )
+    for row, mask, traj in zip(split, batch["response_mask"], idx_to_traj, strict=True):
+        torch.testing.assert_close(row, mask * unsplit[traj])
+    batch["advantages"] = split
+
+    monkeypatch.setattr(
+        Worker, "torch_platform", SimpleNamespace(current_device=lambda: "cpu")
+    )
+    torch.distributed.init_process_group(
+        backend="gloo", rank=0, world_size=1, init_method=(tmp_path / "gloo").as_uri()
+    )
+    try:
+        actor_metrics, _, _ = compute_rollout_metrics_dynamic(batch, 2, 3)
+    finally:
+        torch.distributed.destroy_process_group()
+    admitted = RPentAgentLoopWorker.get_rollout_metrics(None, group)
+    for key in ("rpent/mean_reward", "rpent/robopaint/mean_reward"):
+        num, den = admitted[f"__mean__/{key}"]
+        assert den == 4 and num / den == pytest.approx(0.30)
+        assert actor_metrics["reward_scores_traj"] == pytest.approx(num / den)
+    assert actor_metrics["reward_scores_turn"] == pytest.approx(0.35)
+
+    batch["loss_scales"] = torch.ones(10)
+    context = {"folding_scale": [], "actor_global_batch_size": 4}
+    group_scale(context, batch)
+    agent_scale(context, batch)
+    torch.testing.assert_close(
+        batch["loss_scales"], torch.tensor([1 / counts[i] for i in idx_to_traj])
+    )
+    turn_scale(context, batch)
+    for traj in range(4):
+        indices = [index for index, owner in enumerate(idx_to_traj) if owner == traj]
+        expected = torch.tensor(
+            [sum(masks[index]) for index in indices], dtype=torch.float32
+        )
+        torch.testing.assert_close(
+            batch["loss_scales"][indices], expected / expected.sum()
+        )
+    padded = group.materialize_actor_batch(batch, seq_length=8, pad_token=0)
+    assert padded["response_mask"].shape == (10, 8)
+    assert not padded["response_mask"][:, 5:].any()
+    assert (padded["advantages"][~padded["response_mask"]] == 0).all()
+
+
+@pytest.mark.parametrize("policy_outcome", ["bad_final_call", "policy_timeout"])
+def test_rpent_painting_strategy_failure_keeps_zero_reward(policy_outcome):
+    import asyncio
+
+    import httpx
+    from PIL import Image, ImageDraw
+
+    executed = []
+    paths = []
+    paper = (251, 250, 243)
+    canvas = Image.new("RGB", (1024, 725), paper)
+    move = {"action": "move_to", "xyz_cm": [35.0, 2.0, 6.0], "duration_s": 0.5}
+    paint_tool = {
+        "type": "function",
+        "function": {
+            "name": "execute_actions",
+            "parameters": {
+                "type": "object",
+                "properties": {"actions": {"type": "array", "minItems": 1}},
+                "required": ["actions"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def transport(request):
+        path = request.url.path
+        paths.append(path)
+        if path == "/sessions/open":
+            assert canvas.getpixel((200, 215)) == paper
+            return httpx.Response(
+                200, json={**_paint_open(), "tools": [*_PAINT_TOOLS, paint_tool]}
+            )
+        if path.endswith("/execute"):
+            call = json.loads(request.content)
+            executed.append(call["name"])
+            assert call["name"] == "execute_actions"
+            assert call["arguments"] == {"actions": [move]}
+            ImageDraw.Draw(canvas).rectangle((160, 200, 480, 230), fill=(172, 41, 62))
+            return httpx.Response(200, json={"text": "Canvas", "done": False})
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        worker = _painting_worker()
+        worker.cfg.agentloop.episode_timeout_s = 0.2
+
+        async def policy(*, turn_idx, **_):
+            if turn_idx == 0:
+                return _paint_turn("execute_actions", {"actions": [move]})
+            assert canvas.getpixel((200, 215)) != paper
+            if policy_outcome == "policy_timeout":
+                await asyncio.Future()
+            return _paint_turn("submit_painting", {"unexpected": True})
+
+        worker._sample_turn = policy
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            output = await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+        assert output.extra_fields["termination_reason"] == (
+            "episode_timeout" if policy_outcome == "policy_timeout" else "request_limit"
+        )
+        assert output.extra_fields["reward"] == 0.0
+        assert all(turn.reward_score == 0.0 for turn in output.single_turn_outputs)
+        assert executed == ["execute_actions"]
+        assert paths == [
+            "/sessions/open",
+            "/sessions/paint-episode/execute",
+            "/sessions/paint-episode/close",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_rpent_cancel_candidate_before_late_paint_score():
+    import asyncio
+    from unittest.mock import Mock
+
+    import httpx
+
+    from rlinf.data.schema.reasoning_requests import RolloutRequest
+
+    async def scenario():
+        score_started = asyncio.Event()
+        release_score = asyncio.Event()
+        closed_sessions = []
+        opened_sessions = []
+
+        async def late_score():
+            await release_score.wait()
+            return httpx.Response(200, json=_paint_terminal(reward=0.8))
+
+        scorer = asyncio.create_task(late_score())
+
+        async def transport(request):
+            path = request.url.path
+            if path == "/sessions/open":
+                session = "delayed" if not opened_sessions else "fresh"
+                opened_sessions.append(session)
+                return httpx.Response(200, json=_paint_open(session))
+            if path.endswith("/close"):
+                closed_sessions.append(path.split("/")[2])
+                return httpx.Response(200, json={"closed": True})
+            assert path.endswith("/execute")
+            if path == "/sessions/delayed/execute":
+                score_started.set()
+                return await asyncio.shield(scorer)
+            return httpx.Response(
+                200, json=_paint_terminal(reward=0.0, canvas_sha256="1" * 64)
+            )
+
+        async def policy(**_):
+            return _paint_turn("submit_painting")
+
+        worker = _painting_worker(synchronous=True)
+        worker._sample_turn = policy
+        answer = [json.dumps(_PAINT_TASK)]
+        request = RolloutRequest(
+            n=1,
+            input_ids=[[1]],
+            image_data=[[]],
+            answers=[answer],
+            multi_modal_inputs=[None],
+            group_ids=[17],
+            cohort_id="late-score",
+        )
+        channel = SimpleNamespace(put=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            cohort = asyncio.create_task(
+                worker._run_synchronous_candidates(request, channel)
+            )
+            await asyncio.wait_for(score_started.wait(), timeout=2.0)
+            cancelled = await worker.cancel_candidate_ids("late-score", [17])
+            assert cancelled["cancelled"] == 1
+            assert closed_sessions == ["delayed"]
+            assert not scorer.done()
+            release_score.set()
+            assert (await scorer).json()["reward"] == 0.8
+            await cohort
+            closed = await worker.cancel_rollout_candidates("late-score", [17])
+            assert closed["candidates"][0]["status"] == "cancelled"
+            assert await worker.admit_rollout_candidates("late-score", channel) == {
+                "admitted_ids": [],
+                "metrics": [],
+            }
+            channel.put.assert_not_called()
+
+            fresh = await worker.run_one_query([1], answer)
+            assert fresh.extra_fields["reward"] == 0.0
+            assert fresh.extra_fields["canvas_sha256"] == "1" * 64
+            assert closed_sessions == ["delayed", "fresh"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("needs_observation", [False, True])
+def test_rpent_painting_queue_open_and_tool_do_not_consume_policy_budget(
+    needs_observation,
+):
+    import asyncio
+
+    import httpx
+
+    policy_budget = 0.10
+
+    async def transport(request):
+        if request.url.path == "/sessions/open":
+            await asyncio.sleep(1.2 * policy_budget)
+            return httpx.Response(200, json=_paint_open())
+        if request.url.path.endswith("/execute"):
+            await asyncio.sleep(1.2 * policy_budget)
+            if json.loads(request.content)["name"] == "view_env":
+                return httpx.Response(200, json={"text": "Canvas", "done": False})
+            return httpx.Response(200, json=_paint_terminal(reward=0.7))
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        worker = _painting_worker()
+        worker.cfg.agentloop.episode_timeout_s = policy_budget
+        worker._episode_sem = asyncio.Semaphore(0)
+
+        async def policy(*, turn_idx, **_):
+            return _paint_turn(
+                "view_env" if needs_observation and turn_idx == 0 else "submit_painting"
+            )
+
+        worker._sample_turn = policy
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            episode = asyncio.create_task(
+                worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+            )
+            await asyncio.sleep(1.2 * policy_budget)
+            worker._episode_sem.release()
+            output = await episode
+        assert output.extra_fields["reward"] == 0.7
+        assert output.extra_fields["termination_reason"] == "submit_painting"
+        assert output.extra_fields["turns"] == 1 + needs_observation
+        assert output.extra_fields["queue_s"] > policy_budget
+        assert output.extra_fields["open_s"] > policy_budget
+        assert output.extra_fields["tool_s"] > policy_budget
+        assert 0.0 <= output.extra_fields["gen_s"] < policy_budget
+
+    asyncio.run(scenario())
+
+
+def test_rpent_painting_retries_new_session_without_replaying_physical_action():
+    import asyncio
+
+    import httpx
+
+    active = []
+    executed = []
+    closed = []
+
+    def transport(request):
+        path = request.url.path
+        if path == "/sessions/open":
+            session = f"paint-{len(active)}"
+            active.append(session)
+            return httpx.Response(200, json=_paint_open(session))
+        session = path.split("/")[2]
+        if path.endswith("/execute"):
+            assert json.loads(request.content)["name"] == "submit_painting"
+            executed.append(session)
+            if session == "paint-0":
+                return httpx.Response(
+                    503,
+                    json={
+                        "detail": {
+                            "kind": "scorer_timeout",
+                            "retryable": True,
+                            "message": "temporary deadline",
+                        }
+                    },
+                )
+            return httpx.Response(200, json=_paint_terminal(reward=0.71))
+        closed.append(session)
+        return httpx.Response(200, json={"closed": True})
+
+    async def scenario():
+        worker = _painting_worker()
+
+        async def policy(**_):
+            return _paint_turn("submit_painting")
+
+        worker._sample_turn = policy
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            output = await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
+        assert output.extra_fields["reward"] == 0.71
+        assert output.extra_fields["infra_retries"] == 1
+        assert output.extra_fields["infra_retry_errors"][0]["kind"] == "scorer_timeout"
+        assert active == executed == closed == ["paint-0", "paint-1"]
+
+    asyncio.run(scenario())
 
 
 def test_harness_v2_rlinf_rpent_parity_and_chain_switch() -> None:
@@ -1462,6 +2287,7 @@ def test_harness_v2_5env_mixed_simulators_and_binary_open() -> None:
     async def _run() -> None:
         worker = object.__new__(RPentAgentLoopWorker)
         worker.cfg = cfg
+        worker._simulators = sims
         worker._thinking_enabled = True
         worker._generation_cohort_id = "coh-1"
         async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
@@ -1514,7 +2340,9 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
         "multi_modal_inputs": [{"pixel_values": torch.zeros(1)}, None],
         "rewards": torch.tensor([1.0, 0.0]),
     }
-    padded = pad_actor_batch_rows(batch, divisor=2, dp_group=None, device="cpu", min_row_len=16)
+    padded = pad_actor_batch_rows(
+        batch, divisor=2, dp_group=None, device="cpu", min_row_len=16
+    )
     assert len(padded["input_ids"]) == 4
     assert len(padded["multi_modal_inputs"]) == 4
     assert padded["multi_modal_inputs"][2:] == [None, None]
@@ -1540,20 +2368,27 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
     ]
     # Simulate all 6 ranks in-process with a shared in-memory all_to_all buffer
     rank_results = [
-        [SimpleNamespace(input_ids=[list(range(c))], tag=(r, i)) for i, c in enumerate(costs)]
+        [
+            SimpleNamespace(input_ids=[list(range(c))], tag=(r, i))
+            for i, c in enumerate(costs)
+        ]
         for r, costs in enumerate(per_rank_costs)
     ]
 
     def _run_balance_all_ranks():
         # Run a two-phase simulation: capture sends from all ranks, then deliver receives
-        monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: world_size)
+        monkeypatch.setattr(
+            torch.distributed, "get_world_size", lambda g=None: world_size
+        )
         monkeypatch.setattr(torch.distributed, "get_backend", lambda g=None: "gloo")
 
         def _fake_all_gather_obj(out, obj, group=None):
             for idx, rank_costs in enumerate(per_rank_costs):
                 out[idx] = rank_costs
 
-        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_obj)
+        monkeypatch.setattr(
+            torch.distributed, "all_gather_object", _fake_all_gather_obj
+        )
 
         # Phase A: capture outgoing sizes & byte payloads from each rank
         send_chunks: list[list[bytes]] = [[b""] * world_size for _ in range(world_size)]
@@ -1561,7 +2396,14 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
             monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None, _r=r: _r)
             sizes_seen: list[list[int]] = []
 
-            def _capture_a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, _r=r):
+            def _capture_a2a(
+                output,
+                input,
+                output_split_sizes=None,
+                input_split_sizes=None,
+                group=None,
+                _r=r,
+            ):
                 if input_split_sizes is None:
                     sizes_seen.append(input.tolist())
                     output.zero_()
@@ -1583,17 +2425,28 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
         for r in range(world_size):
             monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None, _r=r: _r)
 
-            def _deliver_a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, _r=r):
+            def _deliver_a2a(
+                output,
+                input,
+                output_split_sizes=None,
+                input_split_sizes=None,
+                group=None,
+                _r=r,
+            ):
                 if input_split_sizes is None:
                     for src in range(world_size):
                         output[src] = len(send_chunks[src][_r])
                 else:
                     joined = b"".join(send_chunks[src][_r] for src in range(world_size))
                     if joined:
-                        output.copy_(torch.frombuffer(bytearray(joined), dtype=torch.uint8))
+                        output.copy_(
+                            torch.frombuffer(bytearray(joined), dtype=torch.uint8)
+                        )
 
             monkeypatch.setattr(torch.distributed, "all_to_all_single", _deliver_a2a)
-            balanced_buckets.append(balance_rollout_groups(rank_results[r], dp_group=None))
+            balanced_buckets.append(
+                balance_rollout_groups(rank_results[r], dp_group=None)
+            )
         return balanced_buckets
 
     balanced = _run_balance_all_ranks()
@@ -1672,7 +2525,9 @@ def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
         worker.log_warning = warnings.append
 
         async def _always_fail(_task):
-            raise RPentEpisodeError("HTTP 500 AttributeError: no bowl", kind="env_setup")
+            raise RPentEpisodeError(
+                "HTTP 500 AttributeError: no bowl", kind="env_setup"
+            )
 
         worker._run_episode = _always_fail
         return worker, warnings
@@ -1707,7 +2562,10 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
 
     # 1. Literal visual markers in user/tool messages are stripped; assistant text is preserved.
     sanitized_user = _normalize_message(
-        {"role": "user", "content": "hi <|vision_start|><|image_pad|><|video_pad|><|vision_end|> there"}
+        {
+            "role": "user",
+            "content": "hi <|vision_start|><|image_pad|><|video_pad|><|vision_end|> there",
+        }
     )
     assert sanitized_user["content"] == "hi  there"
     sanitized_tool = _normalize_message(
@@ -1715,7 +2573,10 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
             "role": "tool",
             "content": [
                 {"type": "text", "text": "obs <|image_pad|><|vision_start|>ok"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA=="},
+                },
             ],
         }
     )
@@ -1753,7 +2614,9 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
                 if isinstance(c, list):
                     for part in c:
                         if part.get("type") == "image_url":
-                            chunks.append("<|vision_start|> <|image_pad|> <|vision_end|>")
+                            chunks.append(
+                                "<|vision_start|> <|image_pad|> <|vision_end|>"
+                            )
                         else:
                             chunks.append(part.get("text", ""))
                 else:
@@ -1789,8 +2652,8 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
         Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
         return buf.getvalue()
 
-    img0 = _png(56, 56, (10, 20, 30))   # 4*4 // 4 = 4 image tokens
-    img1 = _png(84, 56, (40, 50, 60))   # 4*6 // 4 = 6 image tokens
+    img0 = _png(56, 56, (10, 20, 30))  # 4*4 // 4 = 4 image tokens
+    img1 = _png(84, 56, (40, 50, 60))  # 4*6 // 4 = 6 image tokens
     fake_proc = _FakeImageProcessor()
     cache: dict = {}
 
@@ -1889,7 +2752,9 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
     assert merged[0].multi_modal_inputs["mm_token_type_ids"].shape == (
         len(merged[0].prompt_ids) + len(merged[0].response_ids),
     )
-    assert int((merged[0].multi_modal_inputs["mm_token_type_ids"] == 1).sum().item()) == 10
+    assert (
+        int((merged[0].multi_modal_inputs["mm_token_type_ids"] == 1).sum().item()) == 10
+    )
     assert merged[0].multi_modal_inputs["image_grid_thw"].shape == (2, 3)
 
 
@@ -1964,7 +2829,9 @@ def test_rpent_history_alignment_and_rollback() -> None:
     # find_safe_cutoff must not split between an assistant turn and its retry feedback.
     msgs = [
         LogicalMessage(kind="opening", wire=({"role": "user", "content": "start"},)),
-        LogicalMessage(kind="assistant", wire=({"role": "assistant", "content": "bad"},)),
+        LogicalMessage(
+            kind="assistant", wire=({"role": "assistant", "content": "bad"},)
+        ),
         LogicalMessage(kind="retry", wire=({"role": "user", "content": "fix"},)),
     ]
     assert find_safe_cutoff(msgs, keep_messages=1) == 1
@@ -2006,12 +2873,20 @@ def test_rpent_history_alignment_and_rollback() -> None:
         environment="libero",
     )
     err_kind, _, _, should_retry = conv2.validate_or_retry(
-        [{"id": "call_0_0", "name": "back_project", "arguments": {"z_range_cm": [float("nan"), 1.0]}}]
+        [
+            {
+                "id": "call_0_0",
+                "name": "back_project",
+                "arguments": {"z_range_cm": [float("nan"), 1.0]},
+            }
+        ]
     )
     assert err_kind == "tool_arguments" and should_retry is True
 
     # AppendOnlyHistory.request() rolls back on uncommitted continue/exit.
-    fake_tok = SimpleNamespace(tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 999))
+    fake_tok = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 999)
+    )
     hist = AppendOnlyHistory(fake_tok)
     assert hist.chain_id == 0
     for _ in range(1):
@@ -2057,7 +2932,13 @@ def test_unpack_execute_response_strict_bounds() -> None:
     )
 
     meta = b'{"ok":true}'
-    valid = struct.pack("!I", len(meta)) + meta + struct.pack("!I", 1) + struct.pack("!I", 3) + b"abc"
+    valid = (
+        struct.pack("!I", len(meta))
+        + meta
+        + struct.pack("!I", 1)
+        + struct.pack("!I", 3)
+        + b"abc"
+    )
     parsed_meta, imgs = _unpack_execute_response(valid)
     assert parsed_meta == {"ok": True}
     assert imgs == [b"abc"]
@@ -2077,7 +2958,10 @@ def test_rpent_config_guards_and_runner_resume() -> None:
         {
             "runner": {"async_mode": False, "synchronous": True},
             "tools": {"rpent": {"max_episode_steps": 100}},
-            "algorithm": {"loss_scales": ["group_level", "agent_level", "turn_level"], "use_valid_token_scale": True},
+            "algorithm": {
+                "loss_scales": ["group_level", "agent_level", "turn_level"],
+                "use_valid_token_scale": True,
+            },
         }
     )
     with pytest.raises(ValueError, match="turn_level"):
@@ -2110,7 +2994,10 @@ def test_rpent_config_guards_and_runner_resume() -> None:
             "tools": {"rpent": {"max_episode_steps": 100}},
             "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
             "agentloop": {"merge_prefix_turns": True},
-            "actor": {"training_backend": "megatron", "model": {"lm_head_chunk_size": 0}},
+            "actor": {
+                "training_backend": "megatron",
+                "model": {"lm_head_chunk_size": 0},
+            },
         }
     )
     with pytest.raises(ValueError, match="lm_head_chunk_size"):
@@ -2121,7 +3008,9 @@ def test_rpent_config_guards_and_runner_resume() -> None:
     called = []
     runner._load_buffer_checkpoint = lambda: called.append("buffer")
     runner.train_dataloader = SimpleNamespace(
-        load_state_dict=lambda _: (_ for _ in ()).throw(AssertionError("must not touch base train_dataloader"))
+        load_state_dict=lambda _: (_ for _ in ()).throw(
+            AssertionError("must not touch base train_dataloader")
+        )
     )
     runner._load_dataloader_checkpoint()
     assert called == ["buffer"]
@@ -2136,7 +3025,9 @@ def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None
     mgr = MegatronModelManager.__new__(MegatronModelManager)
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
-    mgr._cfg = OmegaConf.create({"offload_weight": False, "offload_grad": False, "offload_optimizer": False})
+    mgr._cfg = OmegaConf.create(
+        {"offload_weight": False, "offload_grad": False, "offload_optimizer": False}
+    )
     calls: list[str] = []
     mgr.offload_model_weights_and_grad = lambda **kw: calls.append(f"wg:{kw}")
     mgr.offload_megatron_optimizer = lambda: calls.append("opt")
@@ -2146,13 +3037,17 @@ def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None
     assert calls == []
 
     # Collocated mode still offloads as configured.
-    mgr._cfg = OmegaConf.create({"offload_weight": True, "offload_grad": True, "offload_optimizer": True})
+    mgr._cfg = OmegaConf.create(
+        {"offload_weight": True, "offload_grad": True, "offload_optimizer": True}
+    )
     with mgr.ensure_onloaded_and_then_offload():
         pass
     assert calls == ["wg:{'offload_grad': True, 'offload_weight': True}", "opt"]
 
 
-def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monkeypatch) -> None:
+def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(
+    monkeypatch,
+) -> None:
     """Trajectory-Mean GRPO gives identical weight to short 1-chain and compacted 3-chain trajectories."""
     import torch
 
@@ -2203,12 +3098,16 @@ def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monk
         row_losses.append((-(adv * ls)[m]).mean().item())
     traj0_total = row_losses[0]
     traj1_total = sum(row_losses[1:])
-    assert abs(traj0_total + traj1_total) < 1e-6, f"Imbalanced: {traj0_total} vs {traj1_total}"
+    assert abs(traj0_total + traj1_total) < 1e-6, (
+        f"Imbalanced: {traj0_total} vs {traj1_total}"
+    )
     assert abs(row_losses[2] / row_losses[1] - 3.0) < 1e-6
     assert abs(row_losses[3] / row_losses[1] - 2.0) < 1e-6
 
 
-def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch) -> None:
+def test_rpent_episode_error_backoff_retry_and_async_group_discarded(
+    monkeypatch,
+) -> None:
     """Layer 3: run_one_query retries with exponential backoff and discards group cleanly in async mode."""
     import asyncio
 
@@ -2217,7 +3116,7 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch
     from rlinf.data.schema.reasoning_results import DiscardedGroup
     from rlinf.workers.agent.agent_loop import GroupDiscarded
 
-    assert issubclass(RPentEpisodeError, GroupDiscarded)
+    assert not issubclass(RPentEpisodeError, GroupDiscarded)
 
     sleeps: list[float] = []
 
@@ -2261,8 +3160,9 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch
 
         sleeps.clear()
         sibling_cancelled = asyncio.Event()
+        worker.cfg.agentloop.max_infra_retries = 0
 
-        async def _always_oom(prompt_ids, answer):
+        async def _always_oom(task):
             if getattr(_always_oom, "first", True):
                 _always_oom.first = False
                 raise RPentEpisodeError("exhausted GPU OOM", kind="env_setup")
@@ -2272,7 +3172,7 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch
                 sibling_cancelled.set()
                 raise
 
-        worker.run_one_query = _always_oom
+        worker._run_episode = _always_oom
         emitted: list[object] = []
 
         class _FakeChan:
@@ -2296,6 +3196,38 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch
         assert emitted[0].group_id == 42
         assert "rpent_env_setup" in emitted[0].reason
 
+        started = asyncio.Event()
+        sibling_started = asyncio.Event()
+        sibling_cancelled.clear()
+        emitted.clear()
+
+        async def _deterministic(task):
+            if not started.is_set():
+                started.set()
+                await sibling_started.wait()
+                raise RPentEpisodeError(
+                    "wrong environment", kind="env_setup", retryable=False
+                )
+            try:
+                sibling_started.set()
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                sibling_cancelled.set()
+                raise
+
+        worker._run_episode = _deterministic
+        with pytest.raises(RPentEpisodeError, match="wrong environment"):
+            await worker.run_agentloop_rollout_group(
+                input_ids=[1, 2],
+                answer=json.dumps({"environment": "robotwin"}),
+                group_size=2,
+                output_channel=_FakeChan(),
+                group_id=43,
+                task_name="robotwin",
+            )
+        assert sibling_cancelled.is_set()
+        assert not emitted
+
     asyncio.run(_run())
 
 
@@ -2306,20 +3238,22 @@ def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
     from hydra import compose, initialize_config_dir
 
     cfg_dir = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "agent"
-        / "rpent"
-        / "config"
+        Path(__file__).resolve().parents[2] / "examples" / "agent" / "rpent" / "config"
     )
     yaml_files = sorted(cfg_dir.glob("*.yaml"))
     assert len(yaml_files) >= 7
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
         for path in yaml_files:
             cfg = compose(config_name=path.stem)
-            assert cfg.rollout.enforce_eager is False, f"{path.name}: enforce_eager must be False"
-            assert int(cfg.rollout.cuda_graph_max_bs) >= 4, f"{path.name}: cuda_graph_max_bs too small"
-            assert int(cfg.tools.rpent.max_episode_steps) == 10000, f"{path.name}: max_episode_steps != 10000"
+            assert cfg.rollout.enforce_eager is False, (
+                f"{path.name}: enforce_eager must be False"
+            )
+            assert int(cfg.rollout.cuda_graph_max_bs) >= 4, (
+                f"{path.name}: cuda_graph_max_bs too small"
+            )
+            assert int(cfg.tools.rpent.max_episode_steps) == 10000, (
+                f"{path.name}: max_episode_steps != 10000"
+            )
             assert int(cfg.algorithm.sampling_params.max_new_tokens) <= 12288, (
                 f"{path.name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
             )
@@ -2336,14 +3270,12 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
 
     cfg_dir = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "agent"
-        / "rpent"
-        / "config"
+        Path(__file__).resolve().parents[2] / "examples" / "agent" / "rpent" / "config"
     )
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
-        cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu")
+        cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu"
+        )
 
     assert int(cfg.cluster.num_nodes) == 8
     assert int(cfg.data.rollout_batch_size) == 128
@@ -2356,7 +3288,11 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert float(cfg.algorithm.importance_sampling_mask_low) == pytest.approx(0.2)
     assert float(cfg.algorithm.importance_sampling_mask_high) == pytest.approx(5.0)
     assert cfg.algorithm.grpo_normalize_std is False
-    assert list(cfg.algorithm.loss_scales) == ["group_level", "agent_level", "turn_level"]
+    assert list(cfg.algorithm.loss_scales) == [
+        "group_level",
+        "agent_level",
+        "turn_level",
+    ]
     assert cfg.algorithm.use_valid_token_scale is False
     assert cfg.algorithm.down_sampling.do_down_sampling is True
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True

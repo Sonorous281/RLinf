@@ -116,6 +116,7 @@ class RolloutBuffer:
         # Counters drained by get_step_metrics(); the gauges (buffer
         # size, in-flight count) are read live when it is called.
         self._step_issued_groups = 0
+        self._step_received_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
         self._step_admission_wait: dict[str, float] = {
@@ -163,10 +164,14 @@ class RolloutBuffer:
             self.max_groups_per_task = {str(k): int(v) for k, v in raw_max_grp.items()}
         if raw_max_inf is not None:
             raw_max_inf = OmegaConf.to_container(raw_max_inf, resolve=True)
-            self.max_inflight_per_task = {str(k): int(v) for k, v in raw_max_inf.items()}
+            self.max_inflight_per_task = {
+                str(k): int(v) for k, v in raw_max_inf.items()
+            }
         if raw_max_buf is not None:
             raw_max_buf = OmegaConf.to_container(raw_max_buf, resolve=True)
-            self.max_buffered_per_task = {str(k): int(v) for k, v in raw_max_buf.items()}
+            self.max_buffered_per_task = {
+                str(k): int(v) for k, v in raw_max_buf.items()
+            }
 
         rpent_envs = OmegaConf.select(cfg, "env.rpent", default=None)
         if rpent_envs:
@@ -327,7 +332,9 @@ class RolloutBuffer:
                     collate_fn=collate_fn,
                     sampler=sampler,
                 )
-                assert len(dl) >= 1, f"Train dataloader for task {task_name!r} is empty!"
+                assert len(dl) >= 1, (
+                    f"Train dataloader for task {task_name!r} is empty!"
+                )
                 self.task_dataloaders[task_name] = dl
                 self.task_datasets[task_name] = sub_ds
                 if self.difficulty_sampler_cfg.enabled:
@@ -519,12 +526,16 @@ class RolloutBuffer:
             # faster tasks saturate max_buffered_groups.
             if buf < req and cap is not None and inf < cap:
                 remaining_floor = req - buf
-                floor_candidates.append((1, total_t, -remaining_floor, rr_idx, task_name))
+                floor_candidates.append(
+                    (1, total_t, -remaining_floor, rr_idx, task_name)
+                )
                 continue
 
             # Throttle surplus admission for tasks spinning heavily on equal_reward
             # once their floor is already satisfied.
-            eq_drops = self._task(task_name)["drops_since_release"].get("equal_reward", 0)
+            eq_drops = self._task(task_name)["drops_since_release"].get(
+                "equal_reward", 0
+            )
             if eq_drops >= self.max_equal_reward_drops_per_step:
                 continue
 
@@ -615,6 +626,7 @@ class RolloutBuffer:
         task["buffer"][group_id] = (metadata, result)
         task["arrival_order"][group_id] = self._arrival_seq
         task["num_finished_groups"] += 1
+        self._step_received_groups += 1
         sample_idx = task["group_sample_indices"].get(group_id)
         if sample_idx is not None:
             sampler = (
@@ -668,6 +680,7 @@ class RolloutBuffer:
             task["arrival_order"].pop(group_id, None)
         else:
             task["num_finished_groups"] += 1
+            self._step_received_groups += 1
         num_dropped = task["num_dropped_groups"]
         num_dropped[reason] = num_dropped.get(reason, 0) + 1
         drops = task["drops_since_release"]
@@ -693,13 +706,9 @@ class RolloutBuffer:
                 if sampler is not None:
                     sampler.record_outcome(sample_idx, rewards, self.release_step)
         self._admission_event.set()
-        hard_dropped = sum(
-            cnt for r, cnt in drops.items() if r != "equal_reward"
-        )
+        hard_dropped = sum(cnt for r, cnt in drops.items() if r != "equal_reward")
         if hard_dropped > max_dropped:
-            counts = ", ".join(
-                f"{r}: {count}" for r, count in sorted(drops.items())
-            )
+            counts = ", ".join(f"{r}: {count}" for r, count in sorted(drops.items()))
             raise RuntimeError(
                 f"RolloutBuffer dropped {hard_dropped} non-equal-reward groups "
                 f"since the last release, over the limit of {max_dropped} "
@@ -836,9 +845,26 @@ class RolloutBuffer:
             )
             self._ongoing_wait_start = now
         window = now - self._metrics_window_start
+        received_groups = self._step_received_groups
         metrics = {
             "size": self._buffered_groups(),
             "issued_groups": self._step_issued_groups,
+            "received_groups": received_groups,
+            "equal_reward_drop_rate": (
+                self._step_dropped_by_reason.get("equal_reward", 0) / received_groups
+                if received_groups
+                else 0.0
+            ),
+            "rpent_failure_rate": (
+                sum(
+                    count
+                    for reason, count in self._step_dropped_by_reason.items()
+                    if reason.startswith("rpent_")
+                )
+                / received_groups
+                if received_groups
+                else 0.0
+            ),
             "dropped_groups": self._step_dropped_groups,
             "inflight_groups": self.inflight_groups(),
             "inflight_group_limit": self._inflight_group_limit(),
@@ -860,12 +886,13 @@ class RolloutBuffer:
             metrics[f"dropped_{reason}"] = count
         if self.task_names_order:
             for task_name in self.task_names_order:
-                metrics[f"batch_task_count/{task_name}"] = self._step_batch_task_counts.get(
-                    task_name, 0
+                metrics[f"batch_task_count/{task_name}"] = (
+                    self._step_batch_task_counts.get(task_name, 0)
                 )
                 metrics[f"size/{task_name}"] = self._task_buffered(task_name)
                 metrics[f"inflight/{task_name}"] = self._task_inflight(task_name)
         self._step_issued_groups = 0
+        self._step_received_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
         self._step_batch_task_counts = {}
@@ -975,7 +1002,10 @@ class RolloutBufferWorker(Worker):
         blocking the loop would stall receive and the RPCs sharing it.
         Restarts the dataloader at the end of an epoch.
         """
-        if self.buffer.single_sampler is not None and self.buffer.single_dataset is not None:
+        if (
+            self.buffer.single_sampler is not None
+            and self.buffer.single_dataset is not None
+        ):
             from rlinf.data.datasets.reasoning import collate_fn
 
             sampler = self.buffer.single_sampler
@@ -1360,7 +1390,10 @@ class RolloutBufferWorker(Worker):
                     if name in saved_samplers:
                         sampler.load_state_dict(saved_samplers[name])
         else:
-            if isinstance(state_dict, dict) and "single_difficulty_sampler" in state_dict:
+            if (
+                isinstance(state_dict, dict)
+                and "single_difficulty_sampler" in state_dict
+            ):
                 self.buffer.release_step = int(state_dict.get("release_step", 0))
                 if self.buffer.single_sampler is not None:
                     self.buffer.single_sampler.load_state_dict(
