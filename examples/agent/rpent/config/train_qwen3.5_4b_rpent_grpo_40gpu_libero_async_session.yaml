@@ -1,0 +1,37 @@
+# 40-GPU (5x8 H100) LIBERO Colocated Async GRPO + Multimodal SessionServer + SGLangRouter.
+# Inherits the exact Harness-v1 40-GPU LIBERO baseline (image_size=1024, batch/inflight=40/60,
+# checkpoint-216) and enables SessionServer + cache-aware SGLangRouter + continuous turn folding.
+defaults:
+  - train_qwen3.5_4b_rpent_grpo_40gpu_libero_async
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.5-4b-grpo-40gpu-libero-async-session
+
+agentloop:
+  merge_prefix_turns: false
+  mask_truncated_turn: true
+
+rollout:
+  router:
+    type: sglang
+    policy: cache_aware
+    assignment_mode: min_load
+    request_timeout_secs: 3600
+    max_idle_secs: 900
+    disable_health_check: true
+    disable_retries: true
+
+session_server:
+  enable: true
+  num_servers: 4
+  payload_shards: 2
+  generate_timeout_s: 3600
+  engine_keep_alive_s: 120
+  keep_alive_s: 15
+  routing_granularity: half_group
+  fold_continuous_turns: true
+
+reward:
+  use_reward_model: false
+  reward_type: null

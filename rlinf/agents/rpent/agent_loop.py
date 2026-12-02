@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import random
+import struct
 import time
 from collections import Counter
 from contextlib import nullcontext
@@ -26,7 +29,218 @@ from uuid import uuid4
 
 import httpx
 from omegaconf import DictConfig, OmegaConf
-from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+
+try:
+    from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+except ModuleNotFoundError:
+    _BINARY_EXECUTE_MEDIA_TYPE = "application/vnd.rpent.execute+octet-stream"
+
+    class SimPoolClientError(RuntimeError):
+        """Typed infrastructure error raised by fallback ``SimPoolClient``."""
+
+        def __init__(self, message: str, *, kind: str) -> None:
+            super().__init__(message)
+            self.kind = kind
+
+    def _retry_delay_s(attempt: int, base_s: float = 2.0, cap_s: float = 30.0) -> float:
+        return min(cap_s, base_s * (2**attempt)) * random.uniform(0.8, 1.2)
+
+    def _unpack_execute_response(payload: bytes) -> tuple[dict[str, Any], list[bytes]]:
+        mv = memoryview(payload)
+        total = len(mv)
+        if total < 8:
+            raise ValueError("Truncated binary execute response")
+        (meta_len,) = struct.unpack_from("!I", mv, 0)
+        pos = 4 + meta_len
+        if pos + 4 > total:
+            raise ValueError("Truncated binary execute metadata")
+        meta = json.loads(bytes(mv[4:pos]).decode("utf-8"))
+        (n_images,) = struct.unpack_from("!I", mv, pos)
+        pos += 4
+        images: list[bytes] = []
+        for idx in range(n_images):
+            if pos + 4 > total:
+                raise ValueError(f"Truncated binary execute image header {idx}")
+            (img_len,) = struct.unpack_from("!I", mv, pos)
+            pos += 4
+            if pos + img_len > total:
+                raise ValueError(f"Truncated binary execute image {idx}")
+            images.append(bytes(mv[pos : pos + img_len]))
+            pos += img_len
+        if pos != total:
+            raise ValueError(
+                f"Malformed binary execute response: {total - pos} trailing bytes"
+            )
+        return meta, images
+
+    def _decode_binary_or_json_images(
+        resp: httpx.Response,
+    ) -> tuple[dict[str, Any], list[bytes]]:
+        if _BINARY_EXECUTE_MEDIA_TYPE in resp.headers.get("content-type", ""):
+            return _unpack_execute_response(resp.content)
+        data = resp.json()
+        images = [base64.b64decode(b64) for b64 in data.get("images_b64") or ()]
+        return data, images
+
+    class SimPoolClient:
+        """Fallback async HTTP client compatible with legacy RPent SimPoolServer."""
+
+        def __init__(
+            self,
+            http_client: httpx.AsyncClient,
+            *,
+            close_timeout_s: float = 30.0,
+        ) -> None:
+            self._client = http_client
+            self._close_timeout_s = close_timeout_s
+
+        async def open_session(
+            self,
+            endpoint: str,
+            task: dict[str, Any],
+            *,
+            cohort_id: str | None = None,
+            max_episode_steps: int = 10000,
+            image_size: int | None = None,
+            max_actions_per_call: int = 3,
+            reasoning: bool = True,
+            include_jaw_mm: bool = True,
+            record_artifacts: bool = False,
+            output_dir: str | None = None,
+            max_infra_retries: int = 0,
+            retry_base_s: float = 2.0,
+            open_timeout_s: float | None = None,
+        ) -> tuple[dict[str, Any], list[bytes]]:
+            """Open a simulator session across ``fallback_seeds`` with binary/JSON decode."""
+            base_seed = task.get("seed", task.get("init_state_id"))
+            seeds = [base_seed, *(task.get("fallback_seeds") or ())]
+            env_name = str(task.get("environment") or "")
+            url = f"{endpoint.rstrip('/')}/sessions/open"
+            last_exc: Exception | None = None
+            post_kwargs: dict[str, Any] = {}
+            if open_timeout_s is not None:
+                post_kwargs["timeout"] = httpx.Timeout(
+                    connect=30.0, read=float(open_timeout_s), write=120.0, pool=60.0
+                )
+
+            for infra_attempt in range(max_infra_retries + 1):
+                for seed in seeds:
+                    attempt_task = dict(task)
+                    if seed is not None:
+                        attempt_task["seed"] = seed
+                        if "init_state_id" in attempt_task and env_name != "robodojo":
+                            attempt_task["init_state_id"] = seed
+                    payload: dict[str, Any] = {
+                        "task": attempt_task,
+                        "max_episode_steps": max_episode_steps,
+                        "max_actions_per_call": max_actions_per_call,
+                        "reasoning": reasoning,
+                        "record_artifacts": record_artifacts,
+                        "output_dir": (
+                            output_dir if (record_artifacts and output_dir) else None
+                        ),
+                    }
+                    if image_size is not None:
+                        payload["image_size"] = int(image_size)
+                    if include_jaw_mm:
+                        payload["include_jaw_mm"] = True
+                    if cohort_id is not None:
+                        payload["cohort_id"] = cohort_id
+                    try:
+                        resp = await self._client.post(
+                            url,
+                            json=payload,
+                            headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
+                            **post_kwargs,
+                        )
+                        if resp.status_code >= 400:
+                            raise httpx.HTTPStatusError(
+                                f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
+                                request=resp.request,
+                                response=resp,
+                            )
+                        return _decode_binary_or_json_images(resp)
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        last_exc = exc
+                if infra_attempt < max_infra_retries:
+                    await asyncio.sleep(
+                        _retry_delay_s(infra_attempt, base_s=retry_base_s)
+                    )
+
+            label = task.get("task_name") or task.get("suite") or env_name or "unknown"
+            err_detail = (
+                f"{type(last_exc).__name__}: {last_exc}"
+                if last_exc is not None
+                else "unknown error"
+            )
+            raise SimPoolClientError(
+                f"SimPoolServer open failed for {label}: {err_detail}",
+                kind="env_setup",
+            ) from last_exc
+
+        async def execute(
+            self,
+            endpoint: str,
+            session_id: str,
+            name: str,
+            arguments: dict[str, Any],
+        ) -> tuple[dict[str, Any], list[bytes]]:
+            """Execute a single tool call over binary or JSON HTTP."""
+            url = f"{endpoint.rstrip('/')}/sessions/{session_id}/execute"
+            try:
+                resp = await self._client.post(
+                    url,
+                    json={"name": name, "arguments": arguments},
+                    headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
+                )
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                return _decode_binary_or_json_images(resp)
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                raise SimPoolClientError(
+                    f"SimPoolServer execute failed ({name}): {type(exc).__name__}: {exc}",
+                    kind="tool_infrastructure",
+                ) from exc
+
+        async def close_session(self, endpoint: str, session_id: str) -> None:
+            """Best-effort close of a simulator session."""
+            await self._client.post(
+                f"{endpoint.rstrip('/')}/sessions/{session_id}/close",
+                json={},
+                timeout=self._close_timeout_s,
+            )
+
+        async def close_cohort(self, endpoint: str, cohort_id: str) -> dict[str, Any]:
+            resp = await self._client.post(
+                f"{endpoint.rstrip('/')}/cohorts/{cohort_id}/close",
+                json={},
+                timeout=self._close_timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        async def health(self, endpoint: str) -> dict[str, Any]:
+            resp = await self._client.get(
+                f"{endpoint.rstrip('/')}/health",
+                timeout=self._close_timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        async def lifecycle(
+            self, endpoint: str, action: str, *, timeout_s: float = 300.0
+        ) -> dict[str, Any]:
+            resp = await self._client.post(
+                f"{endpoint.rstrip('/')}/pool/{action}",
+                json={},
+                timeout=timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
 
 from rlinf.agents.rpent.cohort import SyncCohortCoordinator
 from rlinf.agents.rpent.history import (

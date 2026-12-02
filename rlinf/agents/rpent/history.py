@@ -18,41 +18,234 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Sequence
+import math
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from robots.rl.protocol.conversation import (
-    DEFAULT_IMAGE_TOKENS as _DEFAULT_IMAGE_TOKENS,
-)
-from robots.rl.protocol.conversation import (
-    IMAGE_PLACEHOLDER_PREFIX,
-    MERGE_SIZE,
-    PATCH_SIZE,
-    TOOL_RESPONSE_CLOSE,
-    TOOL_RESPONSE_OPEN,
-    CompactionConfig,
-    EpisodeConversation,
-    LogicalMessage,
-    _parse_opening_cameras,
-    _strip_message_images,
-    _strip_message_thinking,
-    find_safe_cutoff,
-)
-from robots.rl.protocol.conversation import (
-    MAX_IMAGE_PIXELS as _SMART_RESIZE_MAX_PIXELS,
-)
-from robots.rl.protocol.conversation import (
-    MIN_IMAGE_PIXELS as _SMART_RESIZE_MIN_PIXELS,
-)
-from robots.rl.protocol.conversation import (
-    count_image_tokens as _image_tokens,
-)
-from robots.rl.protocol.conversation import (
-    smart_resize_dimensions as _smart_resize_dimensions,
-)
-from robots.rl.protocol.validation import argument_hint as _argument_hint
+try:
+    from robots.rl.protocol.conversation import (
+        DEFAULT_IMAGE_TOKENS as _DEFAULT_IMAGE_TOKENS,
+    )
+    from robots.rl.protocol.conversation import (
+        IMAGE_PLACEHOLDER_PREFIX,
+        MERGE_SIZE,
+        PATCH_SIZE,
+        TOOL_RESPONSE_CLOSE,
+        TOOL_RESPONSE_OPEN,
+        CompactionConfig,
+        EpisodeConversation,
+        LogicalMessage,
+        _parse_opening_cameras,
+        _strip_message_images,
+        _strip_message_thinking,
+        find_safe_cutoff,
+    )
+    from robots.rl.protocol.conversation import (
+        MAX_IMAGE_PIXELS as _SMART_RESIZE_MAX_PIXELS,
+    )
+    from robots.rl.protocol.conversation import (
+        MIN_IMAGE_PIXELS as _SMART_RESIZE_MIN_PIXELS,
+    )
+    from robots.rl.protocol.conversation import (
+        count_image_tokens as _image_tokens,
+    )
+    from robots.rl.protocol.conversation import (
+        smart_resize_dimensions as _smart_resize_dimensions,
+    )
+    from robots.rl.protocol.validation import argument_hint as _argument_hint
+except ModuleNotFoundError:
+    # Compatibility fallback for legacy RPent checkouts (e.g., rpent-grpo-clean)
+    # where conversation/units live directly under robots.rl instead of robots.rl.protocol.
+    from robots.rl.conversation import (
+        DEFAULT_IMAGE_TOKENS as _DEFAULT_IMAGE_TOKENS,
+    )
+    from robots.rl.conversation import (
+        IMAGE_PLACEHOLDER_PREFIX,
+        MERGE_SIZE,
+        PATCH_SIZE,
+        TOOL_RESPONSE_CLOSE,
+        TOOL_RESPONSE_OPEN,
+        LogicalMessage,
+        estimate_logical_tokens,
+        find_safe_cutoff,
+    )
+    from robots.rl.conversation import (
+        CompactionConfig as _LegacyCompactionConfig,
+    )
+    from robots.rl.conversation import (
+        EpisodeConversation as _LegacyEpisodeConversation,
+    )
+    from robots.rl.conversation import (
+        count_image_tokens as _image_tokens,
+    )
+    from robots.rl.units import argument_hint as _argument_hint
+
+    _SMART_RESIZE_MIN_PIXELS = 4 * 32 * 32
+    _SMART_RESIZE_MAX_PIXELS = 16384 * 32 * 32
+
+    def _smart_resize_dimensions(
+        height: int,
+        width: int,
+        *,
+        factor: int = PATCH_SIZE * MERGE_SIZE,
+        min_pixels: int = _SMART_RESIZE_MIN_PIXELS,
+        max_pixels: int = _SMART_RESIZE_MAX_PIXELS,
+    ) -> tuple[int, int]:
+        """Match Qwen3.5 HF ``Qwen2VLImageProcessor`` ``smart_resize`` dimensions."""
+        if height <= 0 or width <= 0:
+            return factor, factor
+        h_bar = max(factor, round(height / factor) * factor)
+        w_bar = max(factor, round(width / factor) * factor)
+        if h_bar * w_bar > max_pixels:
+            beta = math.sqrt((height * width) / max_pixels)
+            h_bar = max(factor, math.floor(height / beta / factor) * factor)
+            w_bar = max(factor, math.floor(width / beta / factor) * factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = math.sqrt(min_pixels / (height * width))
+            h_bar = math.ceil(height * beta / factor) * factor
+            w_bar = math.ceil(width * beta / factor) * factor
+        return h_bar, w_bar
+
+    def _parse_opening_cameras(
+        initial_observation_text: str, count: int, explicit: Sequence[str] = ()
+    ) -> list[str]:
+        if len(explicit) == count:
+            return [str(c) for c in explicit]
+        try:
+            parsed = json.loads(initial_observation_text)
+            imgs = parsed.get("images")
+            if isinstance(imgs, list) and len(imgs) == count:
+                return [
+                    str(item.get("camera", f"cam_{i}")) for i, item in enumerate(imgs)
+                ]
+        except Exception:
+            pass
+        return [f"cam_{i}" for i in range(count)]
+
+    def _strip_message_images(msg: LogicalMessage) -> LogicalMessage:
+        """Return a new LogicalMessage replacing every image_url part with [image omitted]."""
+        if not msg.images:
+            return msg
+        new_wire: list[dict[str, Any]] = []
+        for item in msg.wire:
+            content = item.get("content")
+            if not isinstance(content, list):
+                new_wire.append(dict(item))
+                continue
+            new_parts: list[dict[str, Any]] = []
+            for part in content:
+                if part.get("type") == "image_url":
+                    new_parts.append({"type": "text", "text": "[image omitted]"})
+                else:
+                    new_parts.append(dict(part))
+            new_wire.append({**item, "content": new_parts})
+        return LogicalMessage(
+            kind=msg.kind,
+            wire=tuple(new_wire),
+            tool_call_ids=msg.tool_call_ids,
+            images=(),
+            image_tokens=0,
+        )
+
+    def _strip_message_thinking(msg: LogicalMessage) -> LogicalMessage:
+        """Return a new LogicalMessage with assistant reasoning_content removed."""
+        if msg.kind != "assistant" or not any(
+            item.get("reasoning_content") is not None for item in msg.wire
+        ):
+            return msg
+        new_wire = tuple(
+            {k: v for k, v in item.items() if k != "reasoning_content"}
+            for item in msg.wire
+        )
+        return LogicalMessage(
+            kind=msg.kind,
+            wire=new_wire,
+            tool_call_ids=msg.tool_call_ids,
+            images=msg.images,
+            image_tokens=msg.image_tokens,
+        )
+
+    @dataclass(frozen=True)
+    class CompactionConfig(_LegacyCompactionConfig):
+        """Legacy CompactionConfig wrapper providing ``from_cfg``."""
+
+        @classmethod
+        def from_cfg(cls, cfg: Any) -> CompactionConfig | None:
+            if cfg is None:
+                return None
+            return cls.from_dict(cfg)
+
+    class EpisodeConversation(_LegacyEpisodeConversation):
+        """Legacy EpisodeConversation wrapper supporting Harness v2/RLinf call sites."""
+
+        def __init__(
+            self,
+            system_prompt: str,
+            user_message: str,
+            initial_observation_text: str,
+            tools: list[dict[str, Any]],
+            environment: str,
+            compaction: _LegacyCompactionConfig | None = None,
+            max_output_retries: int = 1,
+            messages: list[LogicalMessage] | None = None,
+            output_retries: int = 0,
+            initial_images: Sequence[bytes] = (),
+            initial_image_cameras: Sequence[str] = (),
+            record_history: bool = False,
+        ) -> None:
+            del initial_image_cameras, record_history
+            if initial_images:
+                raise ValueError(
+                    "Legacy RPent conversation does not support opening initial_images"
+                )
+            super().__init__(
+                system_prompt=system_prompt,
+                user_message=user_message,
+                initial_observation_text=initial_observation_text,
+                tools=tools,
+                environment=environment,
+                compaction=compaction,
+                max_output_retries=max_output_retries,
+                messages=[] if messages is None else messages,
+                output_retries=output_retries,
+            )
+
+        def estimate_tokens(
+            self, count_text: Callable[[str], int] | None = None
+        ) -> int:
+            """Estimate current logical conversation tokens."""
+            return estimate_logical_tokens(self.messages, self.tools, count_text)
+
+        def maybe_compact(
+            self,
+            *,
+            current_tokens: int | None = None,
+            count_text: Callable[[str], int] | None = None,
+            force: bool = False,
+        ) -> bool:
+            """Apply sliding-window compaction, honoring ``force=True`` on overflow."""
+            if super().maybe_compact(
+                current_tokens=current_tokens, count_text=count_text
+            ):
+                return True
+            if not force or self.compaction is None:
+                return False
+            cutoff = find_safe_cutoff(self.messages, self.compaction.keep_messages)
+            if cutoff <= 0:
+                return False
+            trimmed = list(self.messages[cutoff:])
+            if self.compaction.preserve_first_user_message:
+                opening = self.messages[0]
+                if not trimmed or trimmed[0] is not opening:
+                    trimmed = [opening, *trimmed]
+            self.messages = trimmed
+            active_ids = {id(m) for m in trimmed}
+            self._openai_wire_cache = {
+                k: v for k, v in self._openai_wire_cache.items() if k in active_ids
+            }
+            return True
 
 from rlinf.agents.tokenization import AgenticTokenizer
 from rlinf.workers.agent.agent_loop import AgentLoopOutput

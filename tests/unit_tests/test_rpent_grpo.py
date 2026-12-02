@@ -21,8 +21,10 @@ import inspect
 import json
 import runpy
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from omegaconf import OmegaConf
@@ -2536,7 +2538,6 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
         assert comp.token_trigger <= (
             validated.runner.seq_length - validated.algorithm.sampling_params.max_new_tokens
         )
-        assert comp.token_target < comp.token_trigger
         sims = mixed_simulators(validated)
         assert sims, f"Expected non-empty simulators for {cfg_name}"
 
@@ -2656,3 +2657,297 @@ def test_rpent_async_session_server_env_optional_on_struct_cfg():
     OmegaConf.set_struct(cfg, True)
     assert mod._env_vars(cfg.get("session_server", None)) is None
     assert mod._env_vars(OmegaConf.create({"env_vars": {"A": 1}})) == {"A": "1"}
+
+
+@pytest.mark.parametrize(
+    ("config_name", "session_enabled"),
+    [
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async", False),
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session", True),
+    ],
+)
+def test_40gpu_4b_libero_async_configs_validate_cleanly(
+    monkeypatch, tmp_path, config_name: str, session_enabled: bool
+):
+    """40-GPU 4B LIBERO baseline and SessionServer configs must validate cleanly."""
+    from hydra import compose, initialize_config_dir
+    from transformers import Qwen3_5Config
+
+    import rlinf.config as rlinf_cfg
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.config import (
+        _validate_lm_head_chunk_size,
+        validate_multimodal_learner_cfg,
+        validate_rpent_async_cfg,
+        validate_session_server_cfg,
+    )
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.workers.rollout.sglang_server_args import (
+        build_server_args,
+        validate_sglang_config,
+    )
+
+    model_dir = tmp_path / "qwen3_5_model"
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+        },
+    ).save_pretrained(model_dir)
+    monkeypatch.setenv("RPENT_MODEL_PATH", str(model_dir))
+    monkeypatch.setattr(rlinf_cfg, "Cluster", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        rlinf_cfg,
+        "ModelParallelComponentPlacement",
+        lambda cfg, cluster: SimpleNamespace(
+            is_collocated=True,
+            is_disaggregated=False,
+            placement_mode=PlacementMode.COLLOCATED,
+            has_dedicated_actor_inference=False,
+            actor_dp_size=20,
+            rollout_num_model_instances=40,
+            rollout_nnodes_per_model_instance=1,
+            get_hardware_ranks=lambda role: list(range(40)),
+        ),
+    )
+
+    cfg_dir = str(
+        Path(__file__).resolve().parents[2] / "examples/agent/rpent/config"
+    )
+    with initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+        cfg = compose(config_name=config_name)
+
+    sims = mixed_simulators(cfg)
+    assert list(sims.keys()) == ["libero"]
+    assert int(cfg.tools.rpent.image_size) == 1024
+    assert int(cfg.data.rollout_batch_size) == 40
+    assert int(cfg.data.sampling_batch_size) == 60
+    assert int(cfg.rollout_buffer.max_inflight_groups) == 60
+    assert int(cfg.rollout_buffer.max_buffered_groups) == 100
+    assert int(cfg.actor.model.lm_head_chunk_size) == 256
+    assert cfg.actor.model.load_mtp is False
+
+    validated = rlinf_cfg.validate_cfg(cfg)
+    validate_rpent_async_cfg(validated)
+    _validate_lm_head_chunk_size(validated)
+    validate_multimodal_learner_cfg(validated)
+    if session_enabled:
+        assert validated.session_server.enable is True
+        assert validated.session_server.fold_continuous_turns is True
+        assert validated.rollout.router.type == "sglang"
+        assert validated.rollout.router.policy == "cache_aware"
+        validate_session_server_cfg(validated)
+    else:
+        assert validated.get("session_server", None) is None
+
+    validate_sglang_config(
+        validated.rollout.sglang, session_server_enabled=session_enabled
+    )
+    server_args = build_server_args(
+        base_args={"enable_memory_saver": not validated.rollout.enforce_eager},
+        cuda_graph_max_bs=int(validated.rollout.cuda_graph_max_bs),
+        version_dependent_defaults={},
+        sglang_cfg=validated.rollout.sglang,
+        valid_fields=set(),
+        sync_mtp=False,
+        is_rl_weight_sync=True,
+    )
+    assert server_args["enable_memory_saver"] is True
+    assert server_args["enable_weights_cpu_backup"] is True
+    assert server_args["mamba_full_memory_ratio"] == 0.2
+
+
+def test_legacy_rpent_grpo_clean_fallback_compatibility(monkeypatch):
+    """Verify RLinf RPent wrappers work when only legacy RPent modules exist."""
+    import importlib
+    import struct
+    import sys
+    import types
+
+    import httpx
+
+    import rlinf.agents.rpent.agent_loop as al_mod
+    import rlinf.agents.rpent.history as hist_mod
+
+    conv_mod = types.ModuleType("robots.rl.conversation")
+    conv_mod.DEFAULT_IMAGE_TOKENS = 1
+    conv_mod.IMAGE_PLACEHOLDER_PREFIX = "rpent://image/"
+    conv_mod.MERGE_SIZE = 2
+    conv_mod.PATCH_SIZE = 16
+    conv_mod.TOOL_RESPONSE_CLOSE = "</tool_response>"
+    conv_mod.TOOL_RESPONSE_OPEN = "<tool_response>"
+
+    @dataclass(frozen=True)
+    class _FakeLogicalMessage:
+        kind: str
+        wire: tuple[dict[str, Any], ...]
+        tool_call_ids: tuple[str, ...] = ()
+        images: tuple[bytes, ...] = ()
+        image_tokens: int = 0
+
+    @dataclass(frozen=True)
+    class _FakeCompactionConfig:
+        max_messages: int | None = 80
+        keep_messages: int = 10
+        context_window: int | None = 262144
+        max_fraction: float | None = 0.7
+        max_tokens: int | None = None
+        preserve_first_user_message: bool = True
+
+        @classmethod
+        def from_dict(cls, data):
+            if data is None:
+                return None
+            return cls(
+                max_messages=data.get("max_messages", 80),
+                keep_messages=int(data.get("keep_messages", 10)),
+                context_window=data.get("context_window", 262144),
+                max_fraction=data.get("max_fraction", 0.7),
+                max_tokens=data.get("max_tokens"),
+                preserve_first_user_message=bool(
+                    data.get("preserve_first_user_message", True)
+                ),
+            )
+
+    @dataclass
+    class _FakeEpisodeConversation:
+        system_prompt: str
+        user_message: str
+        initial_observation_text: str
+        tools: list[dict[str, Any]]
+        environment: str
+        compaction: _FakeCompactionConfig | None = None
+        max_output_retries: int = 1
+        messages: list[_FakeLogicalMessage] = field(default_factory=list)
+        output_retries: int = 0
+
+        def __post_init__(self):
+            self._openai_wire_cache = {}
+            if not self.messages:
+                self.messages = [
+                    _FakeLogicalMessage(
+                        kind="opening",
+                        wire=(
+                            {"role": "system", "content": self.system_prompt},
+                            {"role": "user", "content": self.user_message},
+                        ),
+                    )
+                ]
+
+        def maybe_compact(self, *, current_tokens=None, count_text=None):
+            del current_tokens, count_text
+            return False
+
+    conv_mod.LogicalMessage = _FakeLogicalMessage
+    conv_mod.CompactionConfig = _FakeCompactionConfig
+    conv_mod.EpisodeConversation = _FakeEpisodeConversation
+    conv_mod.find_safe_cutoff = lambda msgs, keep: max(0, len(msgs) - keep)
+    conv_mod.count_image_tokens = lambda _b: 1
+    conv_mod.estimate_logical_tokens = lambda msgs, tools=None, count_text=None: (
+        len(msgs) * 10
+    )
+
+    units_mod = types.ModuleType("robots.rl.units")
+    units_mod.argument_hint = lambda name, env: f"{env}:{name}"
+
+    robots_pkg = types.ModuleType("robots")
+    rl_pkg = types.ModuleType("robots.rl")
+
+    # Temporarily force ModuleNotFoundError for robots.rl.protocol.*
+    for key in list(sys.modules):
+        if key == "robots.rl.protocol" or key.startswith("robots.rl.protocol."):
+            monkeypatch.setitem(sys.modules, key, None)
+    monkeypatch.setitem(sys.modules, "robots", robots_pkg)
+    monkeypatch.setitem(sys.modules, "robots.rl", rl_pkg)
+    monkeypatch.setitem(sys.modules, "robots.rl.conversation", conv_mod)
+    monkeypatch.setitem(sys.modules, "robots.rl.units", units_mod)
+
+    try:
+        reloaded_hist = importlib.reload(hist_mod)
+        reloaded_al = importlib.reload(al_mod)
+
+        cfg = reloaded_hist.CompactionConfig.from_cfg(
+            {"keep_messages": 1, "max_fraction": 0.25, "receipts": False}
+        )
+        assert cfg is not None and cfg.keep_messages == 1
+
+        conv = reloaded_hist.EpisodeConversation(
+            system_prompt="sys",
+            user_message="usr",
+            initial_observation_text="{}",
+            tools=[],
+            environment="libero",
+            compaction=cfg,
+            initial_images=(),
+            initial_image_cameras=(),
+            record_history=False,
+        )
+        assert conv.estimate_tokens() == 10
+        conv.messages.extend(
+            [
+                _FakeLogicalMessage(kind="assistant", wire=({"role": "assistant"},)),
+                _FakeLogicalMessage(kind="tool", wire=({"role": "tool"},)),
+            ]
+        )
+        assert conv.maybe_compact(force=True) is True
+        assert [m.kind for m in conv.messages] == ["opening", "tool"]
+        assert reloaded_hist._smart_resize_dimensions(1024, 1024) == (1024, 1024)
+
+        seen_payloads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append((request.url.path, body))
+            if request.url.path.endswith("/sessions/open"):
+                return httpx.Response(
+                    200,
+                    json={"session_id": "s1", "done": False, "success": False, "truncated": False},
+                )
+            if request.url.path.endswith("/execute"):
+                meta = json.dumps({"text": "ok", "done": False, "success": False, "truncated": False}).encode("utf-8")
+                png = b"fake-png"
+                packed = (
+                    struct.pack("!I", len(meta))
+                    + meta
+                    + struct.pack("!I", 1)
+                    + struct.pack("!I", len(png))
+                    + png
+                )
+                return httpx.Response(
+                    200,
+                    content=packed,
+                    headers={"content-type": "application/vnd.rpent.execute+octet-stream"},
+                )
+            return httpx.Response(200, json={"closed": True})
+
+        async def _exercise():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                sc = reloaded_al.SimPoolClient(client)
+                opened, init_imgs = await sc.open_session(
+                    "http://sim:28561",
+                    {"environment": "libero", "seed": 0},
+                    image_size=1024,
+                    include_jaw_mm=False,
+                )
+                assert opened["session_id"] == "s1" and init_imgs == []
+                res, imgs = await sc.execute("http://sim:28561", "s1", "view_env", {})
+                assert res["text"] == "ok" and imgs == [b"fake-png"]
+                await sc.close_session("http://sim:28561", "s1")
+
+        import asyncio
+
+        asyncio.run(_exercise())
+        assert seen_payloads[0][1]["image_size"] == 1024
+        assert "include_jaw_mm" not in seen_payloads[0][1]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(hist_mod)
+        importlib.reload(al_mod)

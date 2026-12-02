@@ -212,6 +212,19 @@ Production 88-GPU & single-node verification configs (set `RPENT_ROOT` to the di
 - 88-GPU Stage 3 (64 RL GPUs + 24 Sim GPUs, 6-env Sim2Real annealing): [`train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml)
 - 8-GPU single-node verification (27B + NEXTN MTP): [`train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml`](config/train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml)
 - 4-GPU RL + LIBERO smoke (4B): [`train_qwen3.5_4b_rpent_async_session_ningxia.yaml`](config/train_qwen3.5_4b_rpent_async_session_ningxia.yaml)
+- 40-GPU 5-node LIBERO async GRPO (4B baseline vs. SessionServer + SGLangRouter): [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml) and [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml)
+
+#### 40-GPU 4B LIBERO SessionServer Launch (with existing `RPent@rpent-grpo-clean` pools)
+
+Existing 4B SFT checkpoints (`checkpoint-216`) and cross-site 480-worker LIBERO pools run on the Harness-v1 `image_size=1024` protocol from `zhexuanxu/RPent@rpent-grpo-clean`. Because `RLinf` automatically falls back to `robots.rl.conversation` / `robots.rl.units` when `robots.rl.protocol` is absent and keeps `image_size=1024` when configured, you can enable `SessionServer`, cache-aware `SGLangRouter`, and `fold_continuous_turns` without changing the simulator pool or SFT prompt/tool workflow:
+
+```bash
+RPENT_ROOT=/mnt/c20250301/xzxuan/rpent_ppo \
+RPENT_LOCAL_CACHE=/tmp/rpent_ppo \
+RPENT_ROUTER_HOST=172.27.45.3 \
+RPENT_MODEL_PATH=/tmp/rpent_ppo/checkpoint-216 \
+  bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session
+```
 
 ```bash
 RPENT_ROOT=/path/to/rpent_ppo \

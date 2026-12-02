@@ -559,6 +559,7 @@ def test_difficulty_sampler_rollout_buffer_worker_with_dataset_items():
 def test_actor_use_group_split_consensus_across_dp_ranks():
     """Verify DP consensus guard exists so uneven group counts cannot deadlock NCCL."""
     import inspect
+
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
     src = inspect.getsource(MAMegatronActor.run_training)
