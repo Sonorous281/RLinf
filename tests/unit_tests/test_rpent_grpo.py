@@ -2855,7 +2855,7 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
         assert validated.session_server.enable is True
         assert validated.session_server.fold_continuous_turns is True
         assert validated.rollout.router.type == "sglang"
-        assert validated.rollout.router.policy == "cache_aware"
+        assert validated.rollout.router.policy == "manual"
         validate_session_server_cfg(validated)
     else:
         assert validated.get("session_server", None) is None

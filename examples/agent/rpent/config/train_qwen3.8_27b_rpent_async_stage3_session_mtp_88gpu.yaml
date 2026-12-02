@@ -27,7 +27,7 @@ rollout:
     speculative_num_draft_tokens: 4
   router:
     type: sglang
-    policy: cache_aware
+    policy: manual
     assignment_mode: min_load
     request_timeout_secs: 3600
     max_idle_secs: 900
