@@ -3930,3 +3930,164 @@ def test_collocated_router_registration_before_offload(monkeypatch):
 
         asyncio.run(w.init_worker())
         assert w.offload_engine.await_count == (1 if expect_offload else 0)
+
+
+def test_session_server_stop_unblocks_stuck_collocated_handlers():
+    """SessionServerWorker.stop() closes router_client first and forces exit on stuck handlers."""
+
+    async def _exercise():
+        events: list[str] = []
+        force_exit_gate = asyncio.Event()
+
+        class _FakeServer:
+            def __init__(self):
+                self.should_exit = False
+                self._force_exit = False
+
+            @property
+            def force_exit(self):
+                return self._force_exit
+
+            @force_exit.setter
+            def force_exit(self, val: bool):
+                self._force_exit = val
+                if val:
+                    events.append("server.force_exit")
+                    force_exit_gate.set()
+
+        class _FakeRouterClient:
+            async def aclose(self):
+                events.append("router_client.aclose")
+
+        class _FakePayloadWriter:
+            async def aclose(self):
+                events.append("payload_writer.aclose")
+
+        async def _stuck_uvicorn():
+            # Simulates an active /generate handler still open until force_exit fires.
+            await force_exit_gate.wait()
+            events.append("uvicorn.exited")
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._server_index = 0
+        worker._router_client = _FakeRouterClient()
+        worker._payload_writer = _FakePayloadWriter()
+        worker._http_server = _FakeServer()
+        worker._http_server_task = asyncio.create_task(_stuck_uvicorn())
+        worker._serve_ended = False
+        worker.log_warning = lambda msg: events.append(f"warn:{msg}")
+
+        await worker.stop(shutdown_timeout_s=0.05)
+
+        assert worker._router_client is None
+        assert worker._http_server_task is None
+        assert worker._serve_ended is True
+        assert events.index("router_client.aclose") < events.index("server.force_exit")
+        assert events.index("server.force_exit") < events.index("uvicorn.exited")
+        assert events.index("uvicorn.exited") < events.index("payload_writer.aclose")
+
+    asyncio.run(_exercise())
+
+
+def test_async_agent_runner_collocated_lifecycle_and_best_effort_stop():
+    """AsyncAgentRunner tracks collocated pause state explicitly and tears down idempotently."""
+    from contextlib import nullcontext
+
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    events: list[str] = []
+
+    class _H:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def wait(self):
+            return self._fn()
+
+    class _FakeRollout:
+        def pause_generation(self, mode):
+            return _H(lambda: events.append(f"rollout.pause:{mode}"))
+
+        def offload_engine(self):
+            return _H(lambda: events.append("rollout.offload"))
+
+        def sync_model_from_actor(self, version=None):
+            return _H(lambda: events.append(f"rollout.sync:{version}"))
+
+        def onload_kv_cudagraph(self):
+            return _H(lambda: events.append("rollout.onload_kv"))
+
+        def continue_generation(self):
+            return _H(lambda: events.append("rollout.continue"))
+
+        def stop(self):
+            return _H(lambda: events.append("rollout.stop"))
+
+    class _FakeActor:
+        def sync_model_to_rollout(self):
+            return _H(lambda: events.append("actor.sync"))
+
+        def del_reshard_state_dict(self):
+            return _H(lambda: events.append("actor.del_reshard"))
+
+    class _FailingServer:
+        def stop(self):
+            def _boom():
+                events.append("server0.stop_fail")
+                raise RuntimeError("dead server")
+
+            return _H(_boom)
+
+    class _HealthyServer:
+        def stop(self):
+            return _H(lambda: events.append("server1.stop"))
+
+    class _FakeRouter:
+        def stop(self):
+            return _H(lambda: events.append("router.stop"))
+
+    runner = object.__new__(AsyncAgentRunner)
+    runner.is_collocated = True
+    runner.pause_mode = "retract"
+    runner._rollout_paused = False
+    runner._rollouts_stopped = False
+    runner.timer = lambda _name: nullcontext()
+    runner.rollout = _FakeRollout()
+    runner.solid_rollouts = {}
+    runner.actor = _FakeActor()
+    runner._rollout_loaded_versions = {0: 0}
+    runner.component_placement = SimpleNamespace(rollout_num_model_instances=1)
+    runner._session_servers = [_FailingServer(), _HealthyServer()]
+    runner._session_serve_handles = [_H(lambda: events.append("serve.wait"))]
+    runner._session_router = _FakeRouter()
+
+    # Collocated pause+offload followed by sync must NOT double-pause, and clears _rollout_paused.
+    runner._pause_and_offload_collocated()
+    assert runner._rollout_paused is True
+    runner._sync_weights_for_instances(version=1, pause_generation=True)
+    assert runner._rollout_paused is False
+    assert events.count("rollout.pause:retract") == 1
+    assert events == [
+        "rollout.pause:retract",
+        "rollout.offload",
+        "rollout.sync:1",
+        "actor.sync",
+        "actor.del_reshard",
+        "rollout.onload_kv",
+        "rollout.continue",
+    ]
+
+    # Best-effort failure teardown stops remaining servers, router, and rollout even if server0 fails,
+    # and a second _stop_rollouts() call is a no-op.
+    events.clear()
+    runner._stop_rollouts(best_effort=True)
+    assert events == [
+        "server0.stop_fail",
+        "server1.stop",
+        "serve.wait",
+        "router.stop",
+        "rollout.stop",
+    ]
+    events.clear()
+    runner._stop_rollouts(best_effort=True)
+    assert events == []

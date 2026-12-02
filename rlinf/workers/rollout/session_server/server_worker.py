@@ -466,18 +466,35 @@ class SessionServerWorker(Worker):
                 f"{self._host}:{self._port} (see the uvicorn error above)"
             ) from exc
 
-    async def stop(self) -> None:
-        """Stop the HTTP server and the background put settlements."""
+    async def stop(self, *, shutdown_timeout_s: float = 5.0) -> None:
+        """Stop the HTTP server and the background put settlements.
+
+        Closes the upstream router HTTP client before awaiting uvicorn so any
+        in-flight ``/generate`` request parked on a paused collocated engine
+        aborts immediately instead of blocking shutdown for the full generate
+        timeout. If active handlers still do not drain within
+        ``shutdown_timeout_s``, escalates to ``force_exit`` so shutdown stays
+        bounded.
+        """
+        if self._router_client is not None:
+            await self._router_client.aclose()
+            self._router_client = None
         if self._http_server_task is not None:
+            task = self._http_server_task
             self._http_server.should_exit = True
-            await self._http_server_task
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=shutdown_timeout_s)
+            except asyncio.TimeoutError:
+                self.log_warning(
+                    f"Session server {self._server_index} still had active HTTP "
+                    f"handlers after {shutdown_timeout_s:.1f}s; forcing exit."
+                )
+                self._http_server.force_exit = True
+                await task
             self._http_server_task = None
             self._serve_ended = True
         if self._payload_writer is not None:
             await self._payload_writer.aclose()
-        if self._router_client is not None:
-            await self._router_client.aclose()
-            self._router_client = None
 
     async def wait_until_serving(self) -> None:
         """Wait until the HTTP server accepts connections.

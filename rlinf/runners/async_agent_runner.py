@@ -82,9 +82,9 @@ class AsyncAgentRunner(AgentRunner):
         session_servers: Optional[list["SessionServerWorker"]] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        assert placement.is_disaggregated or getattr(placement, "is_collocated", False), (
-            "AsyncAgentRunner requires collocated or disaggregated placement."
-        )
+        assert placement.is_disaggregated or getattr(
+            placement, "is_collocated", False
+        ), "AsyncAgentRunner requires collocated or disaggregated placement."
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
@@ -110,6 +110,8 @@ class AsyncAgentRunner(AgentRunner):
         self.is_collocated = placement.is_collocated
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
+        self._rollout_paused = False
+        self._rollouts_stopped = False
         # With the session server: the entry script (which owns placement)
         # launches one worker group per server instance plus the router
         # group. Each server gets its payload channels on its own node,
@@ -157,19 +159,28 @@ class AsyncAgentRunner(AgentRunner):
         ]
         return self.rollout.execute_on(*ranks)
 
+    def _pause_and_offload_collocated(self) -> None:
+        """Pause generation and release rollout GPU memory before actor training."""
+        with self.timer("rollout/pause"):
+            self.rollout.pause_generation(self.pause_mode).wait()
+            self._rollout_paused = True
+        with self.timer("rollout/offload"):
+            self.rollout.offload_engine().wait()
+
     def _sync_weights_for_instances(
         self,
         version: int,
         instance_ids: Optional[set[int]] = None,
         pause_generation: bool = True,
     ):
-        """Pause generation, sync actor weights to rollout, then resume.
+        """Pause generation (if not already paused), sync actor weights, then resume.
 
-        Order: pause -> transfer (actor pushes, rollout pulls with `version`,
-        actor drops the reshard buffers) -> continue. `instance_ids` selects
-        the rollout instances to sync; pause and continue target the same
-        ones. `pause_generation=False` skips the pause/continue pair: before
-        the rollout serverless loop starts there is no generation to pause.
+        Order: pause (unless collocated training already paused rollout) ->
+        transfer (actor pushes, rollout pulls with ``version``, actor drops
+        reshard buffers, collocated rollout restores KV/CUDA graph) ->
+        continue. ``pause_generation=False`` skips the pause/continue pair:
+        before the rollout serverless loop or session servers start there is
+        no generation to pause.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -177,11 +188,12 @@ class AsyncAgentRunner(AgentRunner):
             "sync_model_to_rollout call, so a subset sync needs the actor "
             "side to change first."
         )
-        if pause_generation and not self.is_collocated:
+        if pause_generation and not self._rollout_paused:
             with self.timer("sync/pause"):
                 self._rollout_target(instance_ids).pause_generation(
                     self.pause_mode
                 ).wait()
+                self._rollout_paused = True
         with self.timer("sync/transfer"):
             actor_sync_handle = self.actor.sync_model_to_rollout()
             self._rollout_target(instance_ids).sync_model_from_actor(
@@ -191,9 +203,10 @@ class AsyncAgentRunner(AgentRunner):
             self.actor.del_reshard_state_dict().wait()
             if self.is_collocated:
                 self.rollout.onload_kv_cudagraph().wait()
-        if pause_generation:
+        if pause_generation and self._rollout_paused:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
+                self._rollout_paused = False
         for instance_id in self._synced_instances(instance_ids):
             self._rollout_loaded_versions[instance_id] = version
 
@@ -429,10 +442,7 @@ class AsyncAgentRunner(AgentRunner):
                                 version=self.global_steps, wait_for_dispatch=True
                             )
                             self._wait_actor(release_handle, watched_handles)
-                        with self.timer("rollout/pause"):
-                            self.rollout.pause_generation(self.pause_mode).wait()
-                        with self.timer("rollout/offload"):
-                            self.rollout.offload_engine().wait()
+                        self._pause_and_offload_collocated()
                         actor_handle: Handle = self.actor.run_training(
                             input_channel=self.rollout_channel,
                             version=self.global_steps,
@@ -657,14 +667,19 @@ class AsyncAgentRunner(AgentRunner):
             self._stop_resident_workers(agent_handle, buffer_handle)
             self._stop_rollouts()
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
+            # Failure path: stop the resident workers and tear down session
+            # servers, router, and rollout engines best-effort so abnormal
+            # exits never leave orphaned server processes or mask the root
+            # exception.
             try:
                 self._stop_resident_workers(agent_handle, buffer_handle)
             except Exception as e:
                 logging.error(f"Stopping the resident workers failed: {e}")
+            if not self._rollouts_stopped:
+                try:
+                    self._stop_rollouts(best_effort=True)
+                except Exception as e:
+                    logging.error(f"Stopping rollouts/session servers failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()
@@ -710,17 +725,33 @@ class AsyncAgentRunner(AgentRunner):
             buffer_handle.wait()
             logging.info("Rollout buffer worker stopped")
 
-    def _stop_rollouts(self):
-        """Stop the session server, then the rollout engines.
+    def _stop_rollouts(self, *, best_effort: bool = False):
+        """Stop the session servers, router, and rollout engines idempotently.
 
-        The session servers stop before the router: once serving has
-        ended no request can be in flight through the router. The serve
-        handles are awaited so a failing stop surfaces here.
+        The session servers stop before the router: once serving has ended no
+        request can be in flight through the router. On normal exit
+        (``best_effort=False``), errors surface directly; on failure teardown
+        (``best_effort=True``), each component is stopped independently so one
+        broken worker does not leak the remaining servers or router.
         """
+        if self._rollouts_stopped:
+            return
+        self._rollouts_stopped = True
+
+        def _run(label: str, fn) -> None:
+            if not best_effort:
+                fn()
+                return
+            try:
+                fn()
+            except Exception as exc:
+                logging.error(f"Best-effort teardown failed for {label}: {exc}")
+
         if self._session_servers is not None:
-            for server in self._session_servers:
-                server.stop().wait()
-            for serve_handle in self._session_serve_handles:
-                serve_handle.wait()
-            self._session_router.stop().wait()
-        super()._stop_rollouts()
+            for idx, server in enumerate(self._session_servers):
+                _run(f"session_server[{idx}].stop", lambda s=server: s.stop().wait())
+            for idx, serve_handle in enumerate(self._session_serve_handles):
+                _run(f"session_serve[{idx}].wait", lambda h=serve_handle: h.wait())
+            if self._session_router is not None:
+                _run("session_router.stop", lambda: self._session_router.stop().wait())
+        _run("rollout.stop", super()._stop_rollouts)
