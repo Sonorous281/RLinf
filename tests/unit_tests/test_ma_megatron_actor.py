@@ -519,31 +519,40 @@ def test_chunked_actor_scores_ragged_rows_without_crossing_boundaries(monkeypatc
     ):
         monkeypatch.setattr(utils.parallel_state, name, lambda value=value: value)
 
-    def score(
+    def fake_custom_forward(
         model,
         input_ids,
         attention_mask,
         position_ids,
-        packed_seq_params,
-        label,
-        label_mask,
         *,
+        sequence_parallel,
+        logits_processor,
+        logits_processor_args,
         mtp_labels=None,
         mtp_loss_mask=None,
+        temperature=1.0,
+        packed_seq_params=None,
+        lm_head_chunk_size=0,
+        calculate_entropy=False,
     ):
         assert attention_mask is None
         assert mtp_labels is None and mtp_loss_mask is None
+        assert lm_head_chunk_size == 0 and not calculate_entropy
         assert packed_seq_params.cu_seqlens_q.tolist() == [0, 4, 6, 8]
+        label = logits_processor_args["label"]
+        label_mask = logits_processor_args["label_mask"]
         assert label.tolist() == [[2, 3, 0, 0, 0, 0, 6, 0]]
         assert label_mask.nonzero(as_tuple=True)[1].tolist() == [0, 1, 6]
         return {"log_probs": label.float().masked_fill(~label_mask, 0)}
 
     actor = MAMegatronActor.__new__(MAMegatronActor)
     actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+    actor.transformer_config = SimpleNamespace(sequence_parallel=False)
     actor.cfg = SimpleNamespace(
         algorithm=SimpleNamespace(sampling_params=SimpleNamespace(temperature=1.0))
     )
-    actor._score_packed_tokens = score
+    actor.lm_head_chunk_size = 0
+    actor.custom_forward = fake_custom_forward
     actor.return_loss = False
     model = torch.nn.Module()
     model.post_process = True
@@ -984,7 +993,6 @@ def _pipeline_output_projection(rank, rendezvous):
         install_chunked_projection,
     )
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
-    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
@@ -1032,8 +1040,28 @@ def _pipeline_output_projection(rank, rendezvous):
             params = {k: id(v) for k, v in model.named_parameters()}
             layer = model.output_layer
             hooks = (dict(layer._forward_pre_hooks), dict(layer._forward_hooks))
+            import rlinf.hybrid_engines.megatron.megatron_model_manager as mm_mod
+
             actor = MAMegatronActor.__new__(MAMegatronActor)
-            mp.setattr(MegatronActor, "model_provider_func", lambda *args: model)
+            actor.mcore_gpt = True
+            actor.is_dedicated_critic_model = False
+            actor.transformer_config = None
+            actor.spec_name = None
+            actor._cfg = OmegaConf.create(
+                {
+                    "model": {
+                        "padded_vocab_size": 8,
+                        "max_position_embeddings": 16,
+                        "share_embeddings_and_output_weights": False,
+                        "position_embedding_type": "rope",
+                        "rotary_percentage": 1.0,
+                        "seq_len_interpolation_factor": None,
+                        "rotary_base": 10000,
+                    }
+                }
+            )
+            mp.setattr(mm_mod, "get_specs", lambda *args, **kwargs: None)
+            mp.setattr(mm_mod, "MCoreGPTModel", lambda *args, **kwargs: model)
             for size in (0, 2):
                 actor.lm_head_chunk_size = size
                 assert actor.model_provider_func(False, True) is model
@@ -1593,6 +1621,7 @@ def test_actor_passes_response_only_mtp_targets(
     actor.mbridge = True
     actor.provider = SimpleNamespace(mtp_num_layers=mtp_layers)
     actor.trains_mtp = bool(mtp_layers)
+    actor.lm_head_chunk_size = 0
     actor.variable_seq_lengths = True
     actor.response_len = 6
     actor.transformer_config = SimpleNamespace(sequence_parallel=False)
@@ -1770,6 +1799,7 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     actor._rank = 1
     actor.mbridge = True
     actor.is_dedicated_critic_model = False
+    actor.lm_head_chunk_size = 0
 
     class ProviderReady(Exception):
         pass
@@ -2265,6 +2295,7 @@ def test_ragged_actor_and_critic_model_input_contract(
     worker.torch_device_type = "cpu"
     worker.return_loss = False
     worker.trains_mtp = False
+    worker.lm_head_chunk_size = 0
     worker.transformer_config = SimpleNamespace(sequence_parallel=False)
     worker.cfg = OmegaConf.create(
         {"algorithm": {"sampling_params": {"temperature": 1.0}}}
@@ -2686,23 +2717,27 @@ def test_chunked_actor_scores_and_backpropagates_under_tp_and_cp(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "backend,dynamic,chunk_size,entropy_bonus,message",
+    "task_type,backend,chunk_size,entropy_bonus,critic_chunk_size,message",
     [
-        ("fsdp", True, 16, 0.0, "dynamic Megatron"),
-        ("megatron", False, 16, 0.0, "dynamic Megatron"),
-        ("megatron", True, -1, 0.0, "nonnegative integer"),
-        ("megatron", True, True, 0.0, "nonnegative integer"),
-        ("megatron", True, False, 0.0, "nonnegative integer"),
-        ("megatron", True, 16, 0.01, "logging only"),
+        ("reasoning", "fsdp", 16, 0.0, 0, "Megatron RL"),
+        ("sft", "megatron", 16, 0.0, 0, "Megatron RL"),
+        ("embodied", "megatron", 16, 0.0, 0, "Megatron RL"),
+        ("offline", "megatron", 16, 0.0, 0, "Megatron RL"),
+        ("reasoning", "megatron", -1, 0.0, 0, "nonnegative integer"),
+        ("reasoning", "megatron", True, 0.0, 0, "nonnegative integer"),
+        ("reasoning", "megatron", False, 0.0, 0, "nonnegative integer"),
+        ("reasoning", "megatron", 16, 0.01, 0, "logging only"),
+        ("reasoning", "megatron", 0, 0.0, 16, "critic models"),
     ],
 )
 def test_chunked_lm_head_rejects_unsupported_actor(
-    backend, dynamic, chunk_size, entropy_bonus, message
+    task_type, backend, chunk_size, entropy_bonus, critic_chunk_size, message
 ):
-    from rlinf.config import validate_reasoning_cfg
+    from rlinf.config import _validate_lm_head_chunk_size
 
     cfg = OmegaConf.create(
         {
+            "runner": {"task_type": task_type},
             "actor": {
                 "training_backend": backend,
                 "model": {
@@ -2710,12 +2745,137 @@ def test_chunked_lm_head_rejects_unsupported_actor(
                     "lm_head_chunk_size": chunk_size,
                 },
             },
+            "critic": {"model": {"lm_head_chunk_size": critic_chunk_size}},
             "algorithm": {"entropy_bonus": entropy_bonus},
-            "agentloop": {"is_dynamic_rollout_batch": dynamic},
         }
     )
     with pytest.raises(ValueError, match=message):
-        validate_reasoning_cfg(cfg)
+        _validate_lm_head_chunk_size(cfg)
+
+
+@pytest.mark.parametrize(
+    "task_type,dynamic",
+    [
+        ("reasoning", False),
+        ("reasoning", True),
+        ("coding_online_rl", False),
+    ],
+)
+def test_chunked_lm_head_accepts_megatron_rl_tasks(task_type, dynamic):
+    from rlinf.config import _validate_lm_head_chunk_size
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": task_type},
+            "actor": {
+                "training_backend": "megatron",
+                "model": {"lm_head_chunk_size": 256},
+            },
+            "algorithm": {"entropy_bonus": 0.0},
+            "agentloop": {"is_dynamic_rollout_batch": dynamic},
+        }
+    )
+    _validate_lm_head_chunk_size(cfg)
+
+
+def test_single_turn_megatron_actor_chunked_matches_dense(scoring_actor, monkeypatch):
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+    actor_fixture, _ = scoring_actor
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor, *args, **kwargs: tensor)
+
+    ids = torch.tensor([[0, 1, 2, 1, 0, 2], [2, 0, 1, 2, 1, 0]])
+    attention_mask = torch.tensor(
+        [
+            [True, True, True, True, True, True],
+            [True, True, True, True, False, False],
+        ]
+    )
+    response_mask = torch.tensor(
+        [
+            [False, False, True, True, True, True],
+            [False, False, True, True, False, False],
+        ]
+    )
+    position_ids = torch.arange(6).unsqueeze(0).expand_as(ids).clone()
+
+    def run_single_turn(chunk_size: int):
+        actor = MegatronActor.__new__(MegatronActor)
+        actor.cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "algorithm": {
+                    "sampling_params": {"temperature": 0.7},
+                    "loss_type": "actor",
+                    "entropy_bonus": 0.0,
+                    "use_valid_token_scale": False,
+                    "early_stop_imp_ratio": None,
+                },
+            }
+        )
+        actor.transformer_config = SimpleNamespace(sequence_parallel=False)
+        actor.trains_mtp = False
+        actor.variable_seq_lengths = True
+        actor.response_len = 4
+        actor.clip_ratio_c, actor.clip_ratio_low, actor.clip_ratio_high = (
+            None,
+            0.2,
+            0.2,
+        )
+        actor.lm_head_chunk_size = chunk_size
+        actor.calculate_entropy = True
+        actor.calculate_entropy_loss = False
+        actor.kl_beta = 0.05
+        actor.kl_penalty_type = "low_var_kl"
+        actor.loss_agg_func = actor_fixture.loss_agg_func
+
+        model = _DecoderStage(chunked=chunk_size > 0)
+        base_batch = {
+            "input_ids": ids.clone(),
+            "attention_mask": attention_mask.clone(),
+            "position_ids": position_ids.clone(),
+            "response_mask": response_mask.clone(),
+        }
+        actor.return_loss = False
+        with torch.no_grad():
+            infer_out, _ = actor.get_forward_step_func()(iter([base_batch]), model)
+
+        actor.return_loss = True
+        train_batch = {
+            **base_batch,
+            "advantages": response_mask[:, -4:].float() * 0.6,
+            "recomputed_logprobs": infer_out - 0.02,
+            "ref_logprobs": infer_out + 0.03,
+        }
+        scores, loss_fn = actor.get_forward_step_func()(iter([train_batch]), model)
+        loss, metrics = loss_fn(scores)
+        loss.backward()
+        return (
+            infer_out,
+            loss.detach(),
+            metrics["actor/entropy_loss"].detach(),
+            metrics["actor/kl_loss"].detach(),
+            model.output_layer.weight.grad.detach().clone(),
+        )
+
+    dense = run_single_turn(0)
+    chunked = run_single_turn(2)
+    for got, want in zip(chunked, dense, strict=True):
+        torch.testing.assert_close(got, want, atol=2e-6, rtol=2e-6)
+
+    with pytest.raises(ValueError, match="pack_seqs=True"):
+        MegatronModelManager.custom_forward(
+            _DecoderStage(chunked=True),
+            ids,
+            attention_mask,
+            position_ids,
+            sequence_parallel=False,
+            pack_seqs=False,
+            lm_head_chunk_size=2,
+        )
 
 
 @pytest.mark.parametrize(
@@ -3057,6 +3217,7 @@ def test_chunked_actor_forwards_multimodal_kwargs(monkeypatch):
 
     actor = actor_mod.MAMegatronActor.__new__(actor_mod.MAMegatronActor)
     actor.cfg = OmegaConf.create({"algorithm": {"sampling_params": {"temperature": 1.0}}})
+    actor.transformer_config = SimpleNamespace(sequence_parallel=False)
     actor.lm_head_chunk_size = 2
     actor.calculate_entropy = False
     actor.return_loss = False

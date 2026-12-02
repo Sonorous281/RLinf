@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from dataclasses import replace
-from functools import partial
 from typing import Optional
 
 import torch
@@ -86,15 +85,10 @@ from rlinf.workers.rollout.session_server.payload import payload_channel_for
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     """The class for running the actor training using Megatron."""
 
-    lm_head_chunk_size: int = 0
-
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement, role="actor"
     ):
-        super().__init__(cfg, placement)
-        self.lm_head_chunk_size = (
-            cfg.actor.model.get("lm_head_chunk_size", 0) if role == "actor" else 0
-        )
+        super().__init__(cfg, placement, role)
         self._init_auto_scheduler(role)
         # Set by run_training for the duration of a training call and read
         # by _assemble_delivery.
@@ -185,116 +179,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.torch_platform.current_device(),
         )
 
-    def model_provider_func(self, pre_process, post_process, config=None, **kwargs):
-        model = super().model_provider_func(pre_process, post_process, config, **kwargs)
-        if self.lm_head_chunk_size and post_process:
-            from rlinf.hybrid_engines.megatron.output_projection import (
-                install_chunked_projection,
-            )
-
-            install_chunked_projection(model)
-        return model
-
-    def _provide_bridge_model(self, ddp_config):
-        if self.lm_head_chunk_size:
-            from rlinf.hybrid_engines.megatron.output_projection import (
-                install_chunked_projection,
-            )
-
-            def prepare(models):
-                for model in models:
-                    install_chunked_projection(model, bridge=True)
-                return models
-
-            self.provider.register_pre_wrap_hook(prepare)
-        return super()._provide_bridge_model(ddp_config)
-
-    def _score_packed_tokens(
-        self,
-        model,
-        input_ids,
-        attention_mask,
-        position_ids,
-        packed_params,
-        label,
-        label_mask,
-        *,
-        mtp_labels=None,
-        mtp_loss_mask=None,
-        **model_forward_kwargs,
-    ):
-        temperature = self.cfg.algorithm.sampling_params.temperature
-        chunk_size = getattr(self, "lm_head_chunk_size", 0)
-        if chunk_size:
-            module = unwrap_model(model)
-            if module.post_process:
-                from rlinf.hybrid_engines.megatron.output_projection import (
-                    chunked_scoring,
-                )
-
-                ddp_config = getattr(model, "ddp_config", None)
-                need_dummy_grad = (
-                    bool(ddp_config.overlap_grad_reduce)
-                    if ddp_config is not None
-                    else True
-                )
-                forward_kwargs = dict(model_forward_kwargs)
-                if mtp_labels is not None:
-                    forward_kwargs["labels"] = mtp_labels
-                    if mtp_loss_mask is not None:
-                        forward_kwargs["loss_mask"] = mtp_loss_mask.float()
-                with chunked_scoring(
-                    module,
-                    labels=label,
-                    label_mask=label_mask,
-                    temperature=temperature,
-                    chunk_size=chunk_size,
-                    calculate_entropy=self.calculate_entropy,
-                    need_dummy_grad=need_dummy_grad,
-                ) as captured:
-                    scores = model(
-                        input_ids=input_ids.contiguous(),
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        packed_seq_params=packed_params,
-                        **forward_kwargs,
-                    )
-                output = {"log_probs": scores.squeeze(-1).contiguous()}
-                if self.calculate_entropy:
-                    output["entropy"] = captured["entropy"].detach().contiguous()
-                return output
-
-        def process_logits(logits, label, label_mask):
-            assert logits.shape[:2] == label.shape == label_mask.shape
-            if self.calculate_entropy:
-                entropy, log_probs = vocab_parallel_entropy_and_log_probs(
-                    logits, label, calculate_entropy_loss=self.calculate_entropy_loss
-                )
-                return {
-                    "log_probs": log_probs.masked_fill(~label_mask, 0.0),
-                    "entropy": entropy,
-                }
-            log_probs = vocab_parallel_log_probs_from_logits(logits, label)
-            return {"log_probs": log_probs.masked_fill(~label_mask, 0.0)}
-
-        return self.custom_forward(
-            model,
-            input_ids,
-            attention_mask,
-            position_ids,
-            sequence_parallel=self.transformer_config.sequence_parallel,
-            logits_processor=process_logits,
-            logits_processor_args={
-                "label": label,
-                "label_mask": label_mask,
-            },
-            mtp_labels=mtp_labels,
-            mtp_loss_mask=mtp_loss_mask,
-            temperature=temperature,
-            packed_seq_params=packed_params,
-            **model_forward_kwargs,
-        )
-
     def get_forward_step_func(self):
         """Acquire the forward step function for the model."""
 
@@ -335,19 +219,42 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     "packed_seq_params",
                 )
             }
-            score_tokens = getattr(self, "_score_packed_tokens", None)
-            if score_tokens is None:
-                score_tokens = partial(MAMegatronActor._score_packed_tokens, self)
-            output = score_tokens(
+
+            def logits_processor(logits, label, label_mask):
+                assert logits.shape[:2] == label.shape[:2]
+                assert label.shape == label_mask.shape
+
+                if self.calculate_entropy:
+                    entropy, log_probs = vocab_parallel_entropy_and_log_probs(
+                        logits,
+                        label,
+                        calculate_entropy_loss=self.calculate_entropy_loss,
+                    )
+                    log_probs = log_probs.masked_fill(~label_mask, 0.0)
+                    ret = {"log_probs": log_probs, "entropy": entropy}
+                else:
+                    log_probs = vocab_parallel_log_probs_from_logits(logits, label)
+                    log_probs = log_probs.masked_fill(~label_mask, 0.0)
+                    ret = {"log_probs": log_probs}
+
+                return ret
+
+            output = self.custom_forward(
                 model,
                 model_inputs["input_ids"],
                 model_inputs["attention_mask"],
                 model_inputs["position_ids"],
-                packed_params,
-                label,
-                label_mask,
+                sequence_parallel=self.transformer_config.sequence_parallel,
+                logits_processor=logits_processor,
+                logits_processor_args={"label": label, "label_mask": label_mask},
                 mtp_labels=label if train_mtp else None,
                 mtp_loss_mask=mtp_mask,
+                temperature=self.cfg.algorithm.sampling_params.temperature,
+                packed_seq_params=packed_params,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
                 **extra_forward,
             )
 
