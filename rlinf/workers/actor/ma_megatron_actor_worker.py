@@ -631,8 +631,31 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._train_step_counter = getattr(self, "_train_step_counter", 0) + 1
         use_group_split = (
             len(idx_to_traj) == len(batch["input_ids"])
-            and len({int(t) // max(group_size, 1) for t in idx_to_traj}) >= self.num_train_steps
+            and len({int(t) // max(group_size, 1) for t in idx_to_traj})
+            >= self.num_train_steps
         )
+        dp_group = parallel_state.get_data_parallel_group()
+        if (
+            dp_group is not None
+            and torch.distributed.is_initialized()
+            and dp_world_size > 1
+        ):
+            # All DP ranks must agree on the split path before running per-minibatch
+            # collectives; otherwise uneven group counts (e.g. rollout_batch_size not
+            # divisible by dp_world_size) cause half the ranks to enter
+            # partition_group_minibatches and half to enter _pad_ragged_rows, producing
+            # mismatched microbatch counts per minibatch and an NCCL deadlock.
+            agree = torch.tensor(
+                1 if use_group_split else 0,
+                dtype=torch.int32,
+                device=self.torch_platform.current_device(),
+            )
+            torch.distributed.all_reduce(
+                agree,
+                op=torch.distributed.ReduceOp.MIN,
+                group=dp_group,
+            )
+            use_group_split = bool(agree.item())
         if use_group_split:
             from rlinf.data.schema.actor_batch import partition_group_minibatches
 
@@ -644,7 +667,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
                 shuffle_seed=step_seed,
                 micro_batch_size=self.role_cfg.micro_batch_size,
-                dp_group=parallel_state.get_data_parallel_group(),
+                dp_group=dp_group,
                 device=self.torch_platform.current_device(),
                 min_row_len=self._dummy_row_len(),
             )

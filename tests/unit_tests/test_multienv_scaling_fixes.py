@@ -489,3 +489,13 @@ def test_three_stage_88gpu_configs_validate_end_to_end(
     assert buf.task_names_order == expected_envs
     task, reason = buf.select_next_task()
     assert task in expected_envs and reason is None
+
+
+def test_actor_use_group_split_consensus_across_dp_ranks():
+    """Verify DP consensus guard exists so uneven group counts cannot deadlock NCCL."""
+    import inspect
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    src = inspect.getsource(MAMegatronActor.run_training)
+    assert "torch.distributed.ReduceOp.MIN" in src
+    assert "use_group_split = bool(agree.item())" in src
