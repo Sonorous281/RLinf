@@ -156,7 +156,23 @@ class Cluster:
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
                 derive a second port from this one and would overflow past 65535.
         """
+        import random
         import socket
+
+        # Prefer ports outside Linux's ephemeral range (32768-60999) so outbound
+        # TCP connections opened concurrently by Ray/NCCL/HTTP workers cannot
+        # steal a port between acquire_free_port() and child-process bind().
+        low = 20000
+        high = 27999 if max_port_num is None else min(27999, max_port_num)
+        if low <= high:
+            for _ in range(256):
+                cand = random.randint(low, high)
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.bind(("", cand))
+                        return cand
+                except OSError:
+                    continue
 
         for _ in range(1000):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
