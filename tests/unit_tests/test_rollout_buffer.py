@@ -1736,3 +1736,36 @@ class TestMultiTaskMinQuotaAndFCFS:
                 await asyncio.wait_for(resident, timeout=5)
 
         asyncio.run(run())
+
+
+def test_release_batch_waits_for_run_continuously_channel_wiring():
+    """Concurrent release_batch() arriving before run_continuously() waits for wiring."""
+
+    async def run():
+        worker = _make_worker(rollout_batch_size=1)
+        dl_ch = _QueueChannel()
+        out_ch = _QueueChannel()
+        rollout_ch = _QueueChannel()
+
+        # Start release_batch BEFORE run_continuously enters the event loop,
+        # reproducing out-of-order Ray async RPC arrival.
+        release_task = asyncio.create_task(
+            worker.release_batch(version=0, wait_for_dispatch=True)
+        )
+        await asyncio.sleep(0.02)
+        assert not release_task.done()
+
+        resident = asyncio.create_task(
+            worker.run_continuously(out_ch, dl_ch, rollout_ch)
+        )
+        try:
+            req = await asyncio.wait_for(dl_ch._queue.get(), timeout=5)
+            out_ch.put(_result(group_id=req.group_ids[0]))
+            await asyncio.wait_for(release_task, timeout=5)
+            released = await asyncio.wait_for(rollout_ch._queue.get(), timeout=5)
+            assert released.group_id == req.group_ids[0]
+        finally:
+            await worker.stop()
+            await asyncio.wait_for(resident, timeout=5)
+
+    asyncio.run(run())

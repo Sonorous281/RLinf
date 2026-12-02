@@ -937,11 +937,19 @@ class RolloutBufferWorker(Worker):
         self._data_iter = None
         self._task_data_iters: dict[str, Any] = {}
         self._rollout_channel: Optional[Channel] = None
+        self._channel_ready: Optional[asyncio.Event] = None
         # Payload channels behind the metadata this worker buffers, set by
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
         self._pending_fetch: Optional[asyncio.Future] = None
         self._release_waiter: Optional[asyncio.Future] = None
+
+    def _get_channel_ready(self) -> asyncio.Event:
+        event = getattr(self, "_channel_ready", None)
+        if event is None:
+            event = asyncio.Event()
+            self._channel_ready = event
+        return event
 
     async def run_continuously(
         self,
@@ -965,6 +973,7 @@ class RolloutBufferWorker(Worker):
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
         self._payload_channels = list(payload_channels or [])
+        self._get_channel_ready().set()
         admission = asyncio.create_task(self._run_admission(dataloader_channel))
         receive = asyncio.create_task(
             self._run_receive(agent_output_channel, rollout_channel)
@@ -976,6 +985,10 @@ class RolloutBufferWorker(Worker):
             return
         finally:
             self._resident_task = None
+            self._rollout_channel = None
+            channel_ready = getattr(self, "_channel_ready", None)
+            if channel_ready is not None:
+                channel_ready.clear()
             if self._release_waiter is not None and not self._release_waiter.done():
                 self._release_waiter.cancel()
             self._release_waiter = None
@@ -1227,6 +1240,14 @@ class RolloutBufferWorker(Worker):
             "for the actor to consume the previous batch before releasing "
             "the next one."
         )
+        if self._rollout_channel is None:
+            # Async Ray RPCs for run_continuously() and the first
+            # release_batch() can arrive out of order when run_continuously()
+            # carries multiple channel proxy arguments.
+            try:
+                await asyncio.wait_for(self._get_channel_ready().wait(), timeout=30.0)
+            except asyncio.TimeoutError:
+                pass
         assert self._rollout_channel is not None, (
             "release_batch was called before run_continuously wired the "
             "rollout channel."
