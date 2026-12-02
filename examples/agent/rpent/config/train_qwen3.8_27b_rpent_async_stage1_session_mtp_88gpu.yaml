@@ -1,6 +1,6 @@
 # Stage 1 (88-GPU): Colocated Async GRPO + Multimodal SessionServer + SGLangRouter + Decoupled NEXTN MTP
 # Inherits Stage-1 4-env placement, concurrency (67 inflight / 195 buffered), quotas, and datasets from
-# train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu, overlaying SessionServer, NEXTN MTP, and hysteresis.
+# train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu, overlaying SessionServer and NEXTN MTP.
 defaults:
   - train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu
   - _self_

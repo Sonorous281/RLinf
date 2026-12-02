@@ -242,6 +242,7 @@ except ModuleNotFoundError:
             resp.raise_for_status()
             return resp.json()
 
+
 from rlinf.agents.rpent.cohort import SyncCohortCoordinator
 from rlinf.agents.rpent.history import (
     AppendOnlyHistory,
@@ -536,9 +537,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 budget = self._output_budget(len(prompt_ids))
                 if budget < max_new:
                     if overflow_attempt == 0 and conv.maybe_compact(
-                        current_tokens=len(prompt_ids),
-                        max_allowed_tokens=max(1, seq_limit - max_new),
-                        force=True,
+                        current_tokens=seq_limit, force=True
                     ):
                         continue
                     return None, [], {}, "context_length_exceeded", weight_version
@@ -561,16 +560,18 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if "synchronous_oversample_drop" in msg:
                         raise asyncio.CancelledError(msg) from exc
                     if (
-                        ("context_length_exceeded" in msg or "minimum_output_tokens" in msg)
-                        and overflow_attempt == 0
-                        and conv.maybe_compact(
-                            current_tokens=len(prompt_ids),
-                            max_allowed_tokens=max(1, seq_limit - max_new),
-                            force=True,
+                        (
+                            "context_length_exceeded" in msg
+                            or "minimum_output_tokens" in msg
                         )
+                        and overflow_attempt == 0
+                        and conv.maybe_compact(current_tokens=seq_limit, force=True)
                     ):
                         continue
-                    if "context_length_exceeded" in msg or "minimum_output_tokens" in msg:
+                    if (
+                        "context_length_exceeded" in msg
+                        or "minimum_output_tokens" in msg
+                    ):
                         return None, [], {}, "context_length_exceeded", weight_version
                     raise RPentEpisodeError(
                         f"Rollout generate failed: {msg}", kind="model_transport"
@@ -589,11 +590,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
                 multimodal = (
                     build_turn_multimodal_inputs(rendered, len(response_ids))
-                    if (
-                        align_enabled
-                        and images
-                        and self.session_server_client is None
-                    )
+                    if (align_enabled and images and self.session_server_client is None)
                     else None
                 )
 
@@ -894,7 +891,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 )
                 if attempt == retries:
                     runner_cfg = self.cfg.get("runner", None)
-                    is_sync = True if runner_cfg is None else runner_cfg.get("synchronous", True)
+                    is_sync = (
+                        True
+                        if runner_cfg is None
+                        else runner_cfg.get("synchronous", True)
+                    )
                     if not is_sync:
                         self.log_warning(
                             f"Discarding async RPent group after {retries + 1} failed attempts "
@@ -1041,12 +1042,19 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         return self._compute_episode_metrics(
             successes=[r.extra_fields["success"] for r in task_results],
             envs=[r.extra_fields["environment"] for r in task_results],
-            retry_errors=[r.extra_fields.get("infra_retry_errors", []) for r in task_results],
-            turns=[r.extra_fields.get("turns", len(r.single_turn_outputs)) for r in task_results],
+            retry_errors=[
+                r.extra_fields.get("infra_retry_errors", []) for r in task_results
+            ],
+            turns=[
+                r.extra_fields.get("turns", len(r.single_turn_outputs))
+                for r in task_results
+            ],
             chains=[r.extra_fields.get("chains", 1) for r in task_results],
             elapsed_s=[r.extra_fields.get("elapsed_s", 0.0) for r in task_results],
             generate_s=[r.extra_fields.get("generate_s", 0.0) for r in task_results],
-            sim_execute_s=[r.extra_fields.get("sim_execute_s", 0.0) for r in task_results],
+            sim_execute_s=[
+                r.extra_fields.get("sim_execute_s", 0.0) for r in task_results
+            ],
             num_rows=sum(len(r.single_turn_outputs) for r in task_results),
         )
 

@@ -1,6 +1,6 @@
 # Stage 3 (88-GPU): Sim2Real Annealing + Multimodal SessionServer + SGLangRouter + Decoupled NEXTN MTP
 # Inherits Stage-3 6-env Sim2Real placement, concurrency (78 inflight / 206 buffered), quotas, DifficultySampler,
-# and datasets from train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu, overlaying SessionServer, NEXTN MTP, and hysteresis.
+# and datasets from train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu, overlaying SessionServer and NEXTN MTP.
 defaults:
   - train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu
   - _self_

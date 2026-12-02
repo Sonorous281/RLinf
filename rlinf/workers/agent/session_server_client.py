@@ -156,23 +156,19 @@ class SessionServerClient:
         )
 
     async def create_session(
-        self,
-        group_id: int,
-        traj_index: int,
-        group_size: int,
-        task_name: str,
-        request_policy: Optional[dict[str, Any]] = None,
+        self, group_id: int, traj_index: int, group_size: int, task_name: str
     ) -> str:
         """Open the session of one trajectory; returns its session id."""
-        body: dict[str, Any] = {
-            "group_id": group_id,
-            "traj_index": traj_index,
-            "group_size": group_size,
-            "task_name": task_name,
-        }
-        if request_policy:
-            body["request_policy"] = request_policy
-        resp = await self._checked_post(group_id, "/sessions", body)
+        resp = await self._checked_post(
+            group_id,
+            "/sessions",
+            {
+                "group_id": group_id,
+                "traj_index": traj_index,
+                "group_size": group_size,
+                "task_name": task_name,
+            },
+        )
         return resp["session_id"]
 
     async def generate(

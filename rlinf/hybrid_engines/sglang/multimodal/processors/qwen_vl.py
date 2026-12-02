@@ -106,10 +106,11 @@ def _prepare_cached_mm_item(raw_item):
         try:
             from sglang.srt.environ import envs
 
-            if not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-                set_pad_fn()
-        except Exception:
-            pass
+            skip_hash = bool(envs.SGLANG_MM_SKIP_COMPUTE_HASH.get())
+        except ImportError:
+            skip_hash = False
+        if not skip_hash:
+            set_pad_fn()
     return cached_item
 
 
@@ -168,7 +169,9 @@ else:
                 self._aligned_item_lock = lock
                 self._aligned_item_cache: OrderedDict[bytes, object] = OrderedDict()
                 self._aligned_template_output = None
-                self._aligned_item_cache_max_items = _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+                self._aligned_item_cache_max_items = (
+                    _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+                )
             return (
                 lock,
                 self._aligned_item_cache,
@@ -235,6 +238,7 @@ else:
             lock, item_cache, max_items = self._ensure_item_cache()
             can_cache_all = (
                 bool(image_data)
+                and not kwargs
                 and max_items > 0
                 and all(isinstance(im, (bytes, str)) for im in image_data)
             )
@@ -321,9 +325,7 @@ else:
             if template is None:
                 assert miss_native is not None
                 template = _build_template_output(miss_native)
-            native = _replace_fields(
-                template, mm_items=[resolved[key] for key in keys]
-            )
+            native = _replace_fields(template, mm_items=[resolved[key] for key in keys])
             return self._place_images(input_text, validated, native)
 
         def _place_images(self, ids, spans, native):

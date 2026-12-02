@@ -142,7 +142,6 @@ tools:
     max_episode_steps: 10000
     episodes_per_worker: null
     output_dir: ${runner.logger.log_path}/episodes
-    store_images_on_disk: true
     record_artifacts: false
     sleep_sim_pools_during_training: false
     remote_toolkit_endpoint: null
@@ -199,7 +198,6 @@ rollout:
     PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     CUDA_HOME: /usr/local/cuda
     LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64
-    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal
     SGLANG_MM_BUFFER_SIZE_MB: "0"
     PYTORCH_ALLOC_CONF: expandable_segments:False
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
@@ -230,7 +228,6 @@ actor:
   spec_name: decoder_gpt
   enable_dp_load_balance: true
   pack_traj: false
-  response_only_logits: true
   seed: 1234
   offload_optimizer: true
   offload_weight: true
@@ -311,12 +308,6 @@ actor:
     ckpt_convertor:
       model: Qwen3.5-4B
       hf_model_path: ${rollout.model.model_path}
-  multimodal:
-    prefetch_batches: 2
-    prefetch_bytes: 4294967296
-    cleanup_after_step: true
-  expect_multi_modal_inputs: true
-  trim_right_padding: true
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/RLinf:${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/RPent:${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/envs/rl-overlay:/opt/venv/reason/Megatron-LM
     PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

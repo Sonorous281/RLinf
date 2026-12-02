@@ -91,58 +91,6 @@ class ParsedMessage:
     tool_call_parse_failed: bool = False
 
 
-_POLICY_FIELDS = frozenset({"ignore_sampling_params", "tool_choice_override"})
-
-
-def normalize_request_policy(
-    policy: Any,
-) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    """Validate and normalize a session's declarative request policy."""
-    if policy is None:
-        return {}, None
-    if not isinstance(policy, dict):
-        return None, f"request_policy must be an object, got {policy!r}"
-    unsupported = sorted(set(policy) - _POLICY_FIELDS)
-    if unsupported:
-        return None, f"unsupported request_policy fields {unsupported!r}"
-    ignore_sampling = policy.get("ignore_sampling_params", False)
-    if not isinstance(ignore_sampling, bool):
-        return (
-            None,
-            "request_policy.ignore_sampling_params must be a bool, "
-            f"got {ignore_sampling!r}",
-        )
-    tool_choice_override = policy.get("tool_choice_override")
-    if tool_choice_override not in (None, "auto", "none"):
-        return (
-            None,
-            "request_policy.tool_choice_override must be 'auto', 'none', or null, "
-            f"got {tool_choice_override!r}",
-        )
-    if not ignore_sampling and tool_choice_override is None:
-        return {}, None
-    return {
-        "ignore_sampling_params": ignore_sampling,
-        "tool_choice_override": tool_choice_override,
-    }, None
-
-
-def apply_request_policy(body: dict, policy: dict[str, Any]) -> dict:
-    """Adapt an OpenAI chat completion request body per the session's policy."""
-    if not policy:
-        return body
-    adapted = dict(body)
-    if policy.get("ignore_sampling_params"):
-        for field in ("temperature", "top_p", "top_k"):
-            adapted.pop(field, None)
-    override = policy.get("tool_choice_override")
-    if override == "none":
-        adapted["tool_choice"] = "none"
-    elif override == "auto" and adapted.get("tool_choice") not in (None, "none"):
-        adapted["tool_choice"] = "auto"
-    return adapted
-
-
 class ChatCompletions:
     """The OpenAI format of one model family: messages to tokens and back.
 

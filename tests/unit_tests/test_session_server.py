@@ -2887,93 +2887,6 @@ async def _append_async(target, value):
     target.append(value)
 
 
-def test_session_server_request_policy_validation_and_application():
-    from unittest.mock import Mock
-
-    from rlinf.workers.rollout.session_server.chat_completions import (
-        apply_request_policy,
-        normalize_request_policy,
-    )
-
-    assert normalize_request_policy(None) == ({}, None)
-    assert normalize_request_policy(
-        {"ignore_sampling_params": False, "tool_choice_override": None}
-    ) == ({}, None)
-    policy, err = normalize_request_policy(
-        {"ignore_sampling_params": True, "tool_choice_override": "auto"}
-    )
-    assert err is None
-    assert policy == {
-        "ignore_sampling_params": True,
-        "tool_choice_override": "auto",
-    }
-
-    assert normalize_request_policy("bad")[1] is not None
-    assert normalize_request_policy({"unknown": 1})[1] is not None
-    assert normalize_request_policy({"ignore_sampling_params": 1})[1] is not None
-    assert normalize_request_policy({"tool_choice_override": "required"})[1] is not None
-
-    body = {
-        "tool_choice": "required",
-        "temperature": 0.2,
-        "top_k": 20,
-        "top_p": 0.9,
-        "tools": [{"type": "function"}],
-    }
-    adapted = apply_request_policy(body, policy)
-    assert adapted == {"tool_choice": "auto", "tools": body["tools"]}
-    assert body["tool_choice"] == "required"
-    assert (
-        apply_request_policy(
-            {"tool_choice": "none"},
-            {"ignore_sampling_params": False, "tool_choice_override": "auto"},
-        )["tool_choice"]
-        == "none"
-    )
-    assert (
-        apply_request_policy(
-            {"tool_choice": "auto"},
-            {"ignore_sampling_params": False, "tool_choice_override": "none"},
-        )["tool_choice"]
-        == "none"
-    )
-
-    worker = SessionServerWorker.__new__(SessionServerWorker)
-    worker._expected_group_size = 2
-    worker._groups = {}
-    worker._sessions = {}
-    worker._payload_writer = Mock(num_shards=1)
-    worker._next_payload_shard = 0
-
-    bad_resp = asyncio.run(
-        worker._create_session(
-            {
-                "group_id": 1,
-                "traj_index": 0,
-                "group_size": 2,
-                "task_name": "agent",
-                "request_policy": {"tool_choice_override": "required"},
-            }
-        )
-    )
-    assert bad_resp.status_code == 400
-
-    ok_resp = asyncio.run(
-        worker._create_session(
-            {
-                "group_id": 1,
-                "traj_index": 0,
-                "group_size": 2,
-                "task_name": "agent",
-                "request_policy": policy,
-            }
-        )
-    )
-    assert ok_resp.status_code == 200
-    sid = json.loads(ok_resp.body)["session_id"]
-    assert worker._sessions[sid].request_policy == policy
-
-
 def test_session_server_aligned_multimodal_chat_and_generate(monkeypatch):
     import base64
     import io
@@ -3677,7 +3590,9 @@ def test_session_server_abandon_turns_and_rewritten_turns_e2e(env):
 
     # Attempt 1 samples 1 turn then fails mid-episode -> abandon_turns.
     assert generate(env, sid, [10, 11, 12]).status_code == 200
-    abandon_resp = requests.post(f"{env.base_url}/sessions/{sid}/abandon_turns", timeout=10)
+    abandon_resp = requests.post(
+        f"{env.base_url}/sessions/{sid}/abandon_turns", timeout=10
+    )
     assert abandon_resp.status_code == 200
     assert abandon_resp.json() == {"abandoned": 1}
 
@@ -3750,7 +3665,9 @@ def test_agent_loop_session_retry_abandons_and_marks_chain_rewrite():
         assert binding.active_turn_indices() == []
 
         binding.record_turn([10, 11], [12, 13], None)  # server turn 1
-        binding.record_turn([10, 11, 99], [14, 15], None)  # server turn 2 (rewritten chain)
+        binding.record_turn(
+            [10, 11, 99], [14, 15], None
+        )  # server turn 2 (rewritten chain)
 
         async def _fake_run_one_query(_ids, answer=None):
             del answer
@@ -3848,7 +3765,9 @@ def test_session_server_version_bounds_and_record_token_weight_versions_flag():
             }
 
         worker._forward_generate = fake_forward
-        session = _SessionState(session_id="s-ver", group_id=1, traj_index=0, entry="raw")
+        session = _SessionState(
+            session_id="s-ver", group_id=1, traj_index=0, entry="raw"
+        )
         worker._sessions = {"s-ver": session}
         res, err = asyncio.run(worker._generate_core(session, [1, 2, 3], None, None))
         assert err is None
@@ -4005,8 +3924,9 @@ def test_collocated_router_registration_before_offload(monkeypatch):
         w._build_server_args = lambda: {}
         w.offload_engine = AsyncMock()
         fake_backend = SimpleNamespace(initialize=AsyncMock())
-        monkeypatch.setattr(sglang_worker_mod, "make_backend", lambda *a, **k: fake_backend)
+        monkeypatch.setattr(
+            sglang_worker_mod, "make_backend", lambda *a, **k: fake_backend
+        )
 
         asyncio.run(w.init_worker())
         assert w.offload_engine.await_count == (1 if expect_offload else 0)
-

@@ -52,8 +52,6 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
-    apply_request_policy,
-    normalize_request_policy,
 )
 from rlinf.workers.rollout.session_server.multimodal import (
     MultimodalSessionContext,
@@ -117,7 +115,6 @@ class _SessionState:
     # The chat entry's server-side conversation.
     chat: Optional[ChatConversation] = None
     image_history: Optional[dict] = None
-    request_policy: dict[str, Any] = field(default_factory=dict)
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
@@ -570,11 +567,6 @@ class SessionServerWorker(Worker):
         task_name = body.get("task_name")
         if not isinstance(task_name, str) or not task_name:
             return self._error(400, "task_name must be a non-empty string")
-        request_policy, policy_error = normalize_request_policy(
-            body.get("request_policy")
-        )
-        if policy_error is not None:
-            return self._error(400, policy_error)
 
         if group_size != self._expected_group_size:
             return self._error(
@@ -621,7 +613,6 @@ class SessionServerWorker(Worker):
             session_id=None,
             group_id=group_id,
             traj_index=traj_index,
-            request_policy=request_policy,
         )
         session_id = uuid.uuid4().hex[:12]
         session.session_id = session_id
@@ -831,7 +822,9 @@ class SessionServerWorker(Worker):
                     "verify_assembly=True does not support multimodal requests",
                 )
             try:
-                image_info = self._multimodal_ctx.prepare_generate_turn(forwarded)
+                image_info = await asyncio.to_thread(
+                    self._multimodal_ctx.prepare_generate_turn, forwarded
+                )
             except ValueError as exc:
                 return None, (400, str(exc))
 
@@ -1074,8 +1067,6 @@ class SessionServerWorker(Worker):
                 "(agentloop.agentic_tokenizer); the chat entry needs one",
                 "no_agentic_tokenizer",
             )
-        if session.request_policy:
-            body = apply_request_policy(body, session.request_policy)
         reason = self._chat_entry.check_request(
             body, self._merged_sampling_params(None)
         )
@@ -1411,9 +1402,12 @@ class SessionServerWorker(Worker):
             return self._error(400, "masked_turns must be a list of int turn indexes")
         raw_rewritten = body.get("rewritten_turns") or []
         if not isinstance(raw_rewritten, list) or any(
-            isinstance(item, bool) or not isinstance(item, int) for item in raw_rewritten
+            isinstance(item, bool) or not isinstance(item, int)
+            for item in raw_rewritten
         ):
-            return self._error(400, "rewritten_turns must be a list of int turn indexes")
+            return self._error(
+                400, "rewritten_turns must be a list of int turn indexes"
+            )
         verify_result = body.get("verify_result")
         if verify_result is not None:
             if not isinstance(verify_result, dict) or not isinstance(
