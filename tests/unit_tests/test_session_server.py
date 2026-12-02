@@ -1158,6 +1158,15 @@ class TestTurnClassification:
         assert continues == [False, True, False]
         assert counts.rewritten == 1
 
+    def test_third_turn_declared_rewritten_allows_generate_compaction(self):
+        """Generate callers declaring rewritten_turns survive reasoning stripping."""
+        turns = self._turns(list(range(300, 305)) + list(range(400, 403)))
+        continues, counts = classify_turns(
+            turns, [5, 10, 2], set(), None, 0, 0, rewritten_turns={2}
+        )
+        assert continues == [False, True, False]
+        assert counts.rewritten == 1
+
 
 class TestRewriteMetric:
     """prefix_rewritten counts the turns that are recorded."""
@@ -3655,3 +3664,209 @@ def test_session_server_colocated_timeout_and_reward_none_validation(monkeypatch
     )
     with pytest.raises(ValueError, match=">= 1800"):
         validate_session_server_cfg(short_timeout)
+
+
+def test_session_server_abandon_turns_and_rewritten_turns_e2e(env):
+    """Abandoning failed-attempt turns and declaring chain rewrites assemble cleanly."""
+    from rlinf.workers.rollout.session_server.assembly import fold_continuous_turns
+
+    request = next_request(env)
+    group_id = request.group_ids[0]
+    sid = create_session(env, group_id, 0)
+    sid_other = create_session(env, group_id, 1)
+
+    # Attempt 1 samples 1 turn then fails mid-episode -> abandon_turns.
+    assert generate(env, sid, [10, 11, 12]).status_code == 200
+    abandon_resp = requests.post(f"{env.base_url}/sessions/{sid}/abandon_turns", timeout=10)
+    assert abandon_resp.status_code == 200
+    assert abandon_resp.json() == {"abandoned": 1}
+
+    # Attempt 2 samples 2 turns where turn 2 rewrites inside turn 1's output (e.g. thinking cleared).
+    first_input = [20, 21, 22]
+    first_output = generate(env, sid, first_input).json()["output_ids"]
+    second_input = first_input + first_output[:3] + [999]
+    second_output = generate(env, sid, second_input).json()["output_ids"]
+
+    close_resp = requests.post(
+        f"{env.base_url}/sessions/{sid}/close",
+        json={
+            "kept_lens": {"1": len(first_output), "2": len(second_output)},
+            "is_end": {"1": False, "2": True},
+            "rewritten_turns": [2],
+        },
+        timeout=10,
+    )
+    assert close_resp.status_code == 200
+    assert reward(env, sid, 1.0).json()["group_complete"] is False
+
+    # Complete trajectory 1 with distinct reward so reject_equal_reward admits the group.
+    other_in = [30, 31, 32]
+    other_out = generate(env, sid_other, other_in).json()["output_ids"]
+    assert close(env, sid_other, kept_lens={"0": len(other_out)}).status_code == 200
+    assert reward(env, sid_other, 0.0).json()["group_complete"] is True
+
+    payload = payload_group_item(env, group_id, timeout_s=5.0)
+    assert payload is not None
+    result = fold_continuous_turns(assemble_group_payload(payload, False))
+    assert result.num_sequence == 3
+    assert result.input_ids == [
+        first_input + first_output,
+        second_input + second_output,
+        other_in + other_out,
+    ]
+    assert result.rewards == [1.0, 1.0, 0.0]
+
+
+def test_agent_loop_session_retry_abandons_and_marks_chain_rewrite():
+    """Verify MultiAgentLoopWorker maps kept_lens, masked_turns, rewritten_turns across retries."""
+    import asyncio
+    import contextvars
+    from typing import Any
+
+    from rlinf.workers.agent.agent_loop import (
+        AgentLoopOutput,
+        MultiAgentLoopOutput,
+        MultiAgentLoopWorker,
+    )
+    from rlinf.workers.agent.session_server_client import SessionBinding
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeClient:
+        async def abandon_turns(self, group_id, session_id):
+            calls.append(("abandon", (group_id, session_id)))
+
+    worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
+    worker.session_server_client = _FakeClient()
+    binding = SessionBinding(group_id=7, traj_index=0, session_id="sid-7")
+    binding.record_turn([1, 2], [3, 4], None)  # server turn 0 (to abandon)
+    token = contextvars.ContextVar("dummy").set(None)
+    del token
+    worker._session_binding = contextvars.ContextVar("b", default=None)
+    b_tok = worker._session_binding.set(binding)
+    try:
+        asyncio.run(worker.roll_back_session_turns())
+        assert calls == [("abandon", (7, "sid-7"))]
+        assert binding.active_turn_indices() == []
+
+        binding.record_turn([10, 11], [12, 13], None)  # server turn 1
+        binding.record_turn([10, 11, 99], [14, 15], None)  # server turn 2 (rewritten chain)
+
+        async def _fake_run_one_query(_ids, answer=None):
+            del answer
+            return MultiAgentLoopOutput(
+                single_turn_outputs=[
+                    AgentLoopOutput(
+                        prompt_ids=[10, 11],
+                        response_ids=[12, 13],
+                        response_mask=[1, 1],
+                        is_end=False,
+                        reward_score=1.0,
+                        extra_fields={"chain_id": 1},
+                    ),
+                    AgentLoopOutput(
+                        prompt_ids=[10, 11, 99],
+                        response_ids=[14, 15],
+                        response_mask=[0, 0],
+                        is_end=True,
+                        reward_score=1.0,
+                        extra_fields={"chain_id": 2},
+                    ),
+                ]
+            )
+
+        worker.run_one_query = _fake_run_one_query
+        output, close_fields, rew = asyncio.run(
+            worker.run_session_trajectory(binding, [10, 11], "{}")
+        )
+        assert len(output.single_turn_outputs) == 2
+        assert rew == 1.0
+        assert close_fields["kept_lens"] == {1: 2, 2: 2}
+        assert close_fields["is_end"] == {1: False, 2: True}
+        assert close_fields["masked_turns"] == [2]
+        assert close_fields["rewritten_turns"] == [2]
+    finally:
+        worker._session_binding.reset(b_tok)
+
+
+def test_session_server_version_bounds_and_record_token_weight_versions_flag():
+    """_generate_core must return version_start/version_end and honor record_token_weight_versions."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.workers.rollout.session_server.server_worker import (
+        SessionServerWorker,
+        _GroupState,
+        _SessionState,
+    )
+
+    def _run_case(record_token_weight_versions: bool):
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = OmegaConf.create(
+            {
+                "rollout": {
+                    "record_token_weight_versions": record_token_weight_versions,
+                    "sglang": {},
+                },
+                "runner": {"seq_length": 4096},
+                "session_server": {"minimum_output_tokens": 16},
+                "algorithm": {"loss_scales": ["agent_level"]},
+            }
+        )
+        worker._max_seq_length = 4096
+        worker._minimum_output_tokens = 16
+        worker._multimodal_ctx = None
+        worker._return_logprob = True
+        worker._verify_assembly = False
+        worker._routing_granularity = "group"
+        worker._loaded_versions = [2]
+        worker._metrics = {
+            "session_server/prefix_rewritten": 0,
+            "session_server/prefix_continuous": 0,
+        }
+        worker._sampling_params = {"max_new_tokens": 64}
+        worker._groups = {1: _GroupState(group_id=1, task_name="rpent", group_size=1)}
+        worker._reported_sessions = {}
+        emitted_parts = []
+        worker._emit_part = AsyncMock(
+            side_effect=lambda sess, part: emitted_parts.append(part)
+        )
+        worker._maybe_finalize = AsyncMock(return_value=False)
+
+        async def fake_forward(body, routing_key, task_name):
+            del body, routing_key, task_name
+            return {
+                "output_ids": [10, 11, 104],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "rollout_weight_versions": [2, 3, 3],
+                    "output_token_logprobs": [[-0.1, 10], [-0.2, 11], [-0.3, 104]],
+                    "weight_version": 3,
+                },
+            }
+
+        worker._forward_generate = fake_forward
+        session = _SessionState(session_id="s-ver", group_id=1, traj_index=0, entry="raw")
+        worker._sessions = {"s-ver": session}
+        res, err = asyncio.run(worker._generate_core(session, [1, 2, 3], None, None))
+        assert err is None
+        return res, emitted_parts[-1]
+
+    res_true, part_true = _run_case(True)
+    assert res_true["version_start"] == 2
+    assert res_true["version_end"] == 3
+    assert part_true.version_start == 2
+    assert part_true.weight_version == 3
+    assert part_true.token_weight_versions == [2, 3, 3]
+    assert "meta_info" not in res_true
+
+    res_false, part_false = _run_case(False)
+    assert res_false["version_start"] == 2
+    assert res_false["version_end"] == 3
+    assert part_false.version_start == 2
+    assert part_false.weight_version == 3
+    assert part_false.token_weight_versions is None
+    assert "meta_info" not in res_false
+

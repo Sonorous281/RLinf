@@ -44,8 +44,8 @@ env:
 
 ningxia_libero_pool:
   libero:
-    endpoint: ${oc.env:LIBERO_POOL_URL,http://127.0.0.1:29561}
-    train_data_paths: ${oc.env:LIBERO_TRAIN_DATA,/path/to/libero/train.jsonl}
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
     rollout_episodes: 16
     sampling_episodes: 24
 
@@ -61,13 +61,13 @@ agentloop:
   mask_truncated_turn: true
   merge_prefix_turns: false
   history_compaction:
-    strategy: dynamic
     keep_messages: 6
     keep_recent_images: 2
     keep_recent_thinking: 2
     context_window: 32768
-    max_fraction: 0.85
-    target_fraction: 0.70
+    max_tokens: null
+    max_fraction: 0.80
+    target_fraction: 0.65
     token_budget_trim: true
 
 rollout:
@@ -79,7 +79,7 @@ rollout:
   return_logprobs: true
   validate_weight_first_sync: true
   model:
-    model_path: ${oc.env:RPENT_MODEL_PATH,/mnt/public/xzxuan/models/rpent-libero-robotwin-sft-4b-checkpoint-216}
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.5-4B}
   sglang:
     backend_type: server
     align_multimodal_inputs: true

@@ -75,6 +75,12 @@ class SessionBinding:
     session_id: str
     # One record per generate call, in turn order.
     turns: list[dict[str, Any]] = field(default_factory=list)
+    # Server turn indexes invalidated before an episode-level retry.
+    abandoned_turns: set[int] = field(default_factory=set)
+
+    def active_turn_indices(self) -> list[int]:
+        """Return server-side turn indexes excluding abandoned retry attempts."""
+        return [i for i in range(len(self.turns)) if i not in self.abandoned_turns]
 
     def record_turn(
         self,
@@ -207,6 +213,15 @@ class SessionServerClient:
         resp.setdefault("logprobs", None)
         return resp
 
+    async def abandon_turns(self, group_id: int, session_id: str) -> None:
+        """Mark all turns recorded so far on this session as non-training before retry."""
+        await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/abandon_turns",
+            {},
+            retry_connect_errors=True,
+        )
+
     async def close(
         self,
         group_id: int,
@@ -217,6 +232,7 @@ class SessionServerClient:
         *,
         is_end: Optional[dict[int, bool]] = None,
         masked_turns: Optional[list[int]] = None,
+        rewritten_turns: Optional[list[int]] = None,
     ) -> None:
         """Declare the trajectory's verdict; it produces no more tokens."""
         body: dict[str, Any] = {"kept_lens": kept_lens}
@@ -224,6 +240,8 @@ class SessionServerClient:
             body["is_end"] = is_end
         if masked_turns:
             body["masked_turns"] = list(masked_turns)
+        if rewritten_turns:
+            body["rewritten_turns"] = list(rewritten_turns)
         if extra_fields_train:
             body["verdict"] = {"extra_fields_train": extra_fields_train}
         if verify_result is not None:

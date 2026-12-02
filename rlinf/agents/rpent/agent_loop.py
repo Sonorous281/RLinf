@@ -322,7 +322,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 budget = self._output_budget(len(prompt_ids))
                 if budget < max_new:
                     if overflow_attempt == 0 and conv.maybe_compact(
-                        current_tokens=seq_limit, force=True
+                        current_tokens=len(prompt_ids),
+                        max_allowed_tokens=max(1, seq_limit - max_new),
+                        force=True,
                     ):
                         continue
                     return None, [], {}, "context_length_exceeded", weight_version
@@ -347,7 +349,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if (
                         ("context_length_exceeded" in msg or "minimum_output_tokens" in msg)
                         and overflow_attempt == 0
-                        and conv.maybe_compact(current_tokens=seq_limit, force=True)
+                        and conv.maybe_compact(
+                            current_tokens=len(prompt_ids),
+                            max_allowed_tokens=max(1, seq_limit - max_new),
+                            force=True,
+                        )
                     ):
                         continue
                     if "context_length_exceeded" in msg or "minimum_output_tokens" in msg:
@@ -372,7 +378,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if (
                         align_enabled
                         and images
-                        and getattr(self, "session_server_client", None) is None
+                        and self.session_server_client is None
                     )
                     else None
                 )
@@ -632,7 +638,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         output_turns = (
             merge_prefix_turns(turns, max_seq_length=max_seq_len)
             if (
-                getattr(self, "session_server_client", None) is None
+                self.session_server_client is None
                 and self.cfg.agentloop.get("merge_prefix_turns", True)
             )
             else turns
@@ -687,6 +693,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"kind={exc.kind}); propagating error: {exc!r}"
                         )
                     raise
+                await self.roll_back_session_turns()
                 delay = (
                     min(base_backoff * (2**attempt), 30.0) * random.uniform(0.8, 1.2)
                     if base_backoff > 0.0
@@ -748,7 +755,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         idx_to_sub_traj = [
             0 for result in task_results for _ in result.single_turn_outputs
         ]
-        if getattr(self, "session_server_client", None) is not None:
+        if self.session_server_client is not None:
             return None, None, None, {"idx_to_sub_traj": idx_to_sub_traj}
         turn, traj, _group, train = super().gen_extra_fields(task_results, answer)
         if turn and "rollout_weight_versions" in turn:

@@ -10,7 +10,7 @@ cluster:
   component_placement:
     actor: 0-7
     rollout: 0-7
-    agentloop: 0-7
+    agentloop: 0-3
 
 runner:
   synchronous: false
@@ -44,8 +44,8 @@ env:
 
 ningxia_libero_pool:
   libero:
-    endpoint: ${oc.env:LIBERO_POOL_URL,http://127.0.0.1:29561}
-    train_data_paths: ${oc.env:LIBERO_TRAIN_DATA,/path/to/libero/train.jsonl}
+    endpoint: http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
     rollout_episodes: 8
     sampling_episodes: 16
 
@@ -61,13 +61,13 @@ agentloop:
   mask_truncated_turn: true
   merge_prefix_turns: false
   history_compaction:
-    strategy: dynamic
     keep_messages: 6
     keep_recent_images: 2
     keep_recent_thinking: 2
     context_window: 16384
-    max_fraction: 0.85
-    target_fraction: 0.70
+    max_tokens: null
+    max_fraction: 0.72
+    target_fraction: 0.58
     token_budget_trim: true
 
 tools:
@@ -80,17 +80,9 @@ rollout:
   max_running_requests: 12
   cuda_graph_max_bs: 12
   pause_mode: retract
-  enforce_eager: false
-  return_logprobs: true
-  validate_weight_first_sync: false
-  sync_mtp: false
   model:
-    model_path: ${oc.env:RPENT_MODEL_PATH,/mnt/public/daibo/models/Qwen3.8-27B}
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
   sglang:
-    backend_type: server
-    align_multimodal_inputs: true
-    enable_weights_cpu_backup: true
-    attention_backend: triton
     mamba_scheduler_strategy: extra_buffer
     context_length: 16384
     torch_compile_max_bs: 12

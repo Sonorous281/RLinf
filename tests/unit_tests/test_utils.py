@@ -2025,11 +2025,7 @@ def _source_weights_process(rank, redistribute, init_file):
         restore_source_dp_normalization(
             batch, {"folding_scale": ["group_level"]}, dist.group.WORLD, "cpu"
         )
-        expected = (
-            ([1.0, 1.0, 1.0 / 3] if rank == 0 else [3.0])
-            if redistribute
-            else [1.0] * len(sources)
-        )
+        expected = [2.0 / 3.0] * 3 if rank == 0 else [2.0]
         for row, value in zip(batch["advantages"], expected, strict=True):
             torch.testing.assert_close(row, torch.full_like(row, value))
     finally:
@@ -2041,6 +2037,45 @@ def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistri
     mp.spawn(
         _source_weights_process,
         args=(redistribute, str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _empty_source_weights_process(rank, init_file):
+    import torch
+
+    from rlinf.algorithms.loss_scales import restore_source_dp_normalization
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        sources = [0, 0] if rank == 0 else []
+        batch = {
+            "extra:source_dp": torch.tensor(sources, dtype=torch.long),
+            "advantages": [torch.ones(2) for _ in sources],
+        }
+        restore_source_dp_normalization(
+            batch, {"folding_scale": ["group_level"]}, dist.group.WORLD, "cpu"
+        )
+        if rank == 0:
+            for row in batch["advantages"]:
+                torch.testing.assert_close(row, torch.full_like(row, 0.5))
+        else:
+            assert batch["advantages"] == []
+    finally:
+        dist.destroy_process_group()
+
+
+def test_source_dp_loss_weights_allow_empty_dp_rank(tmp_path):
+    mp.spawn(
+        _empty_source_weights_process,
+        args=(str(tmp_path / "empty-source-dp"),),
         nprocs=2,
         join=True,
     )
@@ -2962,7 +2997,11 @@ def test_validate_multimodal_learner_cfg():
             {"agentloop.is_dynamic_rollout_batch": False},
             "is_dynamic_rollout_batch=True",
         ),
-        ({"session_server.enable": True}, "session_server.enable=True"),
+        ({"session_server.enable": True, "session_server.verify_assembly": False}, None),
+        (
+            {"session_server.enable": True, "session_server.verify_assembly": True},
+            "session_server.verify_assembly=True",
+        ),
         ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
         (
             {
@@ -3243,3 +3282,32 @@ class TestSGLangServerArgsConfig:
         validate_megatron_cfg(actor)
         result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
         assert result.sglang.disable_radix_cache is False
+
+
+def test_turn_scale_skips_zero_division_when_all_turns_masked():
+    """turn_scale must skip normalization when all turns in a trajectory are masked."""
+    import torch
+
+    from rlinf.algorithms.loss_scales import turn_scale
+
+    batch = {
+        "idx_to_traj": [0, 0, 1],
+        "extra:idx_to_sub_traj": torch.tensor([0, 0, 0], dtype=torch.long),
+        "response_mask": [
+            torch.tensor([0, 0], dtype=torch.bool),
+            torch.tensor([0, 0], dtype=torch.bool),
+            torch.tensor([1, 1], dtype=torch.bool),
+        ],
+        "loss_scales": [
+            torch.tensor([1.0, 1.0]),
+            torch.tensor([1.0, 1.0]),
+            torch.tensor([1.0, 1.0]),
+        ],
+    }
+    ctx = {"folding_scale": ["group_level", "agent_level"]}
+    out = turn_scale(ctx, batch)
+    assert ctx["folding_scale"] == ["group_level", "agent_level", "turn_level"]
+    torch.testing.assert_close(out["loss_scales"][0], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(out["loss_scales"][1], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(out["loss_scales"][2], torch.tensor([1.0, 1.0]))
+

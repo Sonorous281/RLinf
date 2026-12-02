@@ -63,29 +63,38 @@ class DifficultySamplerConfig:
 
 
 def _extract_subtask_name(row: Any, fallback_idx: int) -> str:
-    """Extract canonical subtask key (task_name or suite:task) from a dataset item."""
+    """Extract canonical subtask key (task_name or suite:task) from a dict or DatasetItem."""
     if isinstance(row, dict):
         answer = row.get("answer")
-        if isinstance(answer, list) and answer:
-            answer = answer[0]
-        if isinstance(answer, str):
-            try:
-                parsed = json.loads(answer)
-                if isinstance(parsed, dict):
-                    if parsed.get("task_name"):
-                        return str(parsed["task_name"])
-                    if parsed.get("suite") is not None and parsed.get("task") is not None:
-                        return f"{parsed['suite']}:t{parsed['task']}"
-            except Exception:
-                pass
-        elif isinstance(answer, dict):
-            if answer.get("task_name"):
-                return str(answer["task_name"])
-            if answer.get("suite") is not None and answer.get("task") is not None:
-                return f"{answer['suite']}:t{answer['task']}"
         qid = row.get("query_id")
-        if isinstance(qid, str) and qid:
-            return qid.rsplit("-", 1)[0]
+        meta = row.get("meta")
+    else:
+        answer = getattr(row, "answer", None)
+        qid = getattr(row, "query_id", None)
+        meta = getattr(row, "meta", None)
+
+    if isinstance(answer, list) and answer:
+        answer = answer[0]
+    if isinstance(answer, str):
+        try:
+            parsed = json.loads(answer)
+            if isinstance(parsed, dict):
+                if parsed.get("task_name"):
+                    return str(parsed["task_name"])
+                if parsed.get("suite") is not None and parsed.get("task") is not None:
+                    return f"{parsed['suite']}:t{parsed['task']}"
+        except Exception:
+            pass
+    elif isinstance(answer, dict):
+        if answer.get("task_name"):
+            return str(answer["task_name"])
+        if answer.get("suite") is not None and answer.get("task") is not None:
+            return f"{answer['suite']}:t{answer['task']}"
+
+    if not qid and isinstance(meta, dict):
+        qid = meta.get("query_id")
+    if isinstance(qid, str) and qid:
+        return qid.rsplit("-", 1)[0]
     return f"sample_{fallback_idx}"
 
 

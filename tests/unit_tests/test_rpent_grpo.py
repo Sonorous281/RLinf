@@ -1670,6 +1670,7 @@ def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
         )
         warnings: list[str] = []
         worker.log_warning = warnings.append
+        worker.session_server_client = None
 
         async def _always_fail(_task):
             raise RPentEpisodeError("HTTP 500 AttributeError: no bowl", kind="env_setup")
@@ -2448,6 +2449,7 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
 
     import rlinf.config as rlinf_cfg
     from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.agents.rpent.history import CompactionConfig
     from rlinf.agents.rpent.simulators import mixed_simulators
     from rlinf.utils.placement import PlacementMode
     from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
@@ -2505,6 +2507,8 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
         ("train_qwen3.5_4b_rpent_async_session_ningxia", 2, 2),
         ("train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu", 2, 2),
         ("train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu", 8, 16),
+        ("train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu", 8, 16),
+        ("train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu", 8, 16),
     ):
         monkeypatch.setattr(
             rlinf_cfg,
@@ -2525,5 +2529,125 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
         validated = rlinf_cfg.validate_cfg(cfg)
         assert validated.session_server.enable is True
         assert validated.session_server.fold_continuous_turns is True
+        assert validated.agentloop.history_compaction.max_tokens is None
+        comp = CompactionConfig.from_cfg(
+            OmegaConf.to_container(validated.agentloop.history_compaction, resolve=True)
+        )
+        assert comp.token_trigger <= (
+            validated.runner.seq_length - validated.algorithm.sampling_params.max_new_tokens
+        )
+        assert comp.token_target < comp.token_trigger
         sims = mixed_simulators(validated)
         assert sims, f"Expected non-empty simulators for {cfg_name}"
+
+
+def test_rpent_run_one_query_rolls_back_session_turns_on_retry():
+    """Episode infra retry on SessionServer must abandon prior partial turns first."""
+    import asyncio
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker, RPentEpisodeError
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {"agentloop": {"max_infra_retries": 1, "infra_retry_backoff_s": 0.0}}
+    )
+    events: list[str] = []
+
+    async def _roll_back():
+        events.append("abandon")
+
+    attempts = {"n": 0}
+
+    async def _fake_episode(_task):
+        attempts["n"] += 1
+        events.append(f"attempt_{attempts['n']}")
+        if attempts["n"] == 1:
+            raise RPentEpisodeError("sim crashed on turn 2", kind="tool_transport")
+        return MultiAgentLoopOutput(
+            single_turn_outputs=[
+                AgentLoopOutput(prompt_ids=[1], response_ids=[2], reward_score=1.0)
+            ]
+        )
+
+    worker.log_warning = lambda *_a, **_kw: None
+    worker.roll_back_session_turns = _roll_back
+    worker._run_episode = _fake_episode
+
+    res = asyncio.run(worker.run_one_query([1], ['{"environment": "libero"}']))
+    assert events == ["attempt_1", "abandon", "attempt_2"]
+    assert res.extra_fields["infra_retries"] == 1
+
+
+def test_qwen35_agentic_tokenizer_clears_thinking_on_user_turn():
+    """Qwen35AgenticTokenizer must probe thinking clearing without corrupting _ANCHOR_TURNS."""
+    from rlinf.agents.tokenization.agentic_tokenizer import Qwen35AgenticTokenizer
+
+    class _FakeQwen35Tokenizer:
+        unk_token_id = 0
+        eos_token_id = 1
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            **kwargs,
+        ):
+            del tokenize, kwargs
+            # Qwen3.5 strips earlier assistant reasoning once a later user turn appears.
+            last_user = max(
+                (i for i, m in enumerate(messages) if m["role"] == "user"),
+                default=-1,
+            )
+            parts = []
+            for idx, msg in enumerate(messages):
+                role = msg["role"]
+                content = msg["content"]
+                reasoning = msg.get("reasoning_content", "")
+                if role == "assistant" and reasoning and idx > last_user:
+                    parts.append(
+                        f"<|im_start|>assistant\n<think>{reasoning}</think>{content}<|im_end|>\n"
+                    )
+                else:
+                    parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+
+        def __call__(self, text, add_special_tokens=False):
+            del add_special_tokens
+            return {"input_ids": [ord(c) for c in text]}
+
+        def convert_tokens_to_ids(self, token):
+            return {"<think>": 151667, "</think>": 151668}.get(token)
+
+    tok = Qwen35AgenticTokenizer(_FakeQwen35Tokenizer())
+    assert tok.clears_thinking_on_user_turn is True
+    assert tok.clears_thinking_for([{"role": "user", "content": "next"}]) is True
+    inc = tok.render_incremental_text([{"role": "user", "content": "next"}])
+    assert inc == "<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n"
+    assert isinstance(tok.render_incremental([{"role": "user", "content": "next"}]), list)
+
+
+def test_rpent_async_session_server_env_optional_on_struct_cfg():
+    """Accessing optional session_server on a struct-locked config must not crash."""
+    import importlib.util
+
+    train_path = (
+        Path(__file__).resolve().parents[2] / "examples/agent/rpent/train.py"
+    )
+    spec = importlib.util.spec_from_file_location("rpent_train_mod", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": True},
+            "agentloop": {"env_vars": {"FOO": "1"}},
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    assert mod._env_vars(cfg.get("session_server", None)) is None
+    assert mod._env_vars(OmegaConf.create({"env_vars": {"A": 1}})) == {"A": "1"}

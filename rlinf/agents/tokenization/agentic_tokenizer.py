@@ -326,6 +326,10 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
     _ANCHOR = "\x00rlinf-anchor\x00"
     _ANCHOR_TURNS = (
         {"role": "user", "content": "."},
+        {"role": "assistant", "content": _ANCHOR},
+    )
+    _THINKING_PROBE_TURNS = (
+        {"role": "user", "content": "."},
         {"role": "assistant", "reasoning_content": ".", "content": _ANCHOR},
     )
 
@@ -346,15 +350,21 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
         self._end_of_turn_ids = self.tokenizer(
             self._end_of_turn, add_special_tokens=False
         )["input_ids"]
-        # Probe actual template behavior instead of trusting preserve_thinking,
-        # which Qwen3.5's official chat_template.jinja ignores.
+        # Probe actual template behavior on a reasoning-bearing anchor turn instead
+        # of trusting preserve_thinking, which Qwen3.5's chat_template.jinja ignores.
+        probe_base = self.apply_chat_template(
+            list(self._THINKING_PROBE_TURNS), tokenize=False, add_generation_prompt=False
+        )
+        probe_end = probe_base.rindex(self._ANCHOR) + len(self._ANCHOR)
+        probe_anchor_end = probe_base[probe_end:]
+        self._thinking_probe_prefix = probe_base[:probe_end] + probe_anchor_end
         probe = self.apply_chat_template(
-            [*self._ANCHOR_TURNS, {"role": "user", "content": "."}],
+            [*self._THINKING_PROBE_TURNS, {"role": "user", "content": "."}],
             tokenize=False,
             add_generation_prompt=False,
         )
         self._clears_thinking_on_user_turn = not probe.startswith(
-            self._anchor_prefix + self._end_of_turn
+            self._thinking_probe_prefix
         )
 
     @property
@@ -365,11 +375,11 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
         if not super().clears_thinking_for(messages):
             return False
         rendered = self.apply_chat_template(
-            [*self._ANCHOR_TURNS, *messages],
+            [*self._THINKING_PROBE_TURNS, *messages],
             tokenize=False,
             add_generation_prompt=False,
         )
-        return not rendered.startswith(self._anchor_prefix + self._end_of_turn)
+        return not rendered.startswith(self._thinking_probe_prefix)
 
     def render_incremental_text(self, tool_messages: list[dict]) -> str:
         """Chat-template text the appended messages add after the anchor turn.

@@ -178,6 +178,8 @@ def turn_scale(
                 batch["response_mask"][idx].sum().item() for idx in sub_traj_idxes
             ]
             masked_count_all = sum(masked_counts)
+            if masked_count_all <= 0:
+                continue
             for i, idx in enumerate(sub_traj_idxes):
                 # `agent_scale` already applied 1 / T_{i,a}. Multiply by
                 # T_{i,a} * |o_t| / sum_t |o_t| so the combined factor becomes
@@ -201,6 +203,8 @@ def restore_source_dp_normalization(
     sources = batch["extra:source_dp"].long()
     counts = torch.bincount(sources, minlength=world_size).to(device)
     torch.distributed.all_reduce(counts, group=dp_group)
+    if len(sources) == 0:
+        return
     # Normalize uniformly by global sequence count per DP rank so all groups
     # carry identical weight regardless of which source DP rank originally
     # generated them (both even and uneven DP group layouts).

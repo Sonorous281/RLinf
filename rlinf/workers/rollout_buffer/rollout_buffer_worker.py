@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import dataclasses
 import os
 import time
 from typing import Any, Optional
@@ -23,6 +24,7 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import ConcatDataset, Dataset, RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
@@ -37,6 +39,37 @@ from rlinf.workers.rollout_buffer.difficulty_sampler import (
     DifficultySamplerConfig,
     HierarchicalDifficultySampler,
 )
+
+
+def _draw_sampled_batch(
+    sampler: HierarchicalDifficultySampler, dataset: Dataset, step_now: int
+) -> dict[str, Any]:
+    """Sample one dataset index and collate it whether the dataset yields DatasetItem or dict."""
+    from rlinf.data.datasets.reasoning import collate_fn
+
+    idx = sampler.sample_index(step_now)
+    raw = dataset[idx]
+    if dataclasses.is_dataclass(raw) and not isinstance(raw, type):
+        item = dataclasses.replace(raw, idx=idx)
+    elif isinstance(raw, dict):
+        prompt_t = torch.as_tensor(raw["prompt"], dtype=torch.long)
+        if prompt_t.dim() == 2 and prompt_t.size(0) == 1:
+            prompt_t = prompt_t.squeeze(0)
+        item = DatasetItem(
+            prompt=prompt_t,
+            length=int(raw.get("length", prompt_t.numel())),
+            answer=raw["answer"],
+            idx=idx,
+            solution=raw.get("solution"),
+            image_data=raw.get("image_data"),
+            prompt_text=raw.get("prompt_text"),
+            meta=raw.get("meta"),
+            multi_modal_inputs=raw.get("multi_modal_inputs"),
+        )
+    else:
+        item = raw
+        item.idx = idx
+    return collate_fn([item])
 
 
 class RolloutBuffer:
@@ -958,19 +991,13 @@ class RolloutBufferWorker(Worker):
         Restarts the dataloader at the end of an epoch.
         """
         if self.buffer.single_sampler is not None and self.buffer.single_dataset is not None:
-            from rlinf.data.datasets.reasoning import collate_fn
-
             sampler = self.buffer.single_sampler
             ds = self.buffer.single_dataset
             step_now = self.buffer.release_step
 
-            def _draw_single():
-                idx = sampler.sample_index(step_now)
-                item = dict(ds[idx])
-                item["idx"] = idx
-                return collate_fn([item])
-
-            return await self._run_fetch(_draw_single)
+            return await self._run_fetch(
+                lambda: _draw_sampled_batch(sampler, ds, step_now)
+            )
 
         if self._data_iter is None:
             self._data_iter = iter(self.buffer.dataloader)
@@ -1005,18 +1032,12 @@ class RolloutBufferWorker(Worker):
         """Pull one prompt from ``task_name`` via DifficultyAwareSampler or uniform dataloader."""
         sampler = self.buffer.task_samplers.get(task_name)
         if sampler is not None:
-            from rlinf.data.datasets.reasoning import collate_fn
-
             sub_ds = self.buffer.task_datasets[task_name]
             step_now = self.buffer.release_step
 
-            def _draw():
-                idx = sampler.sample_index(step_now)
-                item = dict(sub_ds[idx])
-                item["idx"] = idx
-                return collate_fn([item])
-
-            return await self._run_fetch(_draw)
+            return await self._run_fetch(
+                lambda: _draw_sampled_batch(sampler, sub_ds, step_now)
+            )
 
         dl = self.buffer.task_dataloaders[task_name]
         if task_name not in self._task_data_iters:

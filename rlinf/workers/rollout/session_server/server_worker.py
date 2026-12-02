@@ -109,6 +109,7 @@ class _SessionState:
     extra_fields_train: dict = field(default_factory=dict)
     not_training_turns: set = field(default_factory=set)
     masked_turns: set = field(default_factory=set)
+    rewritten_turns: set = field(default_factory=set)
     # "chat" once this session is driven through the chat entry; None for
     # sessions only the generate entry has served. The turn classification
     # differs between the two entries.
@@ -294,6 +295,10 @@ class SessionServerWorker(Worker):
         async def handle_close(sid: str, raw_request: Request):
             body = await raw_request.json()
             return await self._close_session(sid, body)
+
+        @app.post("/sessions/{sid}/abandon_turns")
+        async def handle_abandon_turns(sid: str):
+            return await self._abandon_turns(sid)
 
         @app.post("/sessions/{sid}/reward")
         async def handle_reward(sid: str, raw_request: Request):
@@ -729,8 +734,12 @@ class SessionServerWorker(Worker):
                 "output_ids": list(result["output_ids"]),
                 "finish_reason": dict(result["finish_reason"]),
                 "weight_version": result["weight_version"],
+                "version_start": result["version_start"],
+                "version_end": result["version_end"],
                 "cached_tokens": result["cached_tokens"],
             }
+            if result.get("weight_versions") is not None:
+                content["weight_versions"] = result["weight_versions"]
             if self._verify_assembly:
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
@@ -875,7 +884,11 @@ class SessionServerWorker(Worker):
                 f"the engine reported a non-integer weight_version {weight_version!r}",
             )
 
-        if self._cfg.rollout.get("record_token_weight_versions", False):
+        record_token_versions = bool(
+            self._cfg.rollout.get("record_token_weight_versions", False)
+        )
+        token_versions = None
+        if record_token_versions:
             versions = meta_info.get("rollout_weight_versions") or []
             if len(versions) != len(output_ids) or any(
                 type(version) is not int or not 0 <= version <= weight_version
@@ -885,6 +898,7 @@ class SessionServerWorker(Worker):
                     500,
                     "the engine must return one installed policy version per sampled token",
                 )
+            token_versions = list(versions)
 
         # The group may have been discarded while this request was in
         # flight; a late response writes neither payload nor state.
@@ -897,11 +911,9 @@ class SessionServerWorker(Worker):
             return None, (410, f"group {session.group_id} was discarded")
 
         logprobs = None
+        strict_logprobs = image_info is not None or record_token_versions
         if self._return_logprob:
             token_logprobs = meta_info.get("output_token_logprobs") or []
-            strict_logprobs = image_info is not None or bool(
-                self._cfg.rollout.get("record_token_weight_versions", False)
-            )
             if (strict_logprobs and len(token_logprobs) != len(output_ids)) or not all(
                 math.isfinite(float(item[0])) for item in token_logprobs
             ):
@@ -942,7 +954,7 @@ class SessionServerWorker(Worker):
             finish_reason=dict(finish_reason),
             prev_kept_len=prev_kept_len,
             image_input=part_image_input,
-            token_weight_versions=meta_info.get("rollout_weight_versions"),
+            token_weight_versions=token_versions,
         )
         await self._emit_part(session, part)
         if group.discard_reason is not None:
@@ -973,6 +985,9 @@ class SessionServerWorker(Worker):
                 "output_ids": list(output_ids),
                 "finish_reason": dict(finish_reason),
                 "weight_version": weight_version,
+                "version_start": version_start,
+                "version_end": weight_version,
+                "weight_versions": token_versions,
                 "cached_tokens": meta_info.get("cached_tokens", 0),
                 "logprobs": logprobs if self._verify_assembly else None,
             },
@@ -1277,6 +1292,35 @@ class SessionServerWorker(Worker):
     # ------------------------------------------------------------------
     # Lifecycle routes
     # ------------------------------------------------------------------
+    async def _abandon_turns(self, sid: str) -> JSONResponse:
+        if sid in self._reported_sessions:
+            return JSONResponse(content={"abandoned": 0})
+        session, error = self._session(sid)
+        if error is not None:
+            return self._error(*error)
+        if session.inflight:
+            return self._error(409, _SESSION_BUSY)
+        group, error = self._live_group(session)
+        if group is None:
+            status, message = error
+            if status < 400:
+                return JSONResponse(content={"abandoned": 0})
+            return self._error(status, message)
+        if group.finalized or session.traj_index in group.closed:
+            return self._error(
+                410,
+                f"trajectory {session.traj_index} of group {session.group_id} is already closed",
+            )
+        newly_abandoned = [
+            i for i in range(len(session.turns)) if i not in session.not_training_turns
+        ]
+        session.not_training_turns.update(newly_abandoned)
+        session.last_input = None
+        session.last_output = None
+        session.image_history = None
+        session.chat = None
+        return JSONResponse(content={"abandoned": len(newly_abandoned)})
+
     async def _close_session(self, sid: str, body: dict) -> JSONResponse:
         if sid in self._reported_sessions:
             # A close resent after its response was lost: the group it
@@ -1365,6 +1409,11 @@ class SessionServerWorker(Worker):
             isinstance(item, bool) or not isinstance(item, int) for item in raw_masked
         ):
             return self._error(400, "masked_turns must be a list of int turn indexes")
+        raw_rewritten = body.get("rewritten_turns") or []
+        if not isinstance(raw_rewritten, list) or any(
+            isinstance(item, bool) or not isinstance(item, int) for item in raw_rewritten
+        ):
+            return self._error(400, "rewritten_turns must be a list of int turn indexes")
         verify_result = body.get("verify_result")
         if verify_result is not None:
             if not isinstance(verify_result, dict) or not isinstance(
@@ -1387,6 +1436,7 @@ class SessionServerWorker(Worker):
                 session.entry,
                 session.traj_index,
                 session.group_id,
+                rewritten_turns=set(raw_rewritten),
             )
         except UnderreportedTruncation as exc:
             self._metrics["session_server/prefix_underreported"] += 1
@@ -1410,6 +1460,7 @@ class SessionServerWorker(Worker):
             )
         session.extra_fields_train = extra_fields_train
         session.masked_turns.update(raw_masked)
+        session.rewritten_turns.update(raw_rewritten)
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
@@ -1631,6 +1682,8 @@ class SessionServerWorker(Worker):
             session.chat = None
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+            session.masked_turns.clear()
+            session.rewritten_turns.clear()
         group.verify_result = None
         group.sent_image_digests.clear()
         if reason == _WRITE_FAILED:

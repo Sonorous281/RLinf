@@ -36,6 +36,8 @@ from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWork
 
 
 def _env_vars(section) -> dict[str, str] | None:
+    if not section:
+        return None
     raw = section.get("env_vars")
     if not raw:
         return None
@@ -93,7 +95,11 @@ def main(cfg) -> None:
     if cfg.runner.get("async_mode", False):
         buffer_env = _env_vars(cfg.agentloop)
         session_server_env = (
-            {**(buffer_env or {}), **(_env_vars(cfg.session_server) or {})} or None
+            {
+                **(buffer_env or {}),
+                **(_env_vars(cfg.get("session_server", None)) or {}),
+            }
+            or None
         )
         rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
             cluster,

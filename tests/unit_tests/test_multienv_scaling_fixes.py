@@ -489,3 +489,68 @@ def test_three_stage_88gpu_configs_validate_end_to_end(
     assert buf.task_names_order == expected_envs
     task, reason = buf.select_next_task()
     assert task in expected_envs and reason is None
+
+
+def test_difficulty_sampler_rollout_buffer_worker_with_dataset_items():
+    """RolloutBufferWorker + HierarchicalDifficultySampler must support DatasetItem datasets."""
+    import asyncio
+
+    import torch
+    from torch.utils.data import Dataset
+
+    from rlinf.data.datasets.common.item import DatasetItem
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
+        RolloutBufferWorker,
+    )
+
+    class _ItemDataset(Dataset):
+        def __init__(self, task_prefix: str):
+            self._items = [
+                DatasetItem(
+                    prompt=torch.tensor([1, 2, 3], dtype=torch.long),
+                    length=3,
+                    answer=json.dumps(
+                        {"environment": task_prefix, "task_name": st, "seed": i}
+                    ),
+                    idx=i,
+                )
+                for i, st in enumerate(["t_alpha", "t_beta", "t_alpha", "t_beta"])
+            ]
+
+        def __len__(self):
+            return len(self._items)
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+    # Single-task RolloutBufferWorker with DifficultySampler enabled on DatasetItem dataset
+    single_cfg = _make_async_buffer_cfg(sampler_enabled=True)
+    single_cfg.data.rollout_batch_size = 2
+    for k in (
+        "min_groups_per_task",
+        "max_groups_per_task",
+        "max_inflight_per_task",
+        "max_buffered_per_task",
+    ):
+        del single_cfg.rollout_buffer[k]
+    single_worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
+    single_worker.cfg = single_cfg
+    single_worker.buffer = RolloutBuffer(single_cfg, _ItemDataset("libero"))
+    single_worker._pending_fetch = None
+    assert single_worker.buffer.single_sampler._subtasks == ["t_alpha", "t_beta"]
+    single_batch = asyncio.run(single_worker._next_batch())
+    assert single_batch["prompt"].shape == (1, 3)
+    assert len(single_batch["idx"]) == 1
+
+    # Multi-task RolloutBufferWorker with DifficultySampler enabled on DatasetItem ConcatDataset
+    multi_cfg = _make_async_buffer_cfg(sampler_enabled=True)
+    multi_worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
+    multi_worker.cfg = multi_cfg
+    multi_worker.buffer = RolloutBuffer(
+        multi_cfg, ConcatDataset([_ItemDataset("fast"), _ItemDataset("slow")])
+    )
+    multi_worker._pending_fetch = None
+    assert multi_worker.buffer.task_samplers["fast"]._subtasks == ["t_alpha", "t_beta"]
+    multi_batch = asyncio.run(multi_worker._next_task_batch("fast"))
+    assert multi_batch["prompt"].shape == (1, 3)
+    assert len(multi_batch["idx"]) == 1

@@ -105,6 +105,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: engine   # [engine, server]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -156,6 +157,8 @@ rollout
      - Max concurrent decode requests.
    * - ``rollout.cuda_graph_max_bs``
      - Max batch size eligible for CUDA graph.
+   * - ``rollout.sync_mtp``
+     - Derived boolean controlled by ``actor.model.load_mtp`` (not set manually under ``rollout``): when ``false``, actor weight sync excludes MTP draft parameters.
 
 **SGLang backend (``rollout.sglang``):**
 
@@ -178,11 +181,11 @@ rollout
    * - ``rollout.sglang.align_multimodal_inputs``
      - Align image tokens and pixel inputs between SGLang rollout and Megatron-Bridge training; see :ref:`passing-image-inputs`.
    * - ``rollout.sglang.env``
-     - Environment variables passed to each ``server`` subprocess as string key-value pairs (quote numeric values such as ``"1"`` in YAML). Only supported in ``server`` mode; you cannot set ``SGLANG_TIMEOUT_KEEP_ALIVE`` when ``session_server.enable`` is ``true``.
+     - String key-value environment variables injected into ``server`` subprocesses (quote numeric strings such as ``"1"``); forbids ``SGLANG_TIMEOUT_KEEP_ALIVE`` when ``session_server.enable`` is ``true``.
    * - ``rollout.sglang.<option>``
-     - RLinf forwards any other SGLang option directly to SGLang in both ``engine`` and ``server`` modes and validates option names against the installed SGLang version at startup.
+     - Additional SGLang ``ServerArgs`` options forwarded directly in both ``engine`` and ``server`` modes and validated against the installed SGLang version at startup.
 
-You can pass SGLang tuning options and ``server`` subprocess environment variables directly under ``rollout.sglang``:
+Speculative decoding, hybrid Mamba caching, and multimodal serving flags vary across SGLang releases, so duplicating every engine parameter inside RLinf's YAML schema would lag upstream updates. Forwarding unknown keys under ``rollout.sglang`` lets you pass those engine flags and ``server`` subprocess environment variables directly, while startup validation catches version mismatches or conflicting runtime fields before multi-node GPU allocation. You can configure those options directly under ``rollout.sglang``:
 
 .. code:: yaml
 
@@ -190,9 +193,9 @@ You can pass SGLang tuning options and ``server`` subprocess environment variabl
     sglang:
       backend_type: server
       attention_backend: flashinfer
-      # Hybrid Mamba cache tuning (Mamba models only)
+      # Hybrid Mamba cache tuning (mamba_scheduler_strategy was renamed mamba_radix_cache_strategy in SGLang >= 0.5.19)
       max_mamba_cache_size: 160
-      mamba_radix_cache_strategy: extra_buffer
+      mamba_scheduler_strategy: extra_buffer
       # Speculative decoding (NEXTN / MTP)
       speculative_algorithm: NEXTN
       speculative_eagle_topk: 1
@@ -208,7 +211,7 @@ RLinf rejects runtime-managed fields (such as host, port, and load format), fiel
 When you enable speculative decoding in online RL training with weight sync, RLinf enforces three safeguards:
 
 - Any configured speculative acceptance threshold must equal ``1.0`` to keep sampling unbiased.
-- When ``rollout.sync_mtp`` is ``false``, RLinf loads draft weights from the checkpoint while keeping placeholder (dummy) initialization for target weights (falling back to full checkpoint loading on older SGLang versions that do not support separate draft loading).
+- When ``rollout.sync_mtp`` is ``false`` (derived from ``actor.model.load_mtp: false``), RLinf loads draft weights from the checkpoint while keeping placeholder (dummy) initialization for target weights (falling back to full checkpoint loading on older SGLang versions that do not support separate draft loading).
 - When ``rollout.enforce_eager`` and ``rollout.sync_mtp`` are both ``false``, RLinf backs up draft weights to CPU so unsynced draft weights survive GPU memory offload and resume.
 
 **vLLM backend (``rollout.vllm``):**

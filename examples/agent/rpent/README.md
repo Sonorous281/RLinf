@@ -202,6 +202,26 @@ Multi-turn embodied episodes vary widely in horizon length and visual token coun
 | **Simulator-side issues (Vulkan `ERROR_DEVICE_LOST`, air-gapped `omniverse.toml`, IsaacSim VRAM budget, RoboLab missing contact prims, `PYTHONPATH` isolation)** | See dedicated simulator troubleshooting guide. | Follow the pre-flight checklist and pitfalls table in [`RPent/robots/rl/README.md`](https://github.com/zhexuanxu/RPent/blob/rpent-harness-v2/robots/rl/README.md). |
 | **Single broken task or transient simulator HTTP 500 kills an entire multi-node async RL run** | `RPentAgentLoopWorker.run_one_query` previously re-raised `RPentEpisodeError` after exhausting retries, crashing the whole Ray training job on one bad scene/task. | In async mode (`runner.synchronous=false`), `rlinf/agents/rpent/agent_loop.py` converts post-retry `RPentEpisodeError` into `GroupDiscarded(reason=f"rpent_{exc.kind}")`, letting `RolloutBufferWorker` cleanly release the slot and schedule the next task while synchronous mode still fails fast. |
 
+### 9. Colocated Async GRPO with Multimodal SessionServer & Decoupled MTP
+
+Multi-turn embodied rollouts generate repetitive prompt prefixes and multi-megabyte visual payloads across long simulator horizons. Routing trajectories through the multimodal `SessionServer` + `SGLangRouter` moves image preprocessing, weight-version tracking, and payload sharding out of the Ray control plane, while `session_server.fold_continuous_turns` folds append-only turns on the Megatron actor up to `runner.seq_length`. Pair this with inference-only `NEXTN` MTP (`actor.model.load_mtp: false`, which automatically derives `rollout.sync_mtp: false` and backs up draft weights to CPU), `rollout.tensor_parallel_size: 4` on `27B` (preserving HBM headroom for NEXTN draft weights, KV cache, and 16k–32k multimodal activations when colocated), and long timeouts (`session_server.generate_timeout_s: 3600`, `rollout.router.request_timeout_secs: 3600`) so in-flight HTTP `/generate` requests survive `retract -> offload -> train -> weight sync -> onload` without dropping turns.
+
+Production 88-GPU & single-node verification configs (set `RPENT_ROOT` to the directory containing both `RLinf` and `RPent` checkouts, set `RPENT_ENV_HOST` to the simulator pool host IP if not `127.0.0.1`, and override `RPENT_DATA_ROOT` or `RPENT_MODEL_PATH` if data or models live outside `$RPENT_ROOT`):
+- 88-GPU Stage 1 (64 RL GPUs + 24 Sim GPUs, 4-env): [`train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml)
+- 88-GPU Stage 2 (64 RL GPUs + 24 Sim GPUs, 6-env + difficulty sampler): [`train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu.yaml)
+- 88-GPU Stage 3 (64 RL GPUs + 24 Sim GPUs, 6-env Sim2Real annealing): [`train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml)
+- 8-GPU single-node verification (27B + NEXTN MTP): [`train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml`](config/train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml)
+- 4-GPU RL + LIBERO smoke (4B): [`train_qwen3.5_4b_rpent_async_session_ningxia.yaml`](config/train_qwen3.5_4b_rpent_async_session_ningxia.yaml)
+
+```bash
+RPENT_ROOT=/path/to/rpent_ppo \
+RPENT_ENV_HOST=127.0.0.1 \
+RPENT_DATA_ROOT=/path/to/data \
+RPENT_MODEL_PATH=/path/to/Qwen3.8-27B \
+  bash examples/agent/rpent/run_train.sh --config-name train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu \
+    runner.max_steps=2
+```
+
 ---
 
 ### ManiSkill and RoboTwin
@@ -230,15 +250,6 @@ bash examples/agent/rpent/run_train.sh --config-name train_qwen3.5_4b_rpent_grpo
   "+env.rpent.robotwin.train_data_paths=$PWD/data/robotwin/train.jsonl" \
   +env.rpent.robotwin.rollout_episodes=2 +env.rpent.robotwin.sampling_episodes=2
 ```
-
-### 9. Colocated Async GRPO with Multimodal SessionServer & Decoupled MTP
-
-Multi-turn embodied rollouts generate repetitive prompt prefixes and multi-megabyte visual payloads across up to 50 simulator turns per episode. Routing trajectories through the multimodal `SessionServer` + `SGLangRouter` moves image preprocessing, weight-version tracking, and payload sharding out of the Ray control plane, while `session_server.fold_continuous_turns` folds append-only turns on the Megatron actor up to `runner.seq_length`. Pair this with inference-only `NEXTN` MTP (`actor.model.load_mtp: false`, `rollout.sync_mtp: false`) and long colocated timeouts (`generate_timeout_s: 3600`, `request_timeout_secs: 3600`) so in-flight HTTP `/generate` requests survive `retract -> offload -> train -> weight sync -> onload` without dropping turns.
-
-Ready-to-run configs:
-- 88-GPU Stage 1 (64 RL GPUs + 24 Sim GPUs): [`train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu.yaml)
-- 8-GPU single-node verification (27B + NEXTN MTP): [`train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml`](config/train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml)
-- 4-GPU RL + LIBERO smoke (4B): [`train_qwen3.5_4b_rpent_async_session_ningxia.yaml`](config/train_qwen3.5_4b_rpent_async_session_ningxia.yaml)
 
 ## Unit Tests
 

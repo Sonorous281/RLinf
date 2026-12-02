@@ -258,6 +258,8 @@ class AgentLoopWorker(Worker):
 
     rollout_request_key = DEFAULT_KEY
     _generation_cohort_id: Optional[str] = None
+    session_server_client: Optional[SessionServerClient] = None
+    _verify_assembly: bool = False
 
     def __init__(
         self,
@@ -417,7 +419,7 @@ class AgentLoopWorker(Worker):
                 prompt_ids, sampling_params, rollout_name, **multimodal
             )
         if self.session_server_client is not None:
-            if multimodal and getattr(self, "_verify_assembly", False):
+            if multimodal and self._verify_assembly:
                 raise ValueError(
                     "Aligned image inputs are not supported with session_server.verify_assembly=True."
                 )
@@ -519,6 +521,21 @@ class AgentLoopWorker(Worker):
             raise GroupDiscarded(exc.reason) from exc
         binding.record_turn(prompt_ids, result["output_ids"], sampling_params)
         return result
+
+    async def roll_back_session_turns(self) -> None:
+        """Abandon previously sampled session turns before retrying an episode."""
+        if self.session_server_client is None:
+            return
+        binding = self._session_binding.get()
+        if binding is None or not binding.active_turn_indices():
+            return
+        try:
+            await self.session_server_client.abandon_turns(
+                binding.group_id, binding.session_id
+            )
+        except SessionDiscardedError as exc:
+            raise GroupDiscarded(exc.reason) from exc
+        binding.abandoned_turns.update(range(len(binding.turns)))
 
     async def state_less_tool_call_with_channel(
         self,
@@ -1139,6 +1156,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     verify,
                     is_end=close_fields.get("is_end", {}),
                     masked_turns=close_fields.get("masked_turns"),
+                    rewritten_turns=close_fields.get("rewritten_turns"),
                 )
                 await self.session_server_client.reward(
                     group_id, binding.session_id, reward
@@ -1218,21 +1236,32 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             ``algorithm.loss_scales`` includes ``agent_level``.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+        outputs = output.single_turn_outputs
+        active_indices = binding.active_turn_indices()
+        kept_lens = self._declared_kept_lens(binding, output)
         masked_turns = [
-            turn_index
-            for turn_index, turn_output in enumerate(output.single_turn_outputs)
+            srv_idx
+            for srv_idx, turn_output in zip(active_indices, outputs)
             if turn_output.response_mask is not None
             and not any(turn_output.response_mask)
         ]
+        rewritten_turns: list[int] = []
+        for local_idx in range(1, len(outputs)):
+            prev_chain = outputs[local_idx - 1].extra_fields.get("chain_id")
+            cur_chain = outputs[local_idx].extra_fields.get("chain_id")
+            if prev_chain is not None and cur_chain is not None and cur_chain != prev_chain:
+                rewritten_turns.append(active_indices[local_idx])
         close_fields: dict[str, Any] = {
-            "kept_lens": self._declared_kept_lens(binding, output),
+            "kept_lens": kept_lens,
             "is_end": {
-                turn_index: turn_output.is_end
-                for turn_index, turn_output in enumerate(output.single_turn_outputs)
+                srv_idx: turn_output.is_end
+                for srv_idx, turn_output in zip(active_indices, outputs)
             },
         }
         if masked_turns:
             close_fields["masked_turns"] = masked_turns
+        if rewritten_turns:
+            close_fields["rewritten_turns"] = rewritten_turns
         return output, close_fields, self._trajectory_reward(output)
 
     def _declared_kept_lens(
@@ -1246,30 +1275,32 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         slices the payload, instead of assembling wrong training data.
         """
         outputs = output.single_turn_outputs
-        assert len(outputs) == len(binding.turns), (
+        active_indices = binding.active_turn_indices()
+        assert len(outputs) == len(active_indices), (
             f"a trajectory closed with {len(outputs)} turn outputs after "
-            f"{len(binding.turns)} generate calls; the session server "
+            f"{len(active_indices)} active generate calls; the session server "
             "requires them to correspond one to one"
         )
         kept_lens: dict[int, int] = {}
-        for turn_index, (turn_output, record) in enumerate(zip(outputs, binding.turns)):
+        for turn_output, srv_idx in zip(outputs, active_indices):
+            record = binding.turns[srv_idx]
             if turn_output.extra_fields.get("not_training", False):
                 raise RuntimeError(
                     "the session server does not support not_training turns"
                 )
             assert turn_output.prompt_ids == record["input_ids"], (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported prompt ids {turn_output.prompt_ids!r} but sent "
                 f"{record['input_ids']!r} to generate"
             )
             kept = len(turn_output.response_ids)
             assert record["output_ids"][:kept] == turn_output.response_ids, (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported a response that is not a prefix of the engine's "
                 f"output; reported {kept} tokens, engine output starts "
                 f"{record['output_ids'][:kept]!r}"
             )
-            kept_lens[turn_index] = kept
+            kept_lens[srv_idx] = kept
         return kept_lens
 
     def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float:
@@ -1303,6 +1334,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         ``caller_sampling_params`` over the config defaults.
         """
         task_results = [output for _, output in bindings_outputs]
+        for binding, _ in bindings_outputs:
+            assert not binding.abandoned_turns, (
+                "verify_assembly=True does not support abandoned retry turns"
+            )
         reference = self.get_rollout_result(task_results, *extra_fields)
         return {
             "result": {
@@ -1319,7 +1354,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             },
             "caller_sampling_params": {
                 binding.traj_index: [
-                    record["sampling_params"] for record in binding.turns
+                    binding.turns[idx]["sampling_params"]
+                    for idx in binding.active_turn_indices()
                 ]
                 for binding, _ in bindings_outputs
             },

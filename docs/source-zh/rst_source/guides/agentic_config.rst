@@ -99,6 +99,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: engine   # [engine, server]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -148,6 +149,8 @@ rollout
      - 最大并发解码请求数。
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
+   * - ``rollout.sync_mtp``
+     - 由 ``actor.model.load_mtp`` 自动推导的内部布尔值（不要在 ``rollout`` 下手动配置）：为 ``false`` 时，actor 权重同步不覆盖 MTP draft 参数。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -170,11 +173,11 @@ rollout
    * - ``rollout.sglang.align_multimodal_inputs``
      - 对齐 SGLang rollout 与 Megatron-Bridge 训练间的图像输入和 token；详见 :ref:`passing-image-inputs`。
    * - ``rollout.sglang.env``
-     - 注入到 ``server`` 子进程的环境变量，键和值都必须是字符串（YAML 中数字需加引号，例如 ``"1"``\ ）。仅支持 ``server`` 模式；``session_server.enable`` 为 ``true`` 时禁止设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``\ 。
+     - 注入到 ``server`` 子进程的字符串环境变量（YAML 中数字须加引号，如 ``"1"``\ ）；``session_server.enable`` 为 ``true`` 时禁止设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``\ 。
    * - ``rollout.sglang.<option>``
-     - 其他 SGLang 参数会直接透传给 SGLang，在 ``engine`` 和 ``server`` 模式下均有效，启动时按已安装 SGLang 版本校验参数名。
+     - 直接透传给 SGLang ``ServerArgs`` 的其他参数，在 ``engine`` 和 ``server`` 模式下均有效，并在启动时按当前 SGLang 版本校验。
 
-在 ``rollout.sglang`` 下可以直接填写 SGLang 调优参数和 ``server`` 子进程环境变量：
+投机解码、混合 Mamba 缓存与多模态服务参数会随 SGLang 版本快速迭代，若全部在 RLinf 配置表里重复定义容易滞后。通过 ``rollout.sglang`` 直接透传引擎参数与 ``server`` 子进程环境变量，并在启动时校验版本号和冲突字段，既能第一时间使用最新引擎特性，也能在多机分配 GPU 前提前拦截非法配置：
 
 .. code:: yaml
 
@@ -182,9 +185,9 @@ rollout
     sglang:
       backend_type: server
       attention_backend: flashinfer
-      # Mamba 混合模型缓存调优（仅 Mamba 架构模型需要）
+      # Mamba 混合模型缓存调优（SGLang >= 0.5.19 中 mamba_scheduler_strategy 改名为 mamba_radix_cache_strategy）
       max_mamba_cache_size: 160
-      mamba_radix_cache_strategy: extra_buffer
+      mamba_scheduler_strategy: extra_buffer
       # 投机解码（NEXTN / MTP）
       speculative_algorithm: NEXTN
       speculative_eagle_topk: 1
@@ -200,7 +203,7 @@ rollout
 在启用权重同步的在线 RL 训练中开启投机解码时，RLinf 会自动执行三项保护：
 
 - 显式配置的投机解码接受阈值必须等于 ``1.0``\ ，保证采样分布无偏。
-- ``rollout.sync_mtp`` 为 ``false`` 时，draft（草稿模型）权重从 checkpoint 加载，target（目标模型）权重保持占位初始化等待同步（旧版 SGLang 不支持分离加载时，回退为整体从 checkpoint 加载）。
+- ``rollout.sync_mtp`` 为 ``false``\ （由 ``actor.model.load_mtp: false`` 推导）时，draft（草稿模型）权重从 checkpoint 加载，target（目标模型）权重保持占位初始化等待同步（旧版 SGLang 不支持分离加载时，回退为整体从 checkpoint 加载）。
 - ``rollout.enforce_eager`` 和 ``rollout.sync_mtp`` 均为 ``false`` 时，自动将 draft 权重备份到 CPU，防止显存释放并恢复后未同步的 draft 权重丢失。
 
 **vLLM 后端（``rollout.vllm``）：**
