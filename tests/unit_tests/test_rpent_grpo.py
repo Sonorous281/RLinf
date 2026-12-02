@@ -2888,109 +2888,24 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
 
 
 def test_legacy_rpent_grpo_clean_fallback_compatibility(monkeypatch):
-    """Verify RLinf RPent wrappers work when only legacy RPent modules exist."""
+    """Verify RLinf RPent wrappers fall back cleanly without robots.rl.protocol or simulator deps."""
     import importlib
     import struct
     import sys
-    import types
 
     import httpx
 
     import rlinf.agents.rpent.agent_loop as al_mod
     import rlinf.agents.rpent.history as hist_mod
 
-    conv_mod = types.ModuleType("robots.rl.conversation")
-    conv_mod.DEFAULT_IMAGE_TOKENS = 1
-    conv_mod.IMAGE_PLACEHOLDER_PREFIX = "rpent://image/"
-    conv_mod.MERGE_SIZE = 2
-    conv_mod.PATCH_SIZE = 16
-    conv_mod.TOOL_RESPONSE_CLOSE = "</tool_response>"
-    conv_mod.TOOL_RESPONSE_OPEN = "<tool_response>"
-
-    @dataclass(frozen=True)
-    class _FakeLogicalMessage:
-        kind: str
-        wire: tuple[dict[str, Any], ...]
-        tool_call_ids: tuple[str, ...] = ()
-        images: tuple[bytes, ...] = ()
-        image_tokens: int = 0
-
-    @dataclass(frozen=True)
-    class _FakeCompactionConfig:
-        max_messages: int | None = 80
-        keep_messages: int = 10
-        context_window: int | None = 262144
-        max_fraction: float | None = 0.7
-        max_tokens: int | None = None
-        preserve_first_user_message: bool = True
-
-        @classmethod
-        def from_dict(cls, data):
-            if data is None:
-                return None
-            return cls(
-                max_messages=data.get("max_messages", 80),
-                keep_messages=int(data.get("keep_messages", 10)),
-                context_window=data.get("context_window", 262144),
-                max_fraction=data.get("max_fraction", 0.7),
-                max_tokens=data.get("max_tokens"),
-                preserve_first_user_message=bool(
-                    data.get("preserve_first_user_message", True)
-                ),
-            )
-
-    @dataclass
-    class _FakeEpisodeConversation:
-        system_prompt: str
-        user_message: str
-        initial_observation_text: str
-        tools: list[dict[str, Any]]
-        environment: str
-        compaction: _FakeCompactionConfig | None = None
-        max_output_retries: int = 1
-        messages: list[_FakeLogicalMessage] = field(default_factory=list)
-        output_retries: int = 0
-
-        def __post_init__(self):
-            self._openai_wire_cache = {}
-            if not self.messages:
-                self.messages = [
-                    _FakeLogicalMessage(
-                        kind="opening",
-                        wire=(
-                            {"role": "system", "content": self.system_prompt},
-                            {"role": "user", "content": self.user_message},
-                        ),
-                    )
-                ]
-
-        def maybe_compact(self, *, current_tokens=None, count_text=None):
-            del current_tokens, count_text
-            return False
-
-    conv_mod.LogicalMessage = _FakeLogicalMessage
-    conv_mod.CompactionConfig = _FakeCompactionConfig
-    conv_mod.EpisodeConversation = _FakeEpisodeConversation
-    conv_mod.find_safe_cutoff = lambda msgs, keep: max(0, len(msgs) - keep)
-    conv_mod.count_image_tokens = lambda _b: 1
-    conv_mod.estimate_logical_tokens = lambda msgs, tools=None, count_text=None: (
-        len(msgs) * 10
-    )
-
-    units_mod = types.ModuleType("robots.rl.units")
-    units_mod.argument_hint = lambda name, env: f"{env}:{name}"
-
-    robots_pkg = types.ModuleType("robots")
-    rl_pkg = types.ModuleType("robots.rl")
-
-    # Temporarily force ModuleNotFoundError for robots.rl.protocol.*
+    # Simulate an environment where robots.rl.protocol is absent and robots.rl
+    # cannot be imported (e.g., training-only venv missing imageio/pydantic_ai).
     for key in list(sys.modules):
-        if key == "robots.rl.protocol" or key.startswith("robots.rl.protocol."):
+        if key == "robots" or key.startswith("robots."):
             monkeypatch.setitem(sys.modules, key, None)
-    monkeypatch.setitem(sys.modules, "robots", robots_pkg)
-    monkeypatch.setitem(sys.modules, "robots.rl", rl_pkg)
-    monkeypatch.setitem(sys.modules, "robots.rl.conversation", conv_mod)
-    monkeypatch.setitem(sys.modules, "robots.rl.units", units_mod)
+    monkeypatch.setitem(sys.modules, "robots", None)
+    monkeypatch.setitem(sys.modules, "robots.rl", None)
+    monkeypatch.setitem(sys.modules, "robots.rl.protocol", None)
 
     try:
         reloaded_hist = importlib.reload(hist_mod)
@@ -3012,16 +2927,13 @@ def test_legacy_rpent_grpo_clean_fallback_compatibility(monkeypatch):
             initial_image_cameras=(),
             record_history=False,
         )
-        assert conv.estimate_tokens() == 10
-        conv.messages.extend(
-            [
-                _FakeLogicalMessage(kind="assistant", wire=({"role": "assistant"},)),
-                _FakeLogicalMessage(kind="tool", wire=({"role": "tool"},)),
-            ]
-        )
+        assert conv.estimate_tokens() > 0
+        conv.append_assistant(content="step 1")
+        conv.append_tool_result(tool_name="view_env", tool_call_id="c1", text="ok")
         assert conv.maybe_compact(force=True) is True
         assert [m.kind for m in conv.messages] == ["opening", "tool"]
         assert reloaded_hist._smart_resize_dimensions(1024, 1024) == (1024, 1024)
+        assert "xyz" in reloaded_hist._argument_hint("move_to", "libero")
 
         seen_payloads = []
 
