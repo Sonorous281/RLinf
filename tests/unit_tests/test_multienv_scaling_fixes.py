@@ -554,3 +554,13 @@ def test_difficulty_sampler_rollout_buffer_worker_with_dataset_items():
     multi_batch = asyncio.run(multi_worker._next_task_batch("fast"))
     assert multi_batch["prompt"].shape == (1, 3)
     assert len(multi_batch["idx"]) == 1
+
+
+def test_actor_use_group_split_consensus_across_dp_ranks():
+    """Verify DP consensus guard exists so uneven group counts cannot deadlock NCCL."""
+    import inspect
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    src = inspect.getsource(MAMegatronActor.run_training)
+    assert "torch.distributed.ReduceOp.MIN" in src
+    assert "use_group_split = bool(agree.item())" in src
