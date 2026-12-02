@@ -10,6 +10,7 @@ runner:
 
 rollout:
   sglang:
+    attention_backend: fa3
     mamba_scheduler_strategy: extra_buffer
     speculative_algorithm: NEXTN
     speculative_num_steps: 3
