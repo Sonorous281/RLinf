@@ -2605,9 +2605,9 @@ def test_qwen35_agentic_tokenizer_clears_thinking_on_user_turn():
                 role = msg["role"]
                 content = msg["content"]
                 reasoning = msg.get("reasoning_content", "")
-                if role == "assistant" and reasoning and idx > last_user:
+                if role == "assistant" and idx > last_user:
                     parts.append(
-                        f"<|im_start|>assistant\n<think>{reasoning}</think>{content}<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}<|im_end|>\n"
                     )
                 else:
                     parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
@@ -2624,10 +2624,15 @@ def test_qwen35_agentic_tokenizer_clears_thinking_on_user_turn():
 
     tok = Qwen35AgenticTokenizer(_FakeQwen35Tokenizer())
     assert tok.clears_thinking_on_user_turn is True
-    assert tok.clears_thinking_for([{"role": "user", "content": "next"}]) is True
-    inc = tok.render_incremental_text([{"role": "user", "content": "next"}])
-    assert inc == "<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n"
-    assert isinstance(tok.render_incremental([{"role": "user", "content": "next"}]), list)
+    assert tok.clears_thinking_for([{"role": "user", "content": "obs"}]) is True
+    inc = tok.render_incremental_text([{"role": "user", "content": "obs"}])
+    assert inc == "<|im_start|>user\nobs<|im_end|>\n<|im_start|>assistant\n"
+    assert isinstance(tok.render_incremental([{"role": "user", "content": "obs"}]), list)
+
+    # Non-user rewrite that corrupts the anchor must still fail loudly.
+    tok._end_of_turn = "<|missing_eot|>"
+    with pytest.raises(ValueError, match="rewrote the anchor"):
+        tok.render_incremental_text([{"role": "tool", "content": "ok"}])
 
 
 def test_rpent_async_session_server_env_optional_on_struct_cfg():

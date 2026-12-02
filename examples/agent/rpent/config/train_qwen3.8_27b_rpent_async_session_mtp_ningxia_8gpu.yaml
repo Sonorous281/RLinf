@@ -67,8 +67,6 @@ agentloop:
     context_window: 16384
     max_tokens: null
     max_fraction: 0.72
-    target_fraction: 0.58
-    token_budget_trim: true
 
 tools:
   rpent:
@@ -83,6 +81,7 @@ rollout:
   model:
     model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
   sglang:
+    enable_weights_cpu_backup: false
     mamba_scheduler_strategy: extra_buffer
     context_length: 16384
     torch_compile_max_bs: 12

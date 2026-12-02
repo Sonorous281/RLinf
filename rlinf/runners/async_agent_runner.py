@@ -216,16 +216,28 @@ class AsyncAgentRunner(AgentRunner):
         """
         if self._session_servers is None:
             return None, None, None
-        self._session_router.init_router().wait()
-        instance_urls = [
-            url for url in self.rollout.get_server_url().wait() if url is not None
-        ]
-        assert instance_urls, (
-            "no rollout instance advertised a server URL: the session server "
-            "requires rollout.sglang.backend_type 'server'."
-        )
-        for url in instance_urls:
-            self._session_router.register_server(url).wait()
+        try:
+            self._session_router.init_router().wait()
+            instance_urls = [
+                url for url in self.rollout.get_server_url().wait() if url is not None
+            ]
+            assert instance_urls, (
+                "no rollout instance advertised a server URL: the session server "
+                "requires rollout.sglang.backend_type 'server'."
+            )
+            for url in instance_urls:
+                self._session_router.register_server(url).wait()
+        except BaseException:
+            if self.is_collocated:
+                try:
+                    self.rollout.offload_engine().wait()
+                except Exception as offload_err:
+                    logging.warning(
+                        f"Rollout offload after router startup failure raised: {offload_err}"
+                    )
+            raise
+        if self.is_collocated:
+            self.rollout.offload_engine().wait()
         router_url = self._session_router.get_router_url().wait()[0]
         session_urls = []
         for server, payload_channels in zip(

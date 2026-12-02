@@ -3870,3 +3870,143 @@ def test_session_server_version_bounds_and_record_token_weight_versions_flag():
     assert part_false.token_weight_versions is None
     assert "meta_info" not in res_false
 
+
+def test_collocated_router_registration_before_offload(monkeypatch):
+    """Collocated registration must run before rollout.offload_engine, and worker init must defer primary offload."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    events = []
+
+    class _Handle:
+        def __init__(self, value=None):
+            self._value = value
+
+        def wait(self):
+            return self._value
+
+    class _FakeRollout:
+        def init_worker(self):
+            events.append("rollout.init_worker")
+            return _Handle()
+
+        def get_server_url(self):
+            events.append("rollout.get_server_url")
+            return _Handle(["http://10.0.0.1:30001", "http://10.0.0.1:30002"])
+
+        def offload_engine(self):
+            events.append("rollout.offload_engine")
+            return _Handle()
+
+    class _FakeRouter:
+        def init_router(self):
+            events.append("router.init_router")
+            return _Handle()
+
+        def register_server(self, url):
+            events.append(f"router.register_server:{url}")
+            return _Handle({"is_healthy": True})
+
+        def get_router_url(self):
+            events.append("router.get_router_url")
+            return _Handle(["http://10.0.0.1:30000"])
+
+    class _FakeServer:
+        def serve(self, router_url, out_ch, payload_chs):
+            events.append(f"session.serve:{router_url}")
+            return _Handle()
+
+        def wait_until_serving(self):
+            events.append("session.wait_until_serving")
+            return _Handle()
+
+        def get_server_address(self):
+            return _Handle(["10.0.0.1:8030"])
+
+    class _FakeAgentLoop:
+        def init_worker(self, *args, **kwargs):
+            events.append("agentloop.init_worker")
+            return _Handle()
+
+    runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {"resume_dir": "existing"},
+            "session_server": {
+                "generate_timeout_s": 3600,
+                "payload_put_timeout_s": 30,
+                "keep_alive_s": 15,
+                "per_task": {},
+            },
+        }
+    )
+    runner.is_collocated = True
+    runner.use_pre_process_policy = True
+    runner.rollout = _FakeRollout()
+    runner.solid_rollouts = {}
+    runner.tool_workers = {}
+    runner._session_servers = [_FakeServer()]
+    runner._session_router = _FakeRouter()
+    runner._session_payload_channels = [[]]
+    runner._session_serve_handles = []
+    runner.agent_output_channel = object()
+    runner.agent_loop = _FakeAgentLoop()
+    runner.generate_input_channel = object()
+    runner.generate_output_channel = object()
+    runner.tool_channel_info_map = {}
+    runner.tool_name_map = {}
+    runner.tool_output_channel = object()
+    runner.solid_generate_input_channels = {}
+
+    runner.init_rollout_workers()
+
+    reg1 = events.index("router.register_server:http://10.0.0.1:30001")
+    reg2 = events.index("router.register_server:http://10.0.0.1:30002")
+    offloads = [i for i, e in enumerate(events) if e == "rollout.offload_engine"]
+    serve = events.index("session.serve:http://10.0.0.1:30000")
+    agent = events.index("agentloop.init_worker")
+    assert len(offloads) == 1
+    assert reg1 < reg2 < offloads[0] < serve < agent
+
+    # Verify SGLangWorker.init_worker() deferral on primary vs solid/disabled rollouts.
+    import rlinf.workers.rollout.sglang.sglang_worker as sglang_worker_mod
+
+    for is_primary, session_enabled, expect_offload in [
+        (True, True, False),
+        (False, True, True),
+        (True, False, True),
+    ]:
+        w = object.__new__(sglang_worker_mod.SGLangWorker)
+        w._rank = 0
+        w._cfg = OmegaConf.create({"rollout": {"sglang": {"backend_type": "server"}}})
+        w._cfg_rollout = SimpleNamespace(
+            sglang=OmegaConf.create({"backend_type": "server"}),
+            validate_weight=False,
+        )
+        w._is_primary_rollout = is_primary
+        w._session_server_enabled = session_enabled
+        w.weight_reload = "sync"
+        w._use_auto_scheduler = False
+        w._placement = SimpleNamespace(
+            is_collocated=True,
+            rollout_num_model_instances=1,
+            rollout_nnodes_per_model_instance=1,
+            rollout_model_instance_id=lambda rank: 0,
+        )
+        w._worker_address = "addr"
+        w.acquire_free_port = lambda: 40000
+        w.log_info = lambda msg: None
+        w.log_error = lambda msg: None
+        w._build_server_args = lambda: {}
+        w.offload_engine = AsyncMock()
+        fake_backend = SimpleNamespace(initialize=AsyncMock())
+        monkeypatch.setattr(sglang_worker_mod, "make_backend", lambda *a, **k: fake_backend)
+
+        asyncio.run(w.init_worker())
+        assert w.offload_engine.await_count == (1 if expect_offload else 0)
+

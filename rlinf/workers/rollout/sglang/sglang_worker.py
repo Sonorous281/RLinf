@@ -85,6 +85,9 @@ class SGLangWorker(Worker):
         self.weight_reload = weight_reload
         if config_rollout is None:
             config_rollout = self._cfg.rollout
+            self._is_primary_rollout = True
+        else:
+            self._is_primary_rollout = config_rollout is self._cfg.rollout
         self._cfg_rollout = config_rollout
         self._placement = placement
         # Only the entry (node_rank 0) of a model instance serves channels
@@ -461,16 +464,17 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
-        if self.weight_reload == "sync":
-            if self._cfg_rollout.validate_weight:
-                await self._validate_weight_at_first()
-            if self._placement.is_collocated:
+        if self.weight_reload == "sync" and self._cfg_rollout.validate_weight:
+            await self._validate_weight_at_first()
+        if self.weight_reload in ("sync", "cpu") and self._placement.is_collocated:
+            if self._session_server_enabled and self._is_primary_rollout:
+                self.log_info(
+                    "Deferring collocated offload until session router registration completes."
+                )
+            else:
                 await self.offload_engine()
-            if self._use_auto_scheduler:
-                asyncio.create_task(self._scheduler.main_loop())
-        elif self.weight_reload == "cpu":
-            if self._placement.is_collocated:
-                await self.offload_engine()
+        if self.weight_reload == "sync" and self._use_auto_scheduler:
+            asyncio.create_task(self._scheduler.main_loop())
 
     async def _initialize_multi_node_server_backend(self) -> None:
         """Server-backend init with instance-wide readiness signaling.

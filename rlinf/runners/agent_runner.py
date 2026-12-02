@@ -153,14 +153,16 @@ class AgentRunner(ReasoningRunner):
 
         for rollout_handle in rollout_handles:
             rollout_handle.wait()
-        if self.use_pre_process_policy:
-            self.rollout.offload_engine().wait()
 
         # Session server URLs exist only on the async runner with the
-        # session server enabled.
+        # session server enabled. Register servers with the router before
+        # offloading in collocated mode so router /health probes do not touch
+        # unmapped GPU memory pools.
         session_server_urls, session_server_generate_timeout_s, session_keepalive = (
             self._start_session_servers()
         )
+        if self.use_pre_process_policy and session_server_urls is None:
+            self.rollout.offload_engine().wait()
         self.agent_loop.init_worker(
             self.generate_input_channel,
             self.generate_output_channel,

@@ -67,8 +67,6 @@ agentloop:
     context_window: 32768
     max_tokens: null
     max_fraction: 0.80
-    target_fraction: 0.65
-    token_budget_trim: true
 
 rollout:
   tensor_parallel_size: 2

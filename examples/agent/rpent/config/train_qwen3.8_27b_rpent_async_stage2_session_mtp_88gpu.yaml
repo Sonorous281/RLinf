@@ -14,13 +14,12 @@ agentloop:
   history_compaction:
     max_tokens: null
     max_fraction: 0.80
-    target_fraction: 0.65
-    token_budget_trim: true
 
 rollout:
   tensor_parallel_size: 4
   gpu_memory_utilization: 0.75
   sglang:
+    enable_weights_cpu_backup: false
     mamba_scheduler_strategy: extra_buffer
     speculative_algorithm: NEXTN
     speculative_num_steps: 3

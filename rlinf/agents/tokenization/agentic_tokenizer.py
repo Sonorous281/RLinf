@@ -394,9 +394,16 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
             add_generation_prompt=True,
         )
         prefix = self._anchor_prefix + self._end_of_turn
-        if not text.startswith(prefix):
-            raise ValueError("the chat template rewrote the anchor assistant turn")
-        return text[len(prefix) :]
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+        if self.clears_thinking_for(tool_messages):
+            # When a template strips an empty <think> block from _ANCHOR_TURNS
+            # upon appending a user turn, the suffix after _ANCHOR+_end_of_turn
+            # remains exact for AppendOnlyHistory continuation.
+            _, found, increment = text.partition(self._ANCHOR + self._end_of_turn)
+            if found:
+                return increment
+        raise ValueError("the chat template rewrote the anchor assistant turn")
 
     def render_incremental(self, tool_messages: list[dict]) -> list[int]:
         return self.tokenizer(

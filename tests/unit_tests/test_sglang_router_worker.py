@@ -95,3 +95,61 @@ def test_unregister_server_removes_missing_worker():
         assert worker.unregister_server(server_url) == {}
 
     assert server_url not in worker._registered
+
+
+def _run_init_router(router_cfg_dict, ports, monkeypatch):
+    from omegaconf import OmegaConf
+
+    worker = object.__new__(router_worker.SGLangRouterWorker)
+    worker._cfg = OmegaConf.create({})
+    worker._router_cfg = OmegaConf.create(router_cfg_dict)
+    worker._proc = None
+    worker._router_url = None
+    worker._advertise_host = "127.0.0.1"
+    worker._port = None
+    allocated_ports = iter(ports)
+    worker.acquire_free_port = lambda port=None: next(allocated_ports)
+    worker.log_info = lambda msg: None
+    worker.log_error = lambda msg: None
+    worker._wait_for_router_health = lambda port, timeout=300.0: None
+
+    launched_cmds = []
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        router_worker, "_valid_router_fields", lambda: {"policy", "prometheus_port"}
+    )
+    monkeypatch.setattr(
+        router_worker.ray.util, "get_node_ip_address", lambda: "127.0.0.1"
+    )
+    monkeypatch.setattr(
+        router_worker.subprocess,
+        "Popen",
+        lambda cmd, **kw: launched_cmds.append(cmd) or _FakeProc(),
+    )
+
+    worker.init_router()
+    return worker, launched_cmds[0]
+
+
+def test_init_router_allocates_prometheus_port_when_unset(monkeypatch):
+    worker, cmd = _run_init_router(
+        {"type": "sglang", "policy": "manual"}, [31001, 31002], monkeypatch
+    )
+    assert worker._port == 31001
+    idx = cmd.index("--prometheus-port")
+    assert cmd[idx + 1] == "31002"
+
+
+def test_init_router_preserves_explicit_prometheus_port(monkeypatch):
+    worker, cmd = _run_init_router(
+        {"type": "sglang", "policy": "manual", "prometheus_port": 39999},
+        [31001],
+        monkeypatch,
+    )
+    assert worker._port == 31001
+    idx = cmd.index("--prometheus-port")
+    assert cmd[idx + 1] == "39999"
