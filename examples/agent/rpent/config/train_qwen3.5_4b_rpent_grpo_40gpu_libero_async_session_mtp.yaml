@@ -1,0 +1,17 @@
+# 40-GPU (5x8 H100) LIBERO Colocated Async GRPO + Multimodal SessionServer + SGLangRouter + Decoupled NEXTN MTP.
+# Inherits the 40-GPU 4B SessionServer config and enables inference-only NEXTN speculative decoding
+# (actor.model.load_mtp stays false; requires a 4B checkpoint containing the 15 mtp.* weight tensors).
+defaults:
+  - train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.5-4b-grpo-40gpu-libero-async-session-mtp
+
+rollout:
+  sglang:
+    mamba_scheduler_strategy: extra_buffer
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4

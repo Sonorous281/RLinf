@@ -2760,16 +2760,21 @@ def test_rpent_async_session_server_env_optional_on_struct_cfg():
 
 
 @pytest.mark.parametrize(
-    ("config_name", "session_enabled"),
+    ("config_name", "session_enabled", "mtp_enabled"),
     [
-        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async", False),
-        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session", True),
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async", False, False),
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session", True, False),
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session_mtp", True, True),
     ],
 )
 def test_40gpu_4b_libero_async_configs_validate_cleanly(
-    monkeypatch, tmp_path, config_name: str, session_enabled: bool
+    monkeypatch,
+    tmp_path,
+    config_name: str,
+    session_enabled: bool,
+    mtp_enabled: bool,
 ):
-    """40-GPU 4B LIBERO baseline and SessionServer configs must validate cleanly."""
+    """40-GPU 4B LIBERO baseline, SessionServer, and MTP configs must validate cleanly."""
     from hydra import compose, initialize_config_dir
     from transformers import Qwen3_5Config
 
@@ -2870,6 +2875,16 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
     assert server_args["enable_memory_saver"] is True
     assert server_args["enable_weights_cpu_backup"] is True
     assert server_args["mamba_full_memory_ratio"] == 0.2
+    if mtp_enabled:
+        assert validated.rollout.sync_mtp is False
+        assert server_args["mamba_scheduler_strategy"] == "extra_buffer"
+        assert server_args["speculative_algorithm"] == "NEXTN"
+        assert server_args["speculative_draft_model_path"] == str(model_dir)
+        assert server_args["speculative_num_steps"] == 3
+        assert server_args["speculative_eagle_topk"] == 1
+        assert server_args["speculative_num_draft_tokens"] == 4
+    else:
+        assert "speculative_algorithm" not in server_args
 
 
 def test_legacy_rpent_grpo_clean_fallback_compatibility(monkeypatch):

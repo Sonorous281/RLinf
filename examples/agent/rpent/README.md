@@ -212,7 +212,7 @@ Production 88-GPU & single-node verification configs (set `RPENT_ROOT` to the di
 - 88-GPU Stage 3 (64 RL GPUs + 24 Sim GPUs, 6-env Sim2Real annealing): [`train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml`](config/train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu.yaml)
 - 8-GPU single-node verification (27B + NEXTN MTP): [`train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml`](config/train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu.yaml)
 - 4-GPU RL + LIBERO smoke (4B): [`train_qwen3.5_4b_rpent_async_session_ningxia.yaml`](config/train_qwen3.5_4b_rpent_async_session_ningxia.yaml)
-- 40-GPU 5-node LIBERO async GRPO (4B baseline vs. SessionServer + SGLangRouter): [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml) and [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml)
+- 40-GPU 5-node LIBERO async GRPO (4B baseline vs. SessionServer + SGLangRouter vs. + Decoupled NEXTN MTP): [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml), [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session.yaml), and [`train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session_mtp.yaml`](config/train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session_mtp.yaml) (requires a checkpoint containing `mtp.*` tensors)
 
 #### 40-GPU 4B LIBERO SessionServer Launch (with existing `RPent@rpent-grpo-clean` pools)
 
