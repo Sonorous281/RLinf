@@ -697,7 +697,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             finally:
                 try:
                     await asyncio.wait_for(
-                        self._close_session(client, endpoint, sid), timeout=15.0
+                        self._close_session(client, endpoint, sid), timeout=120.0
                     )
                 except BaseException:
                     pass
