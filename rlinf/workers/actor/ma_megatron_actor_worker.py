@@ -31,7 +31,10 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
-from rlinf.algorithms.utils import apply_importance_sampling_correction, kl_penalty
+from rlinf.algorithms.utils import (
+    compute_tis_icepop_correction,
+    kl_penalty,
+)
 from rlinf.data.schema.actor_batch import (
     DynamicActorBatch,
 )
@@ -238,13 +241,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     forward_kwargs["labels"] = mtp_labels
                     if mtp_loss_mask is not None:
                         forward_kwargs["loss_mask"] = mtp_loss_mask.float()
+                calculate_entropy = self.calculate_entropy and self.return_loss
                 with chunked_scoring(
                     module,
                     labels=label,
                     label_mask=label_mask,
                     temperature=temperature,
                     chunk_size=chunk_size,
-                    calculate_entropy=self.calculate_entropy,
+                    calculate_entropy=calculate_entropy,
                     need_dummy_grad=need_dummy_grad,
                 ) as captured:
                     scores = model(
@@ -255,13 +259,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         **forward_kwargs,
                     )
                 output = {"log_probs": scores.squeeze(-1).contiguous()}
-                if self.calculate_entropy:
+                if calculate_entropy:
                     output["entropy"] = captured["entropy"].detach().contiguous()
                 return output
 
         def process_logits(logits, label, label_mask):
             assert logits.shape[:2] == label.shape == label_mask.shape
-            if self.calculate_entropy:
+            if self.calculate_entropy and self.return_loss:
                 entropy, log_probs = vocab_parallel_entropy_and_log_probs(
                     logits, label, calculate_entropy_loss=self.calculate_entropy_loss
                 )
@@ -403,27 +407,47 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 if "ref_logprobs" in batch:
                     ref_logprobs = batch["ref_logprobs"]
 
-                mask = batch["response_mask"]
+                raw_mask = batch["response_mask"]
+                mask = raw_mask
                 correction_metrics = {}
                 if self.cfg.algorithm.get("importance_sampling_fix", False):
-                    if "recomputed_logprobs" not in batch:
-                        raise ValueError("Importance sampling requires actor logprobs")
+                    if (
+                        "recomputed_logprobs" not in batch
+                        or "rollout_logprobs" not in batch
+                    ):
+                        raise ValueError(
+                            "Importance sampling requires both recomputed_logprobs "
+                            "and rollout_logprobs"
+                        )
                     clip = self.cfg.algorithm.importance_sampling_clip
-                    advantages, weights, log_ratio = (
-                        apply_importance_sampling_correction(
+                    mask_low = self.cfg.algorithm.get(
+                        "importance_sampling_mask_low", None
+                    )
+                    mask_high = self.cfg.algorithm.get(
+                        "importance_sampling_mask_high", None
+                    )
+                    advantages, mask, weights, raw_log_ratio, in_band = (
+                        compute_tis_icepop_correction(
                             advantages,
-                            old_logprobs.masked_fill(~mask, 0),
-                            batch["rollout_logprobs"].masked_fill(~mask, 0),
+                            old_logprobs,
+                            batch["rollout_logprobs"],
+                            raw_mask,
                             clip,
+                            mask_low=mask_low,
+                            mask_high=mask_high,
                         )
                     )
                     correction_metrics = {
                         "actor/recomputed_logprob_abs_diff": masked_mean(
-                            log_ratio.abs(), mask
+                            raw_log_ratio.abs(), raw_mask
                         ),
+                        "actor/behav_approx_kl": -masked_mean(raw_log_ratio, raw_mask),
                         "actor/importance_sampling_weight": masked_mean(weights, mask),
                         "actor/importance_sampling_clip_fraction": masked_mean(
-                            (weights > clip).float(), mask
+                            (weights > clip).float(), raw_mask
+                        ),
+                        "actor/importance_sampling_masked_fraction": masked_mean(
+                            (~in_band).float(), raw_mask
                         ),
                     }
 
@@ -561,6 +585,32 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._payload_channels = payload_channels
 
         batch, rollout_results = self.get_step_batch(input_channel)
+        if (
+            self.cfg.algorithm.get("recompute_logprobs", False)
+            and "recomputed_logprobs" not in batch
+        ):
+            # Collocated async in-place weights-only logprob recomputation:
+            # runs before grad_data/optimizer onload so peak VRAM stays bounded
+            # and avoids re-serializing multimodal inputs over a separate RPC.
+            if self.is_running:
+                with self.device_lock:
+                    self.onload_model_weights_and_grad(load_grad=False)
+            infer_batch = {
+                key: batch[key]
+                for key in (
+                    "input_ids",
+                    "attention_mask",
+                    "position_ids",
+                    "response_mask",
+                    "prompt_lengths",
+                    "response_lengths",
+                    "multi_modal_inputs",
+                )
+                if key in batch
+            }
+            with self.worker_timer():
+                batch["recomputed_logprobs"] = self.inference_step(infer_batch)
+            clear_memory()
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -966,6 +1016,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     else None,
                     use_reinpp_baseline=self.cfg.algorithm.get(
                         "use_reinpp_baseline", False
+                    ),
+                    normalize_std=bool(
+                        self.cfg.algorithm.get("grpo_normalize_std", True)
                     ),
                 )
                 batch["advantages"] = [row.cpu() for row in advantages]

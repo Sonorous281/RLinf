@@ -134,7 +134,7 @@ class HierarchicalDifficultySampler:
             return cfg.frontier_weight
         p = self._task_ema[subtask]
         zero_streak = self._task_zero_streak.get(subtask, 0)
-        if p <= 0.0 and zero_streak >= cfg.cold_zero_threshold:
+        if p <= 1e-6 and zero_streak >= cfg.cold_zero_threshold:
             return cfg.cold_zero_weight
         if cfg.frontier_low <= p <= cfg.frontier_high:
             return cfg.frontier_weight
@@ -184,7 +184,7 @@ class HierarchicalDifficultySampler:
             return
         vals = [float(r) for r in rewards]
         mean_r = sum(vals) / len(vals)
-        all_equal = min(vals) == max(vals)
+        all_equal = (max(vals) - min(vals)) <= 1e-6
         subtask = self._idx_to_subtask[sample_idx]
 
         # Update task-level EMA.
@@ -194,7 +194,7 @@ class HierarchicalDifficultySampler:
         else:
             self._task_ema[subtask] = (1.0 - alpha) * self._task_ema[subtask] + alpha * mean_r
         self._task_visits[subtask] = self._task_visits.get(subtask, 0) + 1
-        if all_equal and mean_r <= 0.0:
+        if all_equal and mean_r <= 1e-6:
             self._task_zero_streak[subtask] = self._task_zero_streak.get(subtask, 0) + 1
         else:
             self._task_zero_streak[subtask] = 0

@@ -90,9 +90,11 @@ class AsyncAgentRunner(AgentRunner):
             "step by the synchronous runner and are not supported here; "
             "group filtering runs in the RolloutBufferWorker instead."
         )
-        assert not cfg.algorithm.recompute_logprobs, (
-            "AsyncAgentRunner: recompute_logprobs requires the actor to "
-            "double as the inference engine, which is not supported here."
+        assert not (
+            cfg.algorithm.recompute_logprobs and session_servers is not None
+        ), (
+            "AsyncAgentRunner: recompute_logprobs is not supported with "
+            "session_server enabled."
         )
         super().__init__(
             cfg,
@@ -571,7 +573,13 @@ class AsyncAgentRunner(AgentRunner):
                     # size/<env>, and inflight/<env>.
                     if (
                         key.startswith(
-                            ("dropped_", "batch_task_count/", "size/", "inflight/")
+                            (
+                                "dropped_",
+                                "batch_task_count/",
+                                "size/",
+                                "inflight/",
+                                "sampler/",
+                            )
                         )
                         and key != "dropped_groups"
                     ):

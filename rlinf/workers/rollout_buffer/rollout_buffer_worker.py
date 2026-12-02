@@ -623,7 +623,12 @@ class RolloutBuffer:
                 else self.single_sampler
             )
             if sampler is not None:
-                sampler.record_outcome(sample_idx, metadata.rewards, self.release_step)
+                sampler_rewards = (
+                    metadata.task_rewards
+                    if metadata.task_rewards is not None
+                    else metadata.rewards
+                )
+                sampler.record_outcome(sample_idx, sampler_rewards, self.release_step)
         self._admission_event.set()
         return group_id
 
@@ -1109,12 +1114,17 @@ class RolloutBufferWorker(Worker):
                 metadata = result.group_metadata()
             if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
                 await self._release_payload(metadata, result)
+                sampler_rewards = (
+                    metadata.task_rewards
+                    if metadata.task_rewards is not None
+                    else metadata.rewards
+                )
                 self.buffer.drop_group(
                     metadata.group_id,
                     "equal_reward",
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
-                    rewards=metadata.rewards,
+                    rewards=sampler_rewards,
                 )
                 continue
             if (

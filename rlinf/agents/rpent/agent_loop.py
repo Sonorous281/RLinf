@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import time
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
 from uuid import uuid4
@@ -54,6 +56,69 @@ from rlinf.workers.agent.agent_loop import (
 _THINK_END = "</think>"
 _RETRY_KINDS = ("env_setup", "model_transport", "tool_transport", "episode_timeout")
 _MIN_RETRIED_EPISODES = 3
+
+
+def compute_rpent_episode_reward(
+    *,
+    native_success: bool,
+    response_truncated: bool,
+    turn_response_lengths: Sequence[int],
+    environment: str,
+    progress_score: float | None = None,
+    process_reward_envs: set[str] | frozenset[str] = frozenset(),
+    process_reward_cap: float = 0.5,
+    length_penalty_soft_tokens: int = 3072,
+    length_penalty_max_tokens: int = 8192,
+    length_penalty_coef: float = 0.0,
+    truncation_penalty: float | None = None,
+) -> dict[str, float]:
+    """Compute shaped RL reward ``R_i`` and unpenalized ``R_task_i`` in ``[0, 1]``.
+
+    - ``s_i in [0, 1]`` is enabled only for ``environment in process_reward_envs``
+      (e.g. ``robodojo``, ``robolab``); all other envs remain pure ``{0, 1}``.
+    - ``Phi_i = max_t clip((L_{i,t} - L_soft) / (L_max - L_soft), 0, 1)``.
+    - ``R_task_i = 1.0`` if ``native_success`` else ``alpha * s_i`` (fed to
+      ``difficulty_sampler`` so length/truncation shaping never distorts difficulty).
+    - ``R_i = truncation_penalty`` if ``response_truncated`` (when configured),
+      else ``1.0 - beta * Phi_i`` if ``native_success``,
+      else ``max(0.0, alpha * s_i - beta * Phi_i)``.
+    """
+    max_turn_tokens = max((int(n) for n in turn_response_lengths), default=0)
+    span = int(length_penalty_max_tokens) - int(length_penalty_soft_tokens)
+    if float(length_penalty_coef) > 0.0 and span > 0 and turn_response_lengths:
+        phi = max(
+            min(max((float(n) - float(length_penalty_soft_tokens)) / float(span), 0.0), 1.0)
+            for n in turn_response_lengths
+        )
+    else:
+        phi = 0.0
+
+    s_i = 0.0
+    if (
+        environment in process_reward_envs
+        and progress_score is not None
+        and math.isfinite(float(progress_score))
+    ):
+        s_i = min(max(float(progress_score), 0.0), 1.0)
+
+    alpha = float(process_reward_cap)
+    beta = float(length_penalty_coef)
+    task_reward = 1.0 if native_success else alpha * s_i
+
+    if response_truncated and truncation_penalty is not None:
+        reward = float(truncation_penalty)
+    elif native_success:
+        reward = 1.0 - beta * phi
+    else:
+        reward = max(0.0, alpha * s_i - beta * phi)
+
+    return {
+        "reward": float(reward),
+        "task_reward": float(task_reward),
+        "progress_score": float(s_i),
+        "length_penalty_phi": float(phi),
+        "max_turn_tokens": float(max_turn_tokens),
+    }
 
 
 class RPentEpisodeError(GroupDiscarded):
@@ -136,6 +201,37 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self._mask_truncated_turn = bool(
             cfg.agentloop.get("mask_truncated_turn", False)
         )
+        raw_pr_envs = cfg.agentloop.get("process_reward_envs", None)
+        if raw_pr_envs is not None:
+            raw_pr_envs = OmegaConf.to_container(raw_pr_envs, resolve=True)
+        self._process_reward_envs: frozenset[str] = frozenset(
+            str(e) for e in (raw_pr_envs or ())
+        )
+        self._process_reward_cap = float(cfg.agentloop.get("process_reward_cap", 0.5))
+        self._length_penalty_soft_tokens = int(
+            cfg.agentloop.get("length_penalty_soft_tokens", 3072)
+        )
+        self._length_penalty_max_tokens = int(
+            cfg.agentloop.get(
+                "length_penalty_max_tokens",
+                cfg.algorithm.sampling_params.get("max_new_tokens", 8192),
+            )
+        )
+        self._length_penalty_coef = float(
+            cfg.agentloop.get("length_penalty_coef", 0.0)
+        )
+        raw_trunc_pen = cfg.agentloop.get("truncation_penalty", None)
+        self._truncation_penalty: float | None = (
+            None if raw_trunc_pen is None else float(raw_trunc_pen)
+        )
+        raw_max_turns_per_env = cfg.agentloop.get("max_turns_per_env", None)
+        if raw_max_turns_per_env is not None:
+            raw_max_turns_per_env = OmegaConf.to_container(
+                raw_max_turns_per_env, resolve=True
+            )
+        self._max_turns_per_env: dict[str, int] = {
+            str(k): int(v) for k, v in (raw_max_turns_per_env or {}).items()
+        }
         self.extra_keys_traj = [
             "success",
             "truncated",
@@ -147,6 +243,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "episode_id",
             "elapsed_s",
             "turns",
+            "task_reward",
+            "progress_score",
+            "response_truncated",
+            "length_penalty_phi",
+            "max_turn_tokens",
             "infra_retries",
             "infra_retry_errors",
         ]
@@ -186,6 +287,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             )
         return self._http
 
+    def _max_turns_for(self, env_name: str | None) -> int:
+        per_env = getattr(self, "_max_turns_per_env", None) or {}
+        if env_name and env_name in per_env:
+            return per_env[env_name]
+        return int(self.cfg.agentloop.max_turns)
+
     def _endpoint_for(self, task: dict[str, Any]) -> str:
         env = task.get("environment")
         if env in self._simulators:
@@ -216,7 +323,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 cohort_id=getattr(self, "_generation_cohort_id", None),
                 max_episode_steps=int(rpent.get("max_episode_steps", 10000)),
                 image_size=image_size,
-                max_actions_per_call=int(rpent.get("max_actions_per_call", 3)),
+                max_actions_per_call=int(rpent.get("max_actions_per_call", 4)),
                 reasoning=self._thinking_enabled,
                 include_jaw_mm=bool(rpent.get("include_jaw_mm", False)),
                 record_artifacts=bool(rpent.get("record_artifacts", False)),
@@ -437,7 +544,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         endpoint = self._endpoint_for(task)
         client = self._client()
         sim_client = SimPoolClient(client)
-        max_turns = int(self.cfg.agentloop.max_turns)
         episode_timeout_s = float(self.cfg.agentloop.get("episode_timeout_s", 7200))
 
         async with (
@@ -445,12 +551,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         ):
             opened, initial_images = await self._open_session(client, endpoint, task)
             sid = opened["session_id"]
+            env_name = str(opened["environment"])
+            max_turns = self._max_turns_for(env_name)
             conv = EpisodeConversation(
                 system_prompt=opened["system_prompt"],
                 user_message=opened["user_message"],
                 initial_observation_text=opened["initial_observation"],
                 tools=opened["tools"],
-                environment=opened["environment"],
+                environment=env_name,
                 compaction=self._compaction,
                 initial_images=initial_images,
                 initial_image_cameras=opened.get("image_cameras") or (),
@@ -462,6 +570,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             done = bool(opened["done"])
             success = bool(opened["success"])
             truncated = bool(opened["truncated"])
+            progress_score = opened.get("progress_score")
             if success:
                 reason = "success"
             elif truncated:
@@ -574,6 +683,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     success = bool(executed["success"])
                     truncated = bool(executed["truncated"])
                     done = bool(executed["done"])
+                    if "progress_score" in executed:
+                        progress_score = executed.get("progress_score")
                 else:
                     if not done and len(turns) >= max_turns:
                         reason = "request_limit"
@@ -597,7 +708,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 kind="env_setup",
             )
 
-        reward = float(success)
+        # Extract per-turn response lengths BEFORE merge_prefix_turns folds rows.
+        turn_response_lengths = [len(turn.response_ids) for turn in turns]
+        response_truncated = (not success) and (reason == "response_truncated")
+        reward_info = compute_rpent_episode_reward(
+            native_success=success,
+            response_truncated=response_truncated,
+            turn_response_lengths=turn_response_lengths,
+            environment=env_name,
+            progress_score=progress_score,
+            process_reward_envs=getattr(self, "_process_reward_envs", frozenset()),
+            process_reward_cap=getattr(self, "_process_reward_cap", 0.5),
+            length_penalty_soft_tokens=getattr(self, "_length_penalty_soft_tokens", 3072),
+            length_penalty_max_tokens=getattr(self, "_length_penalty_max_tokens", 8192),
+            length_penalty_coef=getattr(self, "_length_penalty_coef", 0.0),
+            truncation_penalty=getattr(self, "_truncation_penalty", None),
+        )
+        reward = reward_info["reward"]
         for turn in turns:
             turn.reward_score = reward
         raw_seq_len = OmegaConf.select(self.cfg, "runner.seq_length", default=None)
@@ -613,13 +740,18 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 "success": success,
                 "truncated": truncated,
                 "task": task,
-                "environment": opened["environment"],
+                "environment": env_name,
                 "init_state_id": opened.get("init_state_id"),
                 "terminal": True,
                 "termination_reason": "success" if success else reason,
                 "episode_id": episode_id,
                 "elapsed_s": time.monotonic() - started,
                 "turns": len(turns),
+                "task_reward": reward_info["task_reward"],
+                "progress_score": reward_info["progress_score"],
+                "response_truncated": response_truncated,
+                "length_penalty_phi": reward_info["length_penalty_phi"],
+                "max_turn_tokens": reward_info["max_turn_tokens"],
             },
         )
 
@@ -724,9 +856,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         return turn, traj, group, train
 
     def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
-        successes = rollout_result.extra_fields_traj["success"]
-        envs = rollout_result.extra_fields_traj["environment"]
-        retry_errors = rollout_result.extra_fields_traj["infra_retry_errors"]
+        traj = rollout_result.extra_fields_traj
+        successes = traj["success"]
+        envs = traj["environment"]
+        retry_errors = traj["infra_retry_errors"]
         counts = Counter(error["kind"] for errors in retry_errors for error in errors)
         episodes = len(successes)
         metrics: dict[str, Any] = {
@@ -736,17 +869,50 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "__mean__/rpent/success_rate": (sum(successes), episodes),
             "__sum__/rpent/episodes": episodes,
             "__mean__/rpent/turns": (
-                sum(rollout_result.extra_fields_traj["turns"]),
+                sum(traj["turns"]),
                 episodes,
             ),
             "__mean__/rpent/rows": (rollout_result.num_sequence, episodes),
         }
-        for env in sorted(set(envs)):
-            env_succ = [s for s, e in zip(successes, envs, strict=True) if e == env]
-            metrics[f"__mean__/rpent/{env}/success_rate"] = (
-                sum(env_succ),
-                len(env_succ),
+        if "task_reward" in traj:
+            metrics["__mean__/rpent/task_reward"] = (sum(traj["task_reward"]), episodes)
+        if "progress_score" in traj:
+            metrics["__mean__/rpent/progress_score"] = (
+                sum(traj["progress_score"]),
+                episodes,
             )
+        if "response_truncated" in traj:
+            metrics["__mean__/rpent/response_truncated_rate"] = (
+                sum(map(bool, traj["response_truncated"])),
+                episodes,
+            )
+        if "length_penalty_phi" in traj:
+            metrics["__mean__/rpent/length_penalty_phi"] = (
+                sum(traj["length_penalty_phi"]),
+                episodes,
+            )
+        if "max_turn_tokens" in traj:
+            metrics["__mean__/rpent/max_turn_tokens"] = (
+                sum(traj["max_turn_tokens"]),
+                episodes,
+            )
+        for env in sorted(set(envs)):
+            env_indices = [i for i, e in enumerate(envs) if e == env]
+            n_env = len(env_indices)
+            metrics[f"__mean__/rpent/{env}/success_rate"] = (
+                sum(successes[i] for i in env_indices),
+                n_env,
+            )
+            if "progress_score" in traj and env in self._process_reward_envs:
+                metrics[f"__mean__/rpent/{env}/progress_score"] = (
+                    sum(traj["progress_score"][i] for i in env_indices),
+                    n_env,
+                )
+            if "response_truncated" in traj:
+                metrics[f"__mean__/rpent/{env}/response_truncated_rate"] = (
+                    sum(bool(traj["response_truncated"][i]) for i in env_indices),
+                    n_env,
+                )
         for kind in _RETRY_KINDS:
             metrics[f"__mean__/rpent/infra_retries/{kind}"] = (counts[kind], episodes)
         return metrics

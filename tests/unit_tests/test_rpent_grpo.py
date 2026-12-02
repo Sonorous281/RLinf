@@ -711,12 +711,12 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert stage2_cfg.actor.model.context_parallel_size == 2
     assert stage2_cfg.data.rollout_batch_size == 128
     assert stage2_cfg.algorithm.group_size == 8
-    assert stage1_cfg.rollout_buffer.max_inflight_groups == 67
-    assert stage1_cfg.rollout_buffer.max_buffered_groups == 195
-    assert stage2_cfg.rollout_buffer.max_inflight_groups == 84
-    assert stage2_cfg.rollout_buffer.max_buffered_groups == 212
-    assert stage3_cfg.rollout_buffer.max_inflight_groups == 78
-    assert stage3_cfg.rollout_buffer.max_buffered_groups == 206
+    assert stage1_cfg.rollout_buffer.max_inflight_groups == 160
+    assert stage1_cfg.rollout_buffer.max_buffered_groups == 288
+    assert stage2_cfg.rollout_buffer.max_inflight_groups == 160
+    assert stage2_cfg.rollout_buffer.max_buffered_groups == 288
+    assert stage3_cfg.rollout_buffer.max_inflight_groups == 160
+    assert stage3_cfg.rollout_buffer.max_buffered_groups == 288
     assert len(mixed_simulators(stage1_cfg)) == 4
     assert len(mixed_simulators(stage2_cfg)) == 6
     assert len(mixed_simulators(stage3_cfg)) == 6
@@ -2350,25 +2350,32 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert int(cfg.algorithm.group_size) == 8
     assert int(cfg.algorithm.n_minibatches) == 2
     assert cfg.algorithm.shuffle_rollout is True
-    assert cfg.algorithm.recompute_logprobs is False
-    assert cfg.algorithm.importance_sampling_fix is False
+    assert cfg.algorithm.recompute_logprobs is True
+    assert cfg.algorithm.importance_sampling_fix is True
+    assert float(cfg.algorithm.importance_sampling_clip) == pytest.approx(2.0)
+    assert float(cfg.algorithm.importance_sampling_mask_low) == pytest.approx(0.2)
+    assert float(cfg.algorithm.importance_sampling_mask_high) == pytest.approx(5.0)
+    assert cfg.algorithm.grpo_normalize_std is False
     assert list(cfg.algorithm.loss_scales) == ["group_level", "agent_level", "turn_level"]
     assert cfg.algorithm.use_valid_token_scale is False
     assert cfg.algorithm.down_sampling.do_down_sampling is True
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
-    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 10240
+    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 8192
     assert int(cfg.agentloop.max_actor_accept_staleness) == 4
+    assert int(cfg.agentloop.max_turns) == 40
+    assert int(cfg.agentloop.max_turns_per_env.robodojo) == 60
+    assert int(cfg.tools.rpent.max_actions_per_call) == 4
     assert "max_scored_tokens" not in cfg.agentloop
     assert int(cfg.actor.model.lm_head_chunk_size) == 256
     assert int(cfg.agentloop.history_compaction.keep_messages) == 6
     assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
     assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2
-    assert int(cfg.rollout_buffer.max_inflight_groups) == 67
-    assert int(cfg.rollout_buffer.max_buffered_groups) == 195
+    assert int(cfg.rollout_buffer.max_inflight_groups) == 160
+    assert int(cfg.rollout_buffer.max_buffered_groups) == 288
     assert int(cfg.rollout_buffer.max_dropped_groups_per_step) == 256
-    assert float(cfg.rollout.gpu_memory_utilization) == pytest.approx(0.80)
-    assert int(cfg.rollout.max_running_requests) == 48
-    assert int(cfg.rollout.cuda_graph_max_bs) == 48
+    assert float(cfg.rollout.gpu_memory_utilization) == pytest.approx(0.85)
+    assert int(cfg.rollout.max_running_requests) == 64
+    assert int(cfg.rollout.cuda_graph_max_bs) == 64
     assert cfg.rollout.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:False"
     assert cfg.rollout.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:False"
     assert cfg.actor.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:True"
@@ -2386,10 +2393,10 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
         "metaworld": 24,
     }
     assert {k: v.sampling_groups for k, v in sims.items()} == {
-        "robolab": 16,
-        "maniskill": 15,
-        "libero": 18,
-        "metaworld": 18,
+        "robolab": 48,
+        "maniskill": 40,
+        "libero": 40,
+        "metaworld": 32,
     }
 
     # Sync mode must still reject rollout_episodes == 0
@@ -2419,7 +2426,7 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     with pytest.raises(ValueError, match="positive multiple"):
         mixed_simulators(sync_cfg)
 
-    # Verify RolloutBuffer saturates all 67 inflight slots across the 4 Stage-1 envs
+    # Verify RolloutBuffer saturates all 160 inflight slots across the 4 Stage-1 envs
     class _DummyDS(Dataset):
         def __len__(self) -> int:
             return 256
@@ -2429,11 +2436,11 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
 
     buf = RolloutBuffer(cfg, ConcatDataset([_DummyDS() for _ in range(4)]))
     admitted: dict[str, int] = {}
-    for step in range(67):
+    for step in range(160):
         task, reason = buf.select_next_task()
         assert task is not None and reason is None
         buf.issue_group(step, task)
         admitted[task] = admitted.get(task, 0) + 1
-    assert admitted == {"robolab": 16, "maniskill": 15, "libero": 18, "metaworld": 18}
+    assert admitted == {"robolab": 48, "maniskill": 40, "libero": 40, "metaworld": 32}
     next_task, block_reason = buf.select_next_task()
     assert next_task is None and block_reason == "inflight_limit"

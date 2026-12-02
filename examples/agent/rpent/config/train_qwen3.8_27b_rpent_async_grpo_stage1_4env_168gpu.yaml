@@ -1,0 +1,78 @@
+# Stage 1 (Steps 1-80): Single-Arm 6-DoF Foundation — 4-Env 168-GPU (128+40) Async RL
+# Total: 128x H100 (16 training nodes, 64x TP=2 SGLang / TP=4 CP=2 DP=16 Megatron) + 40x H100 (5 env nodes)
+# 2,048 concurrent simulator slots = 256 inflight groups (32 req/SGLang replica, 2.0x headroom).
+#
+# Active environments & 128-group target mix:
+# - robolab   (640x360): min 32 / max 40 | inflight 76g (608s, 16w/n)  | buf 116
+# - maniskill (512x512): min 28 / max 36 | inflight 64g (512s, 104w/n) | buf 100
+# - libero    (512x512): min 28 / max 36 | inflight 64g (512s, 104w/n) | buf 100
+# - metaworld (512x512): min 24 / max 28 | inflight 52g (416s, 84w/n)  | buf 80
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - _self_
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage1-4env-168gpu
+  max_steps: 80
+
+data:
+  sampling_batch_size: 256
+
+env:
+  rpent: ${stage1_4env_168gpu_pools}
+
+stage1_4env_168gpu_pools:
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 256     # min floor: 32 groups x 8 episodes
+    sampling_episodes: 608    # max inflight: 76 groups (16 Cohort-8 workers/node x 5 nodes = 640)
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 224     # min floor: 28 groups x 8 episodes
+    sampling_episodes: 512    # max inflight: 64 groups (104w/node x 5 nodes = 520)
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+    rollout_episodes: 224     # min floor: 28 groups x 8 episodes
+    sampling_episodes: 512    # max inflight: 64 groups (104w/node x 5 nodes = 520)
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 192     # min floor: 24 groups x 8 episodes
+    sampling_episodes: 416    # max inflight: 52 groups (84w/node x 5 nodes = 420)
+
+rollout_buffer:
+  max_inflight_groups: 256
+  max_buffered_groups: 384
+  min_groups_per_task:
+    robolab: 32
+    maniskill: 28
+    libero: 28
+    metaworld: 24
+  max_groups_per_task:
+    robolab: 40
+    maniskill: 36
+    libero: 36
+    metaworld: 28
+  max_inflight_per_task:
+    robolab: 76
+    maniskill: 64
+    libero: 64
+    metaworld: 52
+  max_buffered_per_task:
+    robolab: 116
+    maniskill: 100
+    libero: 100
+    metaworld: 80
+  difficulty_sampler:
+    enabled: false

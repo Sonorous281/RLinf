@@ -917,6 +917,9 @@ class GroupMetadata:
     task_name: Optional[str] = None
     # One reward per trajectory, in trajectory order.
     rewards: Optional[list[float]]
+    # Unpenalized task rewards in [0, 1] per trajectory for difficulty sampling
+    # (excludes length/truncation shaping); None falls back to ``rewards``.
+    task_rewards: Optional[list[float]] = None
     # Weight version the group's earliest generate call started under and
     # the one its last call ended under; None when the rollout stamped no
     # versions.
@@ -1034,10 +1037,18 @@ class DynamicRolloutResult:
             else None
         )
         calls = (self.extra_fields_turn or {}).get("generate_calls")
+        raw_task_rewards = (self.extra_fields_traj or {}).get("task_reward")
+        task_rewards = (
+            [float(x) for x in raw_task_rewards]
+            if isinstance(raw_task_rewards, (list, tuple))
+            and len(raw_task_rewards) == self.group_size
+            else None
+        )
         return GroupMetadata(
             group_id=self.group_id,
             task_name=self.task_name,
             rewards=rewards,
+            task_rewards=task_rewards,
             earliest_version=min(versions) if versions else None,
             completion_version=max(versions) if versions else None,
             num_gen_tokens=sum(map(sum, self.response_mask))

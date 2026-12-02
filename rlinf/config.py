@@ -1942,6 +1942,24 @@ def validate_embodied_cfg(cfg):
                     "algorithm.importance_sampling_fix=True, "
                     f"got {importance_sampling_clip!r}."
                 )
+                mask_low = algorithm_cfg.get("importance_sampling_mask_low", None)
+                mask_high = algorithm_cfg.get("importance_sampling_mask_high", None)
+                if mask_low is not None:
+                    assert mask_low > 0, (
+                        "Expected a positive algorithm.importance_sampling_mask_low, "
+                        f"got {mask_low!r}."
+                    )
+                if mask_high is not None:
+                    assert mask_high > 0, (
+                        "Expected a positive algorithm.importance_sampling_mask_high, "
+                        f"got {mask_high!r}."
+                    )
+                if mask_low is not None and mask_high is not None:
+                    assert mask_low < mask_high, (
+                        "Expected algorithm.importance_sampling_mask_low < "
+                        "algorithm.importance_sampling_mask_high, "
+                        f"got {mask_low!r} and {mask_high!r}."
+                    )
                 assert algorithm_cfg.get("recompute_logprobs", False), (
                     "Expected algorithm.recompute_logprobs=True with "
                     "algorithm.importance_sampling_fix=True, got "
@@ -2515,6 +2533,25 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        if cfg.algorithm.get("importance_sampling_fix", False):
+            mask_low = cfg.algorithm.get("importance_sampling_mask_low", None)
+            mask_high = cfg.algorithm.get("importance_sampling_mask_high", None)
+            if mask_low is not None:
+                assert mask_low > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_low, "
+                    f"got {mask_low!r}."
+                )
+            if mask_high is not None:
+                assert mask_high > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_high, "
+                    f"got {mask_high!r}."
+                )
+            if mask_low is not None and mask_high is not None:
+                assert mask_low < mask_high, (
+                    "Expected algorithm.importance_sampling_mask_low < "
+                    "algorithm.importance_sampling_mask_high, "
+                    f"got {mask_low!r} and {mask_high!r}."
+                )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -2538,8 +2575,13 @@ def _validate_async_agent_cfg(
         )
     if cfg.actor.training_backend != "megatron":
         raise ValueError(f"{label} training currently requires a Megatron actor.")
-    if cfg.algorithm.recompute_logprobs:
-        raise ValueError(f"{label} training requires recompute_logprobs=False.")
+    if cfg.algorithm.recompute_logprobs and OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ):
+        raise ValueError(
+            f"{label} training with session_server.enable=True requires "
+            "recompute_logprobs=False."
+        )
     if component_placement.is_collocated:
         for role in (
             ("actor", "critic")
@@ -2784,6 +2826,21 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
                 "actor.model.lm_head_chunk_size > 0 to bound multi-turn vocabulary "
                 "projection memory."
             )
+        max_turns_per_env = OmegaConf.select(
+            cfg, "agentloop.max_turns_per_env", default=None
+        )
+        if max_turns_per_env is not None:
+            if not isinstance(max_turns_per_env, (dict, DictConfig)):
+                raise ValueError(
+                    "agentloop.max_turns_per_env must be a mapping of env_name -> "
+                    f"positive int, got {type(max_turns_per_env).__name__}."
+                )
+            for env_name, env_turns in max_turns_per_env.items():
+                if not isinstance(env_turns, int) or isinstance(env_turns, bool) or env_turns <= 0:
+                    raise ValueError(
+                        f"agentloop.max_turns_per_env[{env_name!r}] must be a "
+                        f"positive int, got {env_turns!r}."
+                    )
     if not cfg.runner.get("async_mode", False):
         return cfg
     if cfg.runner.get("synchronous", True):
@@ -3228,6 +3285,25 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        if cfg.algorithm.get("importance_sampling_fix", False):
+            mask_low = cfg.algorithm.get("importance_sampling_mask_low", None)
+            mask_high = cfg.algorithm.get("importance_sampling_mask_high", None)
+            if mask_low is not None:
+                assert mask_low > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_low, "
+                    f"got {mask_low!r}."
+                )
+            if mask_high is not None:
+                assert mask_high > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_high, "
+                    f"got {mask_high!r}."
+                )
+            if mask_low is not None and mask_high is not None:
+                assert mask_low < mask_high, (
+                    "Expected algorithm.importance_sampling_mask_low < "
+                    "algorithm.importance_sampling_mask_high, "
+                    f"got {mask_low!r} and {mask_high!r}."
+                )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
