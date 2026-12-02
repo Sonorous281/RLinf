@@ -113,7 +113,7 @@ agentloop:
   is_dynamic_rollout_batch: true
   print_outputs: false
   max_turns: 50
-  episode_timeout_s: 7200
+  episode_timeout_s: 14400
   merge_prefix_turns: true
   history_compaction:
     strategy: dynamic

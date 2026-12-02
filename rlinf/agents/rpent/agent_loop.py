@@ -176,6 +176,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             else None
         )
         self._http: httpx.AsyncClient | None = None
+        self._latest_rollout_version: int | None = None
         self._cohort_coord = SyncCohortCoordinator(self)
         precision = OmegaConf.select(
             cfg, "actor.model.precision", default=None
@@ -582,6 +583,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             est_at_last_record = 0
             active_elapsed_s = 0.0
             turn_active_start = time.monotonic()
+            last_seen_version: int | None = getattr(
+                self, "_latest_rollout_version", None
+            )
 
             try:
                 while not done and len(turns) < max_turns:
@@ -612,16 +616,34 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         weight_version=weight_version,
                     )
                     # Exclude collocated training pause time from episode active timeout:
-                    # if a single generate call spanned a weight version bump, cap its
-                    # active charge so training pauses never trigger spurious timeouts.
+                    # a generate call that slept across a rollout pause / weight sync
+                    # either splits mid-turn (version_end > version_start) or resumes
+                    # cleanly at the bumped version (version_end > last_seen_version).
+                    # Cap its active charge in both cases so training pauses never
+                    # trigger spurious episode_timeout retries.
                     sample_dt = max(0.0, time.monotonic() - sample_started)
-                    if (
-                        turn_output is not None
-                        and turn_output.version_start is not None
-                        and turn_output.version_end is not None
-                        and turn_output.version_end > turn_output.version_start
-                    ):
+                    v_start = (
+                        turn_output.version_start if turn_output is not None else None
+                    )
+                    v_end = (
+                        turn_output.version_end if turn_output is not None else None
+                    )
+                    spanned_weight_bump = (
+                        v_start is not None
+                        and v_end is not None
+                        and v_end > v_start
+                    ) or (
+                        last_seen_version is not None
+                        and v_end is not None
+                        and v_end > last_seen_version
+                    )
+                    if spanned_weight_bump:
                         sample_dt = min(sample_dt, 120.0)
+                    if v_end is not None:
+                        last_seen_version = v_end
+                        cur_latest = getattr(self, "_latest_rollout_version", None)
+                        if cur_latest is None or v_end > cur_latest:
+                            self._latest_rollout_version = v_end
                     active_elapsed_s += sample_dt
                     turn_active_start = time.monotonic()
                     if turn_output is None:

@@ -521,3 +521,158 @@ def test_all_12_stage_scale_algo_hydra_configs(
     cfg_mod.validate_reasoning_cfg(cfg)
     cfg_mod.validate_multimodal_learner_cfg(cfg)
     cfg_mod.validate_rpent_async_cfg(cfg)
+
+
+def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(monkeypatch):
+    """Collocated training pauses bump weight version (v -> v+1) even when the
+    turn resumes cleanly with version_start == version_end == v+1. Ensure the
+    pause duration is capped instead of triggering spurious episode_timeout,
+    while genuine active timeouts with no version bump still fire."""
+    import asyncio
+    from rlinf.agents.rpent import agent_loop as al_mod
+    AgentLoopOutput = al_mod.AgentLoopOutput
+
+    clock = [1000.0]
+    monkeypatch.setattr(al_mod.time, "monotonic", lambda: clock[0])
+
+    class FakeSimClient:
+        def __init__(self, _client):
+            pass
+
+        async def execute(self, endpoint, sid, name, args):
+            clock[0] += 5.0
+            return (
+                {"text": "ok", "success": False, "truncated": False, "done": False},
+                [],
+            )
+
+    monkeypatch.setattr(al_mod, "SimPoolClient", FakeSimClient)
+
+    def make_worker():
+        worker = object.__new__(al_mod.RPentAgentLoopWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "agentloop": {
+                    "episode_timeout_s": 500.0,
+                    "max_turns": 5,
+                    "merge_prefix_turns": False,
+                },
+                "runner": {"synchronous": False, "seq_length": 65536},
+                "tools": {"rpent": {}},
+            }
+        )
+        worker._episode_sem = None
+        worker._compaction = None
+        worker._latest_rollout_version = None
+        worker._mask_truncated_turn = False
+        worker._process_reward_envs = frozenset()
+        worker._process_reward_cap = 0.5
+        worker._length_penalty_soft_tokens = 3072
+        worker._length_penalty_max_tokens = 8192
+        worker._length_penalty_coef = 0.0
+        worker._truncation_penalty = None
+        worker.agentic_tokenizer = SimpleNamespace(
+            encode=lambda *a, **k: [1, 2],
+            tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _t: -1),
+        )
+        worker._endpoint_for = lambda task: "http://fake:28564"
+        worker._client = lambda: None
+        worker._max_turns_for = lambda env_name: 5
+
+        async def fake_open(_client, _endpoint, _task):
+            return (
+                {
+                    "session_id": "sid-1",
+                    "environment": "robolab",
+                    "system_prompt": "sys",
+                    "user_message": "task",
+                    "initial_observation": "obs",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "move_to",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "done": False,
+                    "success": False,
+                    "truncated": False,
+                    "init_state_id": 0,
+                },
+                [],
+            )
+
+        async def fake_close(_client, _endpoint, _sid):
+            return None
+
+        worker._open_session = fake_open
+        worker._close_session = fake_close
+        return worker
+
+    # Case 1: Turn 0 runs under v=0; Turn 1 sleeps 2000s across Megatron pause
+    # and resumes cleanly at v_start=1, v_end=1; Turn 2 finishes episode.
+    # Should NOT timeout despite 2000s > 500s.
+    worker = make_worker()
+    turn_plan = [
+        (10.0, 0, 0, [{"id": "c0", "name": "move_to", "arguments": {}}]),
+        (2000.0, 1, 1, [{"id": "c1", "name": "move_to", "arguments": {}}]),
+        (10.0, 1, 1, []),
+    ]
+    idx = [0]
+
+    async def fake_sample_turn(
+        episode_id, turn_idx, conv, history, weight_version=None
+    ):
+        dt, v_s, v_e, calls = turn_plan[idx[0]]
+        idx[0] += 1
+        clock[0] += dt
+        out = AgentLoopOutput(
+            prompt_ids=[1, 2],
+            response_ids=[3, 4],
+            response_mask=[1, 1],
+            response_text="ok",
+            version_start=v_s,
+            version_end=v_e,
+            is_end=(not calls),
+        )
+        msg = {
+            "content": "ok",
+            "tool_calls": [
+                {
+                    "id": c["id"],
+                    "type": "function",
+                    "function": {"name": c["name"], "arguments": "{}"},
+                }
+                for c in calls
+            ],
+        }
+        return out, calls, msg, "stop", weight_version
+
+    worker._sample_turn = fake_sample_turn
+    res = asyncio.run(worker._run_episode({"environment": "robolab"}))
+    assert len(res.single_turn_outputs) == 3
+    assert worker._latest_rollout_version == 1
+
+    # Case 2: New episode starts when _latest_rollout_version == 1, Turn 0 sleeps
+    # 2000s across pause and resumes at v_start=2, v_end=2 -> capped, no timeout.
+    turn_plan[:] = [
+        (2000.0, 2, 2, [{"id": "c0", "name": "move_to", "arguments": {}}]),
+        (10.0, 2, 2, []),
+    ]
+    idx[0] = 0
+    res2 = asyncio.run(worker._run_episode({"environment": "robolab"}))
+    assert len(res2.single_turn_outputs) == 2
+    assert worker._latest_rollout_version == 2
+
+    # Case 3: Genuine stall (600s > 500s) with NO version bump (stays at v=2)
+    # MUST still raise episode_timeout.
+    turn_plan[:] = [
+        (600.0, 2, 2, [{"id": "c0", "name": "move_to", "arguments": {}}]),
+        (10.0, 2, 2, []),
+    ]
+    idx[0] = 0
+    with pytest.raises(al_mod.RPentEpisodeError) as exc_info:
+        asyncio.run(worker._run_episode({"environment": "robolab"}))
+    assert exc_info.value.kind == "episode_timeout"
