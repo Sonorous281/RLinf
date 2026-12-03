@@ -10,7 +10,7 @@ runner:
 
 agentloop:
   merge_prefix_turns: false
-  mask_truncated_turn: true
+  mask_truncated_turn: false
 
 rollout:
   router:

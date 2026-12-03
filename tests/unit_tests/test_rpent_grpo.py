@@ -2420,8 +2420,12 @@ def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
             assert int(cfg.tools.rpent.max_episode_steps) == 10000, (
                 f"{path.name}: max_episode_steps != 10000"
             )
-            assert int(cfg.algorithm.sampling_params.max_new_tokens) <= 12288, (
-                f"{path.name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
+            max_allowed_tokens = 16384 if "40gpu_libero_async" in path.name else 12288
+            assert (
+                int(cfg.algorithm.sampling_params.max_new_tokens) <= max_allowed_tokens
+            ), (
+                f"{path.name}: max_new_tokens exceeds {max_allowed_tokens} "
+                f"({cfg.algorithm.sampling_params.max_new_tokens})"
             )
 
 
@@ -2833,6 +2837,8 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
     assert int(cfg.data.sampling_batch_size) == 60
     assert int(cfg.rollout_buffer.max_inflight_groups) == 60
     assert int(cfg.rollout_buffer.max_buffered_groups) == 100
+    assert int(cfg.algorithm.sampling_params.max_new_tokens) == 16384
+    assert bool(cfg.agentloop.get("mask_truncated_turn", False)) is False
     assert int(cfg.actor.model.lm_head_chunk_size) == 256
     assert cfg.actor.model.load_mtp is False
     assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in (
