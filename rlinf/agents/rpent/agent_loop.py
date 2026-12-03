@@ -21,8 +21,8 @@ import math
 import random
 import time
 from collections import Counter
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +56,8 @@ from rlinf.workers.agent.agent_loop import (
 _THINK_END = "</think>"
 _RETRY_KINDS = ("env_setup", "model_transport", "tool_transport", "episode_timeout")
 _MIN_RETRIED_EPISODES = 3
+_PAINT_END_REASONS = frozenset({"submit_painting", "environment_step_limit"})
+_PAINT_SUCCESS_THRESHOLD = 0.5
 
 
 def compute_rpent_episode_reward(
@@ -87,7 +89,10 @@ def compute_rpent_episode_reward(
     span = int(length_penalty_max_tokens) - int(length_penalty_soft_tokens)
     if float(length_penalty_coef) > 0.0 and span > 0 and turn_response_lengths:
         phi = max(
-            min(max((float(n) - float(length_penalty_soft_tokens)) / float(span), 0.0), 1.0)
+            min(
+                max((float(n) - float(length_penalty_soft_tokens)) / float(span), 0.0),
+                1.0,
+            )
             for n in turn_response_lengths
         )
     else:
@@ -121,18 +126,13 @@ def compute_rpent_episode_reward(
     }
 
 
-class RPentEpisodeError(GroupDiscarded):
-    """Typed infrastructure error eligible for episode-level retry.
+class RPentEpisodeError(RuntimeError):
+    """An episode failure with explicit retry eligibility."""
 
-    Inherits from ``GroupDiscarded`` so that once retries are exhausted in
-    continuous async mode (``group_id is not None``), the spoiled group is
-    cleanly discarded and bounded by ``rollout_buffer.max_dropped_groups_per_step``
-    instead of terminating the entire distributed training run.
-    """
-
-    def __init__(self, message: str, *, kind: str) -> None:
+    def __init__(self, message: str, *, kind: str, retryable: bool = True) -> None:
         super().__init__(f"rpent_{kind}: {message}")
         self.kind = kind
+        self.retryable = retryable
 
 
 class RPentAgentLoopWorker(MultiAgentLoopWorker):
@@ -218,9 +218,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 cfg.algorithm.sampling_params.get("max_new_tokens", 8192),
             )
         )
-        self._length_penalty_coef = float(
-            cfg.agentloop.get("length_penalty_coef", 0.0)
-        )
+        self._length_penalty_coef = float(cfg.agentloop.get("length_penalty_coef", 0.0))
         raw_trunc_pen = cfg.agentloop.get("truncation_penalty", None)
         self._truncation_penalty: float | None = (
             None if raw_trunc_pen is None else float(raw_trunc_pen)
@@ -235,14 +233,20 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         }
         self.extra_keys_traj = [
             "success",
+            "reward",
             "truncated",
             "task",
             "environment",
             "init_state_id",
             "terminal",
             "termination_reason",
+            "canvas_sha256",
             "episode_id",
             "elapsed_s",
+            "queue_s",
+            "open_s",
+            "tool_s",
+            "gen_s",
             "turns",
             "task_reward",
             "progress_score",
@@ -270,15 +274,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
-            read_timeout = float(
-                self.cfg.tools.rpent.get(
-                    "tool_timeout_s", self.cfg.agentloop.get("episode_timeout_s", 3600)
-                )
-            )
             self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(
-                    connect=30.0, read=read_timeout, write=60.0, pool=60.0
-                ),
+                timeout=httpx.Timeout(connect=30.0, read=None, write=60.0, pool=60.0),
                 limits=httpx.Limits(
                     max_connections=512,
                     max_keepalive_connections=128,
@@ -314,17 +311,26 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Open a simulator session, falling back across ``fallback_seeds`` if needed."""
         rpent = self.cfg.tools.rpent
-        raw_image_size = rpent.get("image_size", None)
-        image_size = None if raw_image_size is None else int(raw_image_size)
+        spec = self._simulators.get(task.get("environment"))
+        image_size = rpent.get("image_size")
+        max_episode_steps = int(rpent.get("max_episode_steps", 10000))
+        max_actions = rpent.get("max_actions_per_call", 4)
+        if spec is not None:
+            if spec.image_size is not None:
+                image_size = spec.image_size
+            if spec.max_episode_steps is not None:
+                max_episode_steps = spec.max_episode_steps
+            if spec.max_actions_per_call is not None:
+                max_actions = spec.max_actions_per_call
         sim_client = SimPoolClient(client)
         try:
             return await sim_client.open_session(
                 endpoint,
                 task,
                 cohort_id=getattr(self, "_generation_cohort_id", None),
-                max_episode_steps=int(rpent.get("max_episode_steps", 10000)),
-                image_size=image_size,
-                max_actions_per_call=int(rpent.get("max_actions_per_call", 4)),
+                max_episode_steps=max_episode_steps,
+                image_size=None if image_size is None else int(image_size),
+                max_actions_per_call=None if max_actions is None else int(max_actions),
                 reasoning=self._thinking_enabled,
                 include_jaw_mm=bool(rpent.get("include_jaw_mm", False)),
                 record_artifacts=bool(rpent.get("record_artifacts", False)),
@@ -336,15 +342,122 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 max_infra_retries=0,
             )
         except SimPoolClientError as exc:
-            raise RPentEpisodeError(str(exc), kind="env_setup") from exc
+            raise RPentEpisodeError(
+                str(exc), kind=exc.kind, retryable=exc.retryable
+            ) from exc
 
     async def _close_session(
         self, client: httpx.AsyncClient, endpoint: str, session_id: str
     ) -> None:
         try:
-            await SimPoolClient(client).close_session(endpoint, session_id)
-        except Exception as exc:
+            await asyncio.wait_for(
+                SimPoolClient(client).close_session(endpoint, session_id), timeout=120.0
+            )
+        except (asyncio.TimeoutError, httpx.HTTPError, OSError) as exc:
             self.log_warning(f"Failed closing session {session_id}: {exc!r}")
+
+    @asynccontextmanager
+    async def _episode_slot(self, timeout_s: float) -> AsyncIterator[None]:
+        sem = self._episode_sem
+        if sem is None:
+            yield
+            return
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise RPentEpisodeError(
+                f"No local episode slot became available within {timeout_s:g}s",
+                kind="env_setup",
+            ) from exc
+        try:
+            yield
+        finally:
+            sem.release()
+
+    @staticmethod
+    def _opening_environment(opened: dict[str, Any], task: dict[str, Any]) -> str:
+        environment = opened.get("environment")
+        requested = task.get("environment")
+        if (
+            not isinstance(environment, str)
+            or not environment
+            or (requested is not None and environment != requested)
+        ):
+            raise RPentEpisodeError(
+                f"Expected opening environment {requested!r}, found {environment!r}",
+                kind="env_setup",
+                retryable=False,
+            )
+        if opened.get("done") is not False or "reward" in opened:
+            raise RPentEpisodeError(
+                f"Expected a nonterminal opening without reward for {environment}",
+                kind="env_setup",
+                retryable=False,
+            )
+        return environment
+
+    @staticmethod
+    def _execution_done(executed: dict[str, Any], *, environment: str) -> bool:
+        if error := executed.get("infrastructure_error"):
+            if isinstance(error, dict) and isinstance(error.get("retryable"), bool):
+                raise RPentEpisodeError(
+                    str(error.get("message", error)),
+                    kind=str(error.get("kind", "tool_transport")),
+                    retryable=error["retryable"],
+                )
+            raise RPentEpisodeError(
+                str(error), kind="tool_transport", retryable=environment != "robopaint"
+            )
+        done = executed.get("done")
+        if not isinstance(done, bool) or (not done and "reward" in executed):
+            raise RPentEpisodeError(
+                f"Invalid done/reward combination for {environment}: done={done!r}, reward={executed.get('reward')!r}",
+                kind="tool_protocol",
+                retryable=False,
+            )
+        return done
+
+    @staticmethod
+    def _terminal_outcome(
+        executed: dict[str, Any], *, environment: str
+    ) -> tuple[float, bool, bool, str]:
+        if environment != "robopaint":
+            success = bool(executed["success"])
+            truncated = bool(executed["truncated"])
+            reason = (
+                "success"
+                if success
+                else "environment_step_limit"
+                if truncated
+                else "terminated"
+            )
+            return float(success), success, truncated, reason
+
+        reward = executed.get("reward")
+        if (
+            isinstance(reward, bool)
+            or not isinstance(reward, (int, float))
+            or not 0.0 <= reward <= 1.0
+            or not math.isfinite(reward)
+        ):
+            raise RPentEpisodeError(
+                f"Expected a finite terminal RoboPaint reward in [0, 1], found {reward!r}",
+                kind="tool_protocol",
+                retryable=False,
+            )
+        reason = executed.get("termination_reason")
+        if not isinstance(reason, str) or reason not in _PAINT_END_REASONS:
+            raise RPentEpisodeError(
+                f"Expected a native RoboPaint termination reason, found {reason!r}",
+                kind="tool_protocol",
+                retryable=False,
+            )
+        return (
+            float(reward),
+            reward >= _PAINT_SUCCESS_THRESHOLD,
+            reason == "environment_step_limit",
+            reason,
+        )
 
     async def _parse_response(
         self, response_ids: list[int], tools: list[dict] | None, turn_idx: int
@@ -546,92 +659,131 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         client = self._client()
         sim_client = SimPoolClient(client)
         episode_timeout_s = float(self.cfg.agentloop.get("episode_timeout_s", 7200))
+        rpent_cfg = self.cfg.tools.rpent
+        tool_timeout_s = float(
+            rpent_cfg.get(
+                "tool_timeout_s", self.cfg.agentloop.get("episode_timeout_s", 3600)
+            )
+        )
+        open_timeout_s = float(rpent_cfg.get("open_timeout_s", tool_timeout_s))
+        queue_timeout_s = float(rpent_cfg.get("queue_timeout_s", open_timeout_s))
+        turns: list[AgentLoopOutput] = []
+        reward = 0.0
+        success = truncated = False
+        reason = "request_limit"
+        canvas_sha256 = None
+        progress_score: float | None = None
+        gen_s = tool_s = 0.0
 
-        async with (
-            self._episode_sem if self._episode_sem is not None else nullcontext()
-        ):
-            opened, initial_images = await self._open_session(client, endpoint, task)
-            sid = opened["session_id"]
-            env_name = str(opened["environment"])
-            max_turns = self._max_turns_for(env_name)
-            conv = EpisodeConversation(
-                system_prompt=opened["system_prompt"],
-                user_message=opened["user_message"],
-                initial_observation_text=opened["initial_observation"],
-                tools=opened["tools"],
-                environment=env_name,
-                compaction=self._compaction,
-                initial_images=initial_images,
-                initial_image_cameras=opened.get("image_cameras") or (),
-                record_history=False,
-            )
-            history = AppendOnlyHistory(self.agentic_tokenizer)
-            turns: list[AgentLoopOutput] = []
-            weight_version: int | None = None
-            done = bool(opened["done"])
-            success = bool(opened["success"])
-            truncated = bool(opened["truncated"])
-            progress_score = opened.get("progress_score")
-            if success:
-                reason = "success"
-            elif truncated:
-                reason = "environment_step_limit"
-            elif done:
-                reason = "terminated"
-            else:
-                reason = "planner_completed"
-            est_at_last_record = 0
-            active_elapsed_s = 0.0
-            turn_active_start = time.monotonic()
-            last_seen_version: int | None = getattr(
-                self, "_latest_rollout_version", None
-            )
+        async with self._episode_slot(queue_timeout_s):
+            open_started = time.monotonic()
+            queue_s = open_started - started
+            try:
+                opened, initial_images = await asyncio.wait_for(
+                    self._open_session(client, endpoint, task), timeout=open_timeout_s
+                )
+            except asyncio.TimeoutError as exc:
+                raise RPentEpisodeError(
+                    f"Simulator open on {endpoint} exceeded {open_timeout_s:g}s",
+                    kind="env_setup",
+                ) from exc
+            open_ended = time.monotonic()
+            open_s = open_ended - open_started
+            sid = opened.get("session_id")
+            if not isinstance(sid, str) or not sid:
+                raise RPentEpisodeError(
+                    f"Expected a nonempty simulator session_id, found {sid!r}",
+                    kind="env_setup",
+                    retryable=False,
+                )
 
             try:
-                while not done and len(turns) < max_turns:
-                    active_elapsed_s += max(0.0, time.monotonic() - turn_active_start)
-                    if active_elapsed_s > episode_timeout_s:
-                        raise RPentEpisodeError(
-                            f"Episode {episode_id} exceeded active timeout {episode_timeout_s:.0f}s",
-                            kind="episode_timeout",
-                        )
+                environment = self._opening_environment(opened, task)
+                max_turns = self._max_turns_for(environment)
+                progress_score = opened.get("progress_score")
+                try:
+                    conv = EpisodeConversation(
+                        system_prompt=opened["system_prompt"],
+                        user_message=opened["user_message"],
+                        initial_observation_text=opened["initial_observation"],
+                        tools=opened["tools"],
+                        environment=environment,
+                        compaction=self._compaction,
+                        initial_images=initial_images,
+                        initial_image_cameras=opened.get("image_cameras") or (),
+                        record_history=False,
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RPentEpisodeError(
+                        f"Invalid opening payload for {environment}: {exc}",
+                        kind="env_setup",
+                        retryable=False,
+                    ) from exc
+                history = AppendOnlyHistory(self.agentic_tokenizer)
+                weight_version: int | None = None
+                est_at_last_record = 0
+                active_elapsed_s = 0.0
+                last_seen_version: int | None = getattr(
+                    self, "_latest_rollout_version", None
+                )
+
+                while len(turns) < max_turns:
                     if history.token_length > 0:
                         delta_est = max(0, conv.estimate_tokens() - est_at_last_record)
                         proactive_tokens: int | None = history.token_length + delta_est
                     else:
                         proactive_tokens = None
                     conv.maybe_compact(current_tokens=proactive_tokens)
-                    sample_started = time.monotonic()
-                    (
-                        turn_output,
-                        calls,
-                        message,
-                        finish,
-                        weight_version,
-                    ) = await self._sample_turn(
-                        episode_id=episode_id,
-                        turn_idx=len(turns),
-                        conv=conv,
-                        history=history,
-                        weight_version=weight_version,
-                    )
+                    remaining = episode_timeout_s - active_elapsed_s
+                    if remaining <= 0.0:
+                        if environment == "robopaint":
+                            reason = "episode_timeout"
+                            break
+                        raise RPentEpisodeError(
+                            f"Episode {episode_id} exceeded active timeout {episode_timeout_s:.0f}s",
+                            kind="episode_timeout",
+                        )
+                    gen_started = time.monotonic()
+                    try:
+                        (
+                            turn_output,
+                            calls,
+                            message,
+                            finish,
+                            weight_version,
+                        ) = await asyncio.wait_for(
+                            self._sample_turn(
+                                episode_id=episode_id,
+                                turn_idx=len(turns),
+                                conv=conv,
+                                history=history,
+                                weight_version=weight_version,
+                            ),
+                            timeout=remaining,
+                        )
+                    except asyncio.TimeoutError:
+                        if environment == "robopaint":
+                            reason = "episode_timeout"
+                            break
+                        raise RPentEpisodeError(
+                            f"Episode {episode_id} exceeded active timeout {episode_timeout_s:.0f}s",
+                            kind="episode_timeout",
+                        ) from None
+                    finally:
+                        sample_dt = max(0.0, time.monotonic() - gen_started)
+                        gen_s += sample_dt
                     # Exclude collocated training pause time from episode active timeout:
                     # a generate call that slept across a rollout pause / weight sync
                     # either splits mid-turn (version_end > version_start) or resumes
                     # cleanly at the bumped version (version_end > last_seen_version).
                     # Cap its active charge in both cases so training pauses never
                     # trigger spurious episode_timeout retries.
-                    sample_dt = max(0.0, time.monotonic() - sample_started)
                     v_start = (
                         turn_output.version_start if turn_output is not None else None
                     )
-                    v_end = (
-                        turn_output.version_end if turn_output is not None else None
-                    )
+                    v_end = turn_output.version_end if turn_output is not None else None
                     spanned_weight_bump = (
-                        v_start is not None
-                        and v_end is not None
-                        and v_end > v_start
+                        v_start is not None and v_end is not None and v_end > v_start
                     ) or (
                         last_seen_version is not None
                         and v_end is not None
@@ -645,7 +797,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         if cur_latest is None or v_end > cur_latest:
                             self._latest_rollout_version = v_end
                     active_elapsed_s += sample_dt
-                    turn_active_start = time.monotonic()
                     if turn_output is None:
                         reason = finish
                         break
@@ -667,9 +818,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         reason = "planner_completed"
                         break
 
-                    err_kind, _err_msg, args, should_retry = conv.validate_or_retry(
-                        calls
-                    )
+                    err_kind, _, args, should_retry = conv.validate_or_retry(calls)
                     if err_kind is not None:
                         if should_retry:
                             # Never positively reinforce an invalid tool-call turn
@@ -681,48 +830,56 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         reason = err_kind
                         break
 
+                    name = calls[0]["name"]
+                    tool_started = time.monotonic()
                     try:
-                        executed, images = await sim_client.execute(
-                            endpoint, sid, calls[0]["name"], args
+                        executed, images = await asyncio.wait_for(
+                            sim_client.execute(endpoint, sid, name, args),
+                            timeout=tool_timeout_s,
                         )
-                    except SimPoolClientError as exc:
+                    except asyncio.TimeoutError as exc:
                         raise RPentEpisodeError(
-                            f"Tool {calls[0]['name']} failed on {endpoint}: {exc}",
+                            f"Tool {name} on {endpoint} exceeded {tool_timeout_s:g}s",
                             kind="tool_transport",
                         ) from exc
-
-                    if executed.get("infrastructure_error"):
-                        raise RPentEpisodeError(
-                            str(executed["infrastructure_error"]),
-                            kind="tool_transport",
+                    except SimPoolClientError as exc:
+                        kind = (
+                            "tool_transport"
+                            if exc.kind == "tool_infrastructure"
+                            else exc.kind
                         )
+                        raise RPentEpisodeError(
+                            f"Tool {name} failed on {endpoint}: {exc}",
+                            kind=kind,
+                            retryable=exc.retryable,
+                        ) from exc
+                    finally:
+                        tool_s += time.monotonic() - tool_started
+
+                    done = self._execution_done(executed, environment=environment)
                     conv.append_tool_result(
-                        tool_name=calls[0]["name"],
+                        tool_name=name,
                         tool_call_id=calls[0]["id"],
                         text=executed["text"],
                         images=images,
                     )
-                    success = bool(executed["success"])
-                    truncated = bool(executed["truncated"])
-                    done = bool(executed["done"])
                     if "progress_score" in executed:
                         progress_score = executed.get("progress_score")
-                else:
-                    if not done and len(turns) >= max_turns:
-                        reason = "request_limit"
-                    elif success:
-                        reason = "success"
-                    elif truncated:
-                        reason = "environment_step_limit"
-                    elif done:
-                        reason = "terminated"
+                    if done:
+                        reward, success, truncated, reason = self._terminal_outcome(
+                            executed, environment=environment
+                        )
+                        canvas_sha256 = executed.get("canvas_sha256")
+                        break
             finally:
+                cleanup = asyncio.create_task(
+                    self._close_session(client, endpoint, sid)
+                )
                 try:
-                    await asyncio.wait_for(
-                        self._close_session(client, endpoint, sid), timeout=120.0
-                    )
-                except BaseException:
-                    pass
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
 
         if not turns:
             raise RPentEpisodeError(
@@ -737,16 +894,34 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             native_success=success,
             response_truncated=response_truncated,
             turn_response_lengths=turn_response_lengths,
-            environment=env_name,
+            environment=environment,
             progress_score=progress_score,
             process_reward_envs=getattr(self, "_process_reward_envs", frozenset()),
             process_reward_cap=getattr(self, "_process_reward_cap", 0.5),
-            length_penalty_soft_tokens=getattr(self, "_length_penalty_soft_tokens", 3072),
+            length_penalty_soft_tokens=getattr(
+                self, "_length_penalty_soft_tokens", 3072
+            ),
             length_penalty_max_tokens=getattr(self, "_length_penalty_max_tokens", 8192),
             length_penalty_coef=getattr(self, "_length_penalty_coef", 0.0),
             truncation_penalty=getattr(self, "_truncation_penalty", None),
         )
-        reward = reward_info["reward"]
+        if environment == "robopaint":
+            paint_reward = float(reward)
+            reward_info["task_reward"] = paint_reward
+            if (
+                response_truncated
+                and getattr(self, "_truncation_penalty", None) is not None
+            ):
+                reward = float(self._truncation_penalty)
+            else:
+                reward = max(
+                    0.0,
+                    paint_reward
+                    - float(getattr(self, "_length_penalty_coef", 0.0))
+                    * reward_info["length_penalty_phi"],
+                )
+        else:
+            reward = reward_info["reward"]
         for turn in turns:
             turn.reward_score = reward
         raw_seq_len = OmegaConf.select(self.cfg, "runner.seq_length", default=None)
@@ -760,14 +935,20 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             single_turn_outputs=output_turns,
             extra_fields={
                 "success": success,
+                "reward": reward,
                 "truncated": truncated,
                 "task": task,
-                "environment": env_name,
+                "environment": environment,
                 "init_state_id": opened.get("init_state_id"),
                 "terminal": True,
-                "termination_reason": "success" if success else reason,
+                "termination_reason": reason,
+                "canvas_sha256": canvas_sha256,
                 "episode_id": episode_id,
                 "elapsed_s": time.monotonic() - started,
+                "queue_s": queue_s,
+                "open_s": open_s,
+                "tool_s": tool_s,
+                "gen_s": gen_s,
                 "turns": len(turns),
                 "task_reward": reward_info["task_reward"],
                 "progress_score": reward_info["progress_score"],
@@ -790,12 +971,18 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             try:
                 result = await self._run_episode(task)
             except RPentEpisodeError as exc:
+                if not exc.retryable:
+                    raise
                 errors.append(
                     {"type": type(exc).__name__, "kind": exc.kind, "message": str(exc)}
                 )
                 if attempt == retries:
                     runner_cfg = self.cfg.get("runner", None)
-                    is_sync = True if runner_cfg is None else runner_cfg.get("synchronous", True)
+                    is_sync = (
+                        True
+                        if runner_cfg is None
+                        else runner_cfg.get("synchronous", True)
+                    )
                     if not is_sync:
                         self.log_warning(
                             f"Discarding async RPent group after {retries + 1} failed attempts "
@@ -880,6 +1067,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
         traj = rollout_result.extra_fields_traj
         successes = traj["success"]
+        rewards = traj["reward"]
         envs = traj["environment"]
         retry_errors = traj["infra_retry_errors"]
         counts = Counter(error["kind"] for errors in retry_errors for error in errors)
@@ -889,13 +1077,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "__sum__/rpent/infra_retry_attempts": sum(map(len, retry_errors)),
             "__sum__/rpent/infra_retry_episodes": sum(map(bool, retry_errors)),
             "__mean__/rpent/success_rate": (sum(successes), episodes),
+            "__mean__/rpent/mean_reward": (sum(rewards), episodes),
             "__sum__/rpent/episodes": episodes,
-            "__mean__/rpent/turns": (
-                sum(traj["turns"]),
-                episodes,
-            ),
+            "__mean__/rpent/turns": (sum(traj["turns"]), episodes),
             "__mean__/rpent/rows": (rollout_result.num_sequence, episodes),
         }
+        for phase in ("queue_s", "open_s", "tool_s", "gen_s"):
+            if phase in traj:
+                metrics[f"__mean__/rpent/{phase}"] = (sum(traj[phase]), episodes)
         if "task_reward" in traj:
             metrics["__mean__/rpent/task_reward"] = (sum(traj["task_reward"]), episodes)
         if "progress_score" in traj:
@@ -918,6 +1107,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 sum(traj["max_turn_tokens"]),
                 episodes,
             )
+        process_reward_envs = getattr(self, "_process_reward_envs", frozenset())
         for env in sorted(set(envs)):
             env_indices = [i for i, e in enumerate(envs) if e == env]
             n_env = len(env_indices)
@@ -925,7 +1115,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 sum(successes[i] for i in env_indices),
                 n_env,
             )
-            if "progress_score" in traj and env in self._process_reward_envs:
+            metrics[f"__mean__/rpent/{env}/mean_reward"] = (
+                sum(rewards[i] for i in env_indices),
+                n_env,
+            )
+            if "progress_score" in traj and env in process_reward_envs:
                 metrics[f"__mean__/rpent/{env}/progress_score"] = (
                     sum(traj["progress_score"][i] for i in env_indices),
                     n_env,
@@ -935,7 +1129,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     sum(bool(traj["response_truncated"][i]) for i in env_indices),
                     n_env,
                 )
-        for kind in _RETRY_KINDS:
+        for kind in sorted(set(_RETRY_KINDS) | counts.keys()):
             metrics[f"__mean__/rpent/infra_retries/{kind}"] = (counts[kind], episodes)
         return metrics
 

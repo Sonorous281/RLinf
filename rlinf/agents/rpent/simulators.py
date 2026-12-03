@@ -25,7 +25,16 @@ from omegaconf import DictConfig
 from torch.utils.data import ConcatDataset
 
 _SIMULATORS = frozenset(
-    {"libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab", "maniskill"}
+    {
+        "libero",
+        "robotwin",
+        "robocasa",
+        "robodojo",
+        "metaworld",
+        "robolab",
+        "maniskill",
+        "robopaint",
+    }
 )
 
 
@@ -38,6 +47,9 @@ class SimulatorSpec:
     train_data_paths: str | list[str]
     rollout_groups: int
     sampling_groups: int
+    max_actions_per_call: int | None = None
+    max_episode_steps: int | None = None
+    image_size: int | None = None
 
 
 def episode_task(answer: str | list[str]) -> dict:
@@ -47,6 +59,15 @@ def episode_task(answer: str | list[str]) -> dict:
     if len(answer) != 1:
         raise ValueError(f"Expected 1 task manifest in answer, got {len(answer)}")
     return json.loads(answer[0])
+
+
+def _positive_option(entry: DictConfig, name: str, option: str) -> int | None:
+    value = entry.get(option)
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError(
+            f"env.rpent.{name}.{option} must be a positive integer, got {value!r}"
+        )
+    return value
 
 
 def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
@@ -111,6 +132,7 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
         quotas[field_name] = [v // group_size for v in values]
 
     result: dict[str, SimulatorSpec] = {}
+    defaults = (cfg.get("tools") or {}).get("rpent") or {}
     for idx, (name, entry) in enumerate(settings.items()):
         if name not in _SIMULATORS:
             raise ValueError(f"Unknown RPent simulator {name!r}")
@@ -120,12 +142,28 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
         cand = quotas["sampling_episodes"][idx]
         if not async_mode and cand < eff:
             raise ValueError(f"env.rpent.{name} needs sampling_groups >= {eff}")
+        max_actions = _positive_option(entry, name, "max_actions_per_call")
+        if name == "robopaint":
+            effective = (
+                max_actions
+                if max_actions is not None
+                else defaults.get("max_actions_per_call")
+            )
+            if effective is not None and (
+                type(effective) is not int or not 1 <= effective <= 32
+            ):
+                raise ValueError(
+                    f"RoboPaint max_actions_per_call must be an integer in [1, 32], got {effective!r}"
+                )
         result[name] = SimulatorSpec(
             name=name,
             endpoint=endpoint,
             train_data_paths=paths if isinstance(paths, str) else list(paths),
             rollout_groups=eff,
             sampling_groups=cand,
+            max_actions_per_call=max_actions,
+            max_episode_steps=_positive_option(entry, name, "max_episode_steps"),
+            image_size=_positive_option(entry, name, "image_size"),
         )
     return result
 

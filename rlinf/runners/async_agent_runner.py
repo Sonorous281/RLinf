@@ -82,17 +82,15 @@ class AsyncAgentRunner(AgentRunner):
         session_servers: Optional[list["SessionServerWorker"]] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        assert placement.is_disaggregated or getattr(placement, "is_collocated", False), (
-            "AsyncAgentRunner requires collocated or disaggregated placement."
-        )
+        assert placement.is_disaggregated or getattr(
+            placement, "is_collocated", False
+        ), "AsyncAgentRunner requires collocated or disaggregated placement."
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
             "group filtering runs in the RolloutBufferWorker instead."
         )
-        assert not (
-            cfg.algorithm.recompute_logprobs and session_servers is not None
-        ), (
+        assert not (cfg.algorithm.recompute_logprobs and session_servers is not None), (
             "AsyncAgentRunner: recompute_logprobs is not supported with "
             "session_server enabled."
         )
@@ -567,6 +565,12 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/dropped_groups"] = buffer_metrics[
                     "dropped_groups"
                 ]
+                for key in (
+                    "received_groups",
+                    "equal_reward_drop_rate",
+                    "rpent_failure_rate",
+                ):
+                    rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
                 for key, value in buffer_metrics.items():
                     # Per-reason drop counts arrive as dropped_{reason}, and
                     # multi-task buffer metrics arrive as batch_task_count/<env>,

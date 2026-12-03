@@ -28,6 +28,8 @@ This example trains Vision-Language-Action reasoning models (`Qwen3.5-4B` throug
 | `train_qwen3.5_4b_rpent_grpo_5env.yaml` | **4B** (Sync 5-Env) | Sync GRPO + oversampling | 5 (`libero`..`metaworld`) | Overlay on base: `bs=5 × G=8` (`1` group/env, oversampled `10 × 8`) |
 | `train_qwen3.5_4b_rpent_grpo_48gpu.yaml` | **4B** (`4` RL nodes = `32× H100` + dedicated Sim nodes) | Sync GRPO + oversampling | `libero`, `robotwin` | Overlay on base: Rollout `TP=1` (32 replicas), Actor `TP=2, DP=16`, `32 × 8` oversampled `48 × 8 = 384`, collocated `/pool/{sleep,wake}` |
 | `train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml` | **4B** (`4` RL nodes = `32× H100` + dedicated Sim nodes) | Collocated Async GRPO | `libero`, `robotwin` | Overlay on `48gpu`: `reject_equal_reward=true`, `max_inflight/buffered=54/86`, `save_interval=3`, CUDA graphs enabled |
+| [RoboPaint single-reference config](config/train_qwen3.5_4b_rpent_robopaint_smoke.yaml) | **4B** (`2` training GPUs) | Sync GRPO | `robopaint` | One group of two episodes, actor TP 2 and DP 1 |
+| [RoboPaint mixed cluster config](config/train_qwen3.5_4b_rpent_robopaint_cluster.yaml) | **4B** (`2` nodes, `16` training GPUs) | Collocated Async GRPO | `libero`, `robopaint` | Four groups of four episodes per simulator |
 
 ## Harness v2 Protocol Highlights (F1–F5)
 
@@ -117,6 +119,84 @@ RPENT_ROOT=/path/to/rpent_ppo RPENT_MODEL_PATH=/path/to/Qwen3.5-4B-SFT \
   --config-name train_qwen3.5_4b_rpent_async_grpo \
   runner.max_steps=100
 ```
+
+## Run RoboPaint
+
+Use the RPent simulator service to train on a versioned RoboPaint catalog. Set `ROBOPAINT_DATASET_ROOT` on each simulator worker to the shared dataset root. Each catalog row identifies the dataset version, reference path and SHA-256. Stage 2 also identifies a subject mask. The worker verifies both assets before opening Unity. Follow the [RPent simulator setup](https://github.com/zhexuanxu/RPent/blob/rpent-harness-v2/robots/rl/README.md) for the renderer and dedicated reward service.
+
+### Check One Reference
+
+Put the released catalog at `data/robopaint/catalog.jsonl` inside the RLinf checkout. Select one reference and build its training JSONL from the catalog metadata.
+
+```bash
+mkdir -p data/robopaint-smoke
+head -n 1 data/robopaint/catalog.jsonl > data/robopaint-smoke/catalog.jsonl
+python examples/agent/rpent/prepare_tasks.py \
+  --robopaint-catalog data/robopaint-smoke/catalog.jsonl \
+  --output-dir data/robopaint-smoke
+```
+
+Start the RoboPaint pool with `--workers 2`. Set `ROBOPAINT_POOL_URL` if its endpoint differs from `http://127.0.0.1:28567`. With `RPENT_ROOT` and `RPENT_MODEL_PATH` set as above, launch the single-step configuration.
+
+```bash
+bash examples/agent/rpent/run_train.sh \
+  --config-name train_qwen3.5_4b_rpent_robopaint_smoke
+```
+
+One reference supplies a group of two episodes. Sampling and rollout groups are both set to one. The config replaces the inherited pool map with RoboPaint and sets the history compaction threshold to 12,000 tokens. Add `--cfg job --resolve` to inspect the resolved YAML without starting the run.
+
+### Configure Mixed Training
+
+The cluster config uses separate LIBERO and RoboPaint simulator pools. Start each pool with `--workers 16` and set `LIBERO_POOL_URL` and `ROBOPAINT_POOL_URL` to their reachable addresses. The rollout admits eight groups per step. Set `LIBERO_TRAIN_PATH` to the prepared LIBERO JSONL when it differs from `data/libero/train.jsonl`.
+
+Prepare the full RoboPaint training pool from the same catalog.
+
+```bash
+python examples/agent/rpent/prepare_tasks.py \
+  --robopaint-catalog data/robopaint/catalog.jsonl \
+  --output-dir data/robopaint
+```
+
+The launcher uses `data/robopaint/train.jsonl` by default. To train on the standard 600-task subset from `robopaint-20261202-v2`, point the RLinf launcher to the packaged training JSONL.
+
+```bash
+ROBOPAINT_RELEASE_DIR=/path/to/robopaint-20261202-v2
+export ROBOPAINT_TRAIN_PATH="$ROBOPAINT_RELEASE_DIR/rlinf/train_600.jsonl"
+```
+
+The manifest contains 200 tasks per stage. Reference and mask paths are relative to the release root. Set `ROBOPAINT_DATASET_ROOT` to that root on each simulator worker, using the worker's mount path.
+
+Launch on the Ray head node.
+
+```bash
+bash examples/agent/rpent/run_train.sh \
+  --config-name train_qwen3.5_4b_rpent_robopaint_cluster
+```
+
+The template runs asynchronously. For a synchronous run, set `runner.async_mode=false` and `runner.synchronous=true` together. Both configs assign the entire `env.rpent` map. When supplying a pool map on the command line, clear the inherited map with `~env.rpent` first. For example, the single-reference config accepts `'~env.rpent' '+env.rpent=${robopaint_smoke_pools}'`.
+
+The resolved RoboPaint entry for mixed training has this shape.
+
+```yaml
+env:
+  rpent:
+    robopaint:
+      endpoint: http://127.0.0.1:28567
+      train_data_paths: data/robopaint/train.jsonl
+      rollout_episodes: 16
+      sampling_episodes: 16
+      max_actions_per_call: 16
+      max_episode_steps: 32
+      image_size: 512
+```
+
+### Read the Episode Results
+
+RoboPaint returns a continuous reward from `0.0` to `1.0`. `submit_painting` and the environment step limit score the canvas. An exhausted request budget receives `0.0`. The sample configs allow 80 requests and 32 successful environment steps. A lower per-task horizon in the catalog takes precedence. RoboPaint supports `view_env`, `execute_actions`, and `submit_painting`. The configs send up to 16 actions per call and request 512-pixel model images.
+
+Compare `rpent/mean_reward` and `rpent/robopaint/mean_reward` with the actor's `reward_scores_traj`. Those means use admitted episodes. Synchronous candidate failure and cancellation rates use `rpent/candidates_settled`. Async buffer failure and equal-reward drop rates use `rollout/buffer/received_groups`. Queue, simulator-open, tool and model-generation timings are reported separately.
+
+Before increasing the synchronous sampling batch size above the rollout batch size, compare the same tasks at both settings. Record episode duration, steps before submission, and termination reasons for the admitted groups. Early group completion determines admission during oversampling, so faster strategies can appear more often in the training batch.
 
 ---
 

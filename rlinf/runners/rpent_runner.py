@@ -21,12 +21,13 @@ import json
 import logging
 import math
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
 import torch
+from omegaconf import DictConfig
 from torch.utils.data import RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -42,6 +43,33 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.runner_utils import check_progress
 
 logger = logging.getLogger(__name__)
+
+
+def validate_rpent_runner_mode(runner: DictConfig) -> bool:
+    """Validate which runner handles exhausted simulator retries before launch."""
+    async_mode = runner.get("async_mode", False)
+    synchronous = runner.get("synchronous", True)
+    if (
+        type(async_mode) is not bool
+        or type(synchronous) is not bool
+        or async_mode == synchronous
+    ):
+        raise ValueError(
+            "RPent requires (runner.async_mode, runner.synchronous) to be "
+            f"(false, true) or (true, false), got ({async_mode!r}, {synchronous!r})"
+        )
+    return async_mode
+
+
+def _environment_rewards(metrics: dict[str, float]) -> str:
+    means = [
+        f"{name.split('/')[1]}={value:.6f}"
+        for name, value in sorted(metrics.items())
+        if name.startswith("rpent/")
+        and name.endswith("/mean_reward")
+        and name.count("/") == 2
+    ]
+    return f" ({', '.join(means)})" if means else ""
 
 
 def _aggregate_metrics(raw_metrics_list: list[dict[str, Any]]) -> dict[str, float]:
@@ -63,6 +91,19 @@ def _aggregate_metrics(raw_metrics_list: list[dict[str, Any]]) -> dict[str, floa
         den = mean_den[name]
         result[name] = num / den if den > 0 else 0.0
     return result
+
+
+def _candidate_event_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
+    """Count settled candidate outcomes independently of admitted episodes."""
+    counts = Counter(record["status"] for record in records)
+    observed = len(records)
+    return {
+        "rpent/candidates_settled": float(observed),
+        "rpent/candidate_cancel_rate": counts["cancelled"] / observed
+        if observed
+        else 0.0,
+        "rpent/candidate_failure_rate": counts["error"] / observed if observed else 0.0,
+    }
 
 
 def validate_sim_pool_capacity(
@@ -460,14 +501,16 @@ class RPentGRPORunner(AgentRunner):
                 selection_error=selection_error,
             )
 
-        if selection_error is not None:
-            self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
-            raise selection_error
-
         all_records = [rec for worker in cleanup for rec in worker["candidates"]]
+        candidate_metrics = _candidate_event_metrics(all_records)
         errors = [rec for rec in all_records if rec["status"] == "error"]
-        if errors:
+        if selection_error is not None or errors:
             self.agent_loop.admit_rollout_candidates(cohort_id, None).wait()
+            logger.error(
+                "RPent cohort %s candidate outcomes: %s", cohort_id, candidate_metrics
+            )
+            if selection_error is not None:
+                raise selection_error
             raise RuntimeError(
                 f"Infrastructure failures cannot be masked by oversampling: {errors}"
             )
@@ -479,6 +522,7 @@ class RPentGRPORunner(AgentRunner):
             group_size=group_size,
         )
         agent_metrics = _aggregate_metrics(raw_metrics)
+        agent_metrics.update(candidate_metrics)
         agent_metrics["rpent/oversample_candidates"] = float(expected_candidates)
         agent_metrics["rpent/zero_variance_groups"] = float(
             sum(len(set(g["rewards"])) == 1 for g in group_summaries)
@@ -657,11 +701,13 @@ class RPentGRPORunner(AgentRunner):
                     )
 
                 logger.info(
-                    "Step %d/%d | success_rate=%.2f%% | turns=%.1f | rows=%.1f | "
+                    "Step %d/%d | success_rate=%.2f%% | mean_reward=%.6f%s | turns=%.1f | rows=%.1f | "
                     "rollout=%.1fs | train=%.1fs | sync=%.1fs | loss=%.4f",
                     self.global_steps,
                     self.max_steps,
                     100.0 * agent_metrics.get("rpent/success_rate", 0.0),
+                    agent_metrics.get("rpent/mean_reward", 0.0),
+                    _environment_rewards(agent_metrics),
                     agent_metrics.get("rpent/turns", 0.0),
                     agent_metrics.get("rpent/rows", 0.0),
                     time_metrics.get("rollout", 0.0),
@@ -719,7 +765,9 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
             # In async mode each simulator's sampling_groups reflects its own
             # max_inflight_per_task capacity (validated per-pool inside
             # validate_sim_pool_capacity).
-            sampling_groups = sum(spec.sampling_groups for spec in self.simulators.values())
+            sampling_groups = sum(
+                spec.sampling_groups for spec in self.simulators.values()
+            )
         else:
             sampling_groups = max_inflight
         validate_sim_pool_capacity(
@@ -745,17 +793,17 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
         loss = last_train.get(
             "actor/final_loss", last_train.get("actor/total_loss", float("nan"))
         )
-        stale_mean = rollout_metrics.get(
-            "rollout/data_staleness/mean", float("nan")
-        )
+        stale_mean = rollout_metrics.get("rollout/data_staleness/mean", float("nan"))
         stale_max = rollout_metrics.get("rollout/data_staleness/max", float("nan"))
         logger.info(
-            "Async Step %d/%d | success_rate=%.2f%% | turns=%.1f | rows=%.1f | "
+            "Async Step %d/%d | success_rate=%.2f%% | mean_reward=%.6f%s | turns=%.1f | rows=%.1f | "
             "wait_data=%.1fs | pause=%.1fs | offload=%.1fs | train=%.1fs | "
             "sync=%.1fs | step=%.1fs | staleness=%.2f/%.0f | loss=%.4f",
             self.global_steps,
             self.max_steps,
             100.0 * agent_metrics.get("rpent/success_rate", 0.0),
+            agent_metrics.get("rpent/mean_reward", 0.0),
+            _environment_rewards(agent_metrics),
             agent_metrics.get("rpent/turns", 0.0),
             agent_metrics.get("rpent/rows", 0.0),
             time_metrics.get("wait_data", 0.0),

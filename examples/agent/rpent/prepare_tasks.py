@@ -18,9 +18,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 EPISODE_SUITES = ("libero_goal", "libero_spatial", "libero_object")
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+_ROBOPAINT_STAGE_DIRS = {"stage1": 1, "stage2": 2, "stage3": 3}
 
 
 def state_digest(state) -> str:
@@ -271,9 +274,7 @@ def write_robodojo_tasks(args: argparse.Namespace) -> None:
     """Expand RoboDojo task names across official seeds (0..2) and layouts (0..19)."""
     source = args.robodojo_tasks
     if source.is_dir():
-        task_names = sorted(
-            p.stem for p in source.glob("*.yml") if p.stem != "_task"
-        )
+        task_names = sorted(p.stem for p in source.glob("*.yml") if p.stem != "_task")
     else:
         raw = json.loads(source.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
@@ -322,6 +323,120 @@ def write_robodojo_tasks(args: argparse.Namespace) -> None:
             "task_count": len(task_names),
             "seeds": seeds,
             "layouts": layouts,
+        },
+    )
+
+
+def _robopaint_image(task: dict, path_key: str, digest_key: str) -> tuple[str, str]:
+    path = task.get(path_key)
+    digest = task.get(digest_key)
+    if (
+        not isinstance(path, str)
+        or "\\" in path
+        or ":" in path
+        or "\0" in path
+        or any(part in {"", ".", ".."} for part in path.split("/"))
+    ):
+        raise ValueError(f"{path_key} must be a relative POSIX path within the dataset")
+    if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+        raise ValueError(f"{digest_key} must be a SHA-256 digest")
+    return path, digest.lower()
+
+
+def _robopaint_catalog_task(task: dict) -> tuple[str, dict]:
+    if (
+        not isinstance(task, dict)
+        or task.get("environment", "robopaint") != "robopaint"
+    ):
+        raise ValueError("Expected a RoboPaint task object")
+    metadata = {}
+    for key in ("task_name", "goal", "dataset_version"):
+        value = task.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a nonempty string")
+        metadata[key] = value
+    seed = task.get("seed", 107)
+    budget = task.get("max_steps_per_attempt", 32)
+    attempts = task.get("max_attempts", 1)
+    if type(seed) is not int or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    if (
+        type(attempts) is not int
+        or attempts != 1
+        or type(budget) is not int
+        or not 1 <= budget <= 96
+    ):
+        raise ValueError("RoboPaint requires one attempt with 1 to 96 native steps")
+    reference, digest = _robopaint_image(task, "reference_image", "reference_sha256")
+    inferred_stage = _ROBOPAINT_STAGE_DIRS.get(reference.partition("/")[0])
+    stage = task.get("stage", inferred_stage)
+    if stage is not None and (type(stage) is not int or stage not in (1, 2, 3)):
+        raise ValueError("stage must be 1, 2, or 3")
+    if inferred_stage is not None and stage != inferred_stage:
+        raise ValueError(f"stage {stage} does not match path {reference!r}")
+    normalized = {
+        "environment": "robopaint",
+        **metadata,
+        "seed": seed,
+        "max_attempts": attempts,
+        "max_steps_per_attempt": budget,
+        "reference_image": reference,
+        "reference_sha256": digest,
+    }
+    if stage is not None:
+        normalized["stage"] = stage
+    has_mask = (
+        task.get("subject_mask") is not None
+        or task.get("subject_mask_sha256") is not None
+    )
+    if stage in (1, 3) and has_mask:
+        raise ValueError(f"Stage {stage} does not use a subject mask")
+    if stage == 2 or has_mask:
+        mask, mask_digest = _robopaint_image(
+            task, "subject_mask", "subject_mask_sha256"
+        )
+        normalized.update(subject_mask=mask, subject_mask_sha256=mask_digest)
+    query_id = (
+        f"robopaint:{metadata['dataset_version']}:{metadata['task_name']}:seed{seed}"
+    )
+    return query_id, normalized
+
+
+def write_robopaint_tasks(args: argparse.Namespace) -> None:
+    """Convert a catalog into ReasoningDataset rows using manifest metadata only."""
+    source = args.robopaint_catalog
+    raw = source.read_bytes()
+    rows, versions, query_ids = [], set(), set()
+    for number, line in enumerate(raw.decode("utf-8-sig").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            query_id, task = _robopaint_catalog_task(json.loads(line))
+            if query_id in query_ids:
+                raise ValueError(f"duplicate task identity {query_id}")
+        except ValueError as exc:
+            raise ValueError(f"{source}:{number}: {exc}") from exc
+        query_ids.add(query_id)
+        versions.add(task["dataset_version"])
+        rows.append(
+            {
+                "query_id": query_id,
+                "prompt": task["goal"],
+                "answer": json.dumps(task, sort_keys=True),
+            }
+        )
+    if not rows:
+        raise ValueError(f"{source} contains no RoboPaint tasks")
+    write_task_pool(
+        args.output_dir,
+        args.split,
+        rows,
+        {
+            "environment": "robopaint",
+            "source": source.name,
+            "catalog_sha256": hashlib.sha256(raw).hexdigest(),
+            "task_count": len(rows),
+            "dataset_versions": sorted(versions),
         },
     )
 
@@ -395,6 +510,9 @@ def main() -> None:
         action="store_true",
         help="Prepare LIBERO-Long (libero_10) suite tasks",
     )
+    mode.add_argument(
+        "--robopaint-catalog", type=Path, help="RPent RoboPaint JSONL catalog"
+    )
     parser.add_argument(
         "--layouts",
         default="0-19",
@@ -430,6 +548,11 @@ def main() -> None:
         write_maniskill_tasks(args)
     elif args.robotwin_seeds is not None:
         write_robotwin_tasks(args)
+    elif args.robopaint_catalog is not None:
+        try:
+            write_robopaint_tasks(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     else:
         if args.libero_10:
             args.suites = ("libero_10",)
