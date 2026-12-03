@@ -176,7 +176,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             else None
         )
         self._http: httpx.AsyncClient | None = None
-        self._latest_rollout_version: int | None = None
+        self._latest_rollout_version: int = 0
         self._cohort_coord = SyncCohortCoordinator(self)
         precision = OmegaConf.select(
             cfg, "actor.model.precision", default=None
@@ -231,6 +231,25 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self._max_turns_per_env: dict[str, int] = {
             str(k): int(v) for k, v in (raw_max_turns_per_env or {}).items()
         }
+        raw_ep_timeout_per_env = cfg.agentloop.get("episode_timeout_s_per_env", None)
+        if raw_ep_timeout_per_env is not None:
+            raw_ep_timeout_per_env = OmegaConf.to_container(
+                raw_ep_timeout_per_env, resolve=True
+            )
+        self._episode_timeout_s_per_env: dict[str, float] = {
+            str(k): float(v) for k, v in (raw_ep_timeout_per_env or {}).items()
+        }
+        raw_tool_timeout_per_env = cfg.tools.rpent.get("tool_timeout_s_per_env", None)
+        if raw_tool_timeout_per_env is not None:
+            raw_tool_timeout_per_env = OmegaConf.to_container(
+                raw_tool_timeout_per_env, resolve=True
+            )
+        self._tool_timeout_s_per_env: dict[str, float] = {
+            str(k): float(v) for k, v in (raw_tool_timeout_per_env or {}).items()
+        }
+        self._interrupt_turn_on_timeout = bool(
+            cfg.agentloop.get("interrupt_turn_on_timeout", True)
+        )
         self.extra_keys_traj = [
             "success",
             "reward",
@@ -290,6 +309,22 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         if env_name and env_name in per_env:
             return per_env[env_name]
         return int(self.cfg.agentloop.max_turns)
+
+    def _episode_timeout_for(self, env_name: str | None) -> float:
+        per_env = getattr(self, "_episode_timeout_s_per_env", None) or {}
+        if env_name and env_name in per_env:
+            return per_env[env_name]
+        return float(self.cfg.agentloop.get("episode_timeout_s", 7200))
+
+    def _tool_timeout_for(self, env_name: str | None) -> float:
+        per_env = getattr(self, "_tool_timeout_s_per_env", None) or {}
+        if env_name and env_name in per_env:
+            return per_env[env_name]
+        return float(
+            self.cfg.tools.rpent.get(
+                "tool_timeout_s", self._episode_timeout_for(env_name)
+            )
+        )
 
     def _endpoint_for(self, task: dict[str, Any]) -> str:
         env = task.get("environment")
@@ -658,13 +693,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         endpoint = self._endpoint_for(task)
         client = self._client()
         sim_client = SimPoolClient(client)
-        episode_timeout_s = float(self.cfg.agentloop.get("episode_timeout_s", 7200))
+        task_env = task.get("environment")
+        episode_timeout_s = self._episode_timeout_for(task_env)
         rpent_cfg = self.cfg.tools.rpent
-        tool_timeout_s = float(
-            rpent_cfg.get(
-                "tool_timeout_s", self.cfg.agentloop.get("episode_timeout_s", 3600)
-            )
-        )
+        tool_timeout_s = self._tool_timeout_for(task_env)
         open_timeout_s = float(rpent_cfg.get("open_timeout_s", tool_timeout_s))
         queue_timeout_s = float(rpent_cfg.get("queue_timeout_s", open_timeout_s))
         turns: list[AgentLoopOutput] = []
@@ -700,6 +732,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             try:
                 environment = self._opening_environment(opened, task)
                 max_turns = self._max_turns_for(environment)
+                episode_timeout_s = self._episode_timeout_for(environment)
+                tool_timeout_s = self._tool_timeout_for(environment)
                 progress_score = opened.get("progress_score")
                 try:
                     conv = EpisodeConversation(
@@ -744,6 +778,20 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             kind="episode_timeout",
                         )
                     gen_started = time.monotonic()
+                    interrupt_on_timeout = bool(
+                        getattr(
+                            self,
+                            "_interrupt_turn_on_timeout",
+                            self.cfg.agentloop.get("interrupt_turn_on_timeout", True),
+                        )
+                    )
+                    sample_coro = self._sample_turn(
+                        episode_id=episode_id,
+                        turn_idx=len(turns),
+                        conv=conv,
+                        history=history,
+                        weight_version=weight_version,
+                    )
                     try:
                         (
                             turn_output,
@@ -751,17 +799,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             message,
                             finish,
                             weight_version,
-                        ) = await asyncio.wait_for(
-                            self._sample_turn(
-                                episode_id=episode_id,
-                                turn_idx=len(turns),
-                                conv=conv,
-                                history=history,
-                                weight_version=weight_version,
-                            ),
-                            timeout=remaining,
+                        ) = (
+                            await asyncio.wait_for(sample_coro, timeout=remaining)
+                            if interrupt_on_timeout
+                            else await sample_coro
                         )
                     except asyncio.TimeoutError:
+                        gen_s += max(0.0, time.monotonic() - gen_started)
                         if environment == "robopaint":
                             reason = "episode_timeout"
                             break
@@ -769,9 +813,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"Episode {episode_id} exceeded active timeout {episode_timeout_s:.0f}s",
                             kind="episode_timeout",
                         ) from None
-                    finally:
-                        sample_dt = max(0.0, time.monotonic() - gen_started)
-                        gen_s += sample_dt
+                    sample_dt = max(0.0, time.monotonic() - gen_started)
                     # Exclude collocated training pause time from episode active timeout:
                     # a generate call that slept across a rollout pause / weight sync
                     # either splits mid-turn (version_end > version_start) or resumes
@@ -791,9 +833,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     if spanned_weight_bump:
                         sample_dt = min(sample_dt, 120.0)
+                    gen_s += sample_dt
                     if v_end is not None:
                         last_seen_version = v_end
-                        cur_latest = getattr(self, "_latest_rollout_version", None)
+                        cur_latest = getattr(self, "_latest_rollout_version", 0)
                         if cur_latest is None or v_end > cur_latest:
                             self._latest_rollout_version = v_end
                     active_elapsed_s += sample_dt

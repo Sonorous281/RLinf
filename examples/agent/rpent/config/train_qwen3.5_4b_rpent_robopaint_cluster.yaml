@@ -39,7 +39,7 @@ robopaint_cluster_pools:
     rollout_episodes: 16
     sampling_episodes: 16
   robopaint:
-    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://127.0.0.1:28567}
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://127.0.0.1:28566}
     train_data_paths: ${oc.env:ROBOPAINT_TRAIN_PATH,data/robopaint/train.jsonl}
     rollout_episodes: 16
     sampling_episodes: 16

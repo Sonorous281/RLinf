@@ -1,0 +1,276 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for RoboPaint 3-stage integration, timeout safety, and sampler metrics."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+from rlinf.agents.rpent.simulators import mixed_simulators
+from rlinf.workers.agent.agent_loop import AgentLoopOutput
+from rlinf.workers.rollout_buffer.difficulty_sampler import (
+    DifficultySamplerConfig,
+    HierarchicalDifficultySampler,
+)
+from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
+
+_CONFIG_DIR = str(
+    (
+        Path(__file__).resolve().parents[2] / "examples" / "agent" / "rpent" / "config"
+    ).resolve()
+)
+
+
+@pytest.mark.parametrize(
+    ("config_name", "expected_envs", "expected_paint_substrings"),
+    [
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_88gpu",
+            {"robolab", "robopaint", "maniskill", "libero", "metaworld"},
+            ["robopaint/stage1/train.jsonl"],
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_88gpu",
+            {
+                "robolab",
+                "robotwin",
+                "robodojo",
+                "robopaint",
+                "maniskill",
+                "libero",
+                "metaworld",
+            },
+            ["robopaint/stage1/train.jsonl", "robopaint/stage2/train.jsonl"],
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_88gpu",
+            {
+                "robolab",
+                "robotwin",
+                "robodojo",
+                "robopaint",
+                "maniskill",
+                "libero",
+                "metaworld",
+            },
+            ["robopaint/stage2/train.jsonl", "robopaint/stage3/train.jsonl"],
+        ),
+    ],
+)
+def test_robopaint_3stage_88gpu_configs_compose_and_avoid_port_collisions(
+    config_name: str,
+    expected_envs: set[str],
+    expected_paint_substrings: list[str],
+) -> None:
+    with initialize_config_dir(config_dir=_CONFIG_DIR, version_base=None):
+        cfg = compose(config_name=config_name)
+    specs = mixed_simulators(cfg)
+    assert set(specs) == expected_envs
+    assert specs["robopaint"].endpoint.endswith(":28566")
+    assert specs["maniskill"].endpoint.endswith(":28567")
+    assert specs["robopaint"].max_actions_per_call == 16
+    assert specs["robopaint"].max_episode_steps == 32
+    assert specs["robopaint"].image_size == 512
+    assert cfg.agentloop.max_turns_per_env.robopaint == 80
+    assert cfg.agentloop.interrupt_turn_on_timeout is False
+
+    paths = specs["robopaint"].train_data_paths
+    if isinstance(paths, str):
+        paths = [paths]
+    assert len(paths) == len(expected_paint_substrings)
+    for actual, want in zip(paths, expected_paint_substrings, strict=True):
+        assert actual.endswith(want)
+
+
+def test_rollout_buffer_sampler_metrics_use_sampler_prefix() -> None:
+    buf = object.__new__(RolloutBuffer)
+    buf._ongoing_wait_start = None
+    buf._ongoing_wait_reason = None
+    buf._metrics_window_start = 0.0
+    buf._step_issued_groups = 0
+    buf._step_received_groups = 0
+    buf._step_dropped_groups = 0
+    buf._step_dropped_by_reason = {}
+    buf._step_batch_task_counts = {}
+    buf._step_admission_wait = {"buffer_full": 0.0, "inflight_limit": 0.0}
+    buf._step_batch_issue_versions = 0
+    buf._step_batch_oldest_issue_version_ratio = 0.0
+    buf.task_names_order = ["robolab"]
+    buf.tasks = {
+        "robolab": {
+            "repeatedly_dropped_samples": set(),
+            "buffer": [],
+            "inflight": {},
+        }
+    }
+    buf.release_step = 3
+    buf._task_buffered = lambda _name: 0
+    buf._task_inflight = lambda _name: 0
+    buf.inflight_groups = lambda: 0
+    buf._inflight_group_limit = lambda: 8
+    buf.total_buffered = lambda: 0
+    sampler = HierarchicalDifficultySampler(
+        [{"query_id": f"q{i}"} for i in range(4)],
+        DifficultySamplerConfig(enabled=True),
+    )
+    buf.task_samplers = {"robolab": sampler}
+    buf.single_sampler = None
+
+    metrics = buf.get_step_metrics()
+    assert any(k.startswith("sampler/robolab/") for k in metrics)
+    assert not any(k.startswith("rollout/buffer/sampler/") for k in metrics)
+
+
+def test_agent_loop_pause_safe_timeout_does_not_cancel_inflight_weight_bump() -> None:
+    worker = object.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"synchronous": False, "async_mode": True, "seq_length": 4096},
+            "algorithm": {"group_size": 2},
+            "data": {"rollout_batch_size": 1},
+            "env": {
+                "rpent": {
+                    "robopaint": {
+                        "endpoint": "http://paint.invalid",
+                        "train_data_paths": "/tmp/train.jsonl",
+                        "max_actions_per_call": 16,
+                        "max_episode_steps": 32,
+                        "image_size": 512,
+                    }
+                }
+            },
+            "tools": {
+                "rpent": {
+                    "tool_timeout_s": 5.0,
+                    "queue_timeout_s": 5.0,
+                    "open_timeout_s": 5.0,
+                }
+            },
+            "agentloop": {
+                "max_turns": 4,
+                "episode_timeout_s": 0.05,
+                "interrupt_turn_on_timeout": False,
+                "merge_prefix_turns": False,
+            },
+        }
+    )
+    worker._simulators = mixed_simulators(worker.cfg)
+    worker._episode_sem = None
+    worker._compaction = None
+    worker._thinking_enabled = True
+    worker._latest_rollout_version = 0
+    worker._interrupt_turn_on_timeout = False
+    worker._episode_timeout_s_per_env = {"robopaint": 0.05}
+    worker._tool_timeout_s_per_env = {"robopaint": 5.0}
+    worker.agentic_tokenizer = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 0)
+    )
+    worker.log_warning = lambda _: None
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions/open":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "p1",
+                    "system_prompt": "Paint",
+                    "user_message": "Go",
+                    "initial_observation": "Blank",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "submit_painting",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {},
+                                    "additionalProperties": False,
+                                },
+                            },
+                        }
+                    ],
+                    "environment": "robopaint",
+                    "done": False,
+                    "success": False,
+                },
+            )
+        if request.url.path.endswith("/execute"):
+            return httpx.Response(
+                200,
+                json={
+                    "text": "Submitted",
+                    "done": True,
+                    "success": True,
+                    "reward": 0.61,
+                    "termination_reason": "submit_painting",
+                    "canvas_sha256": "a" * 64,
+                },
+            )
+        return httpx.Response(200, json={"closed": True})
+
+    async def slow_paused_turn(**_):
+        # Exceeds episode_timeout_s=0.05, simulating a collocated Megatron pause
+        # where weight version bumps from 0 -> 1.
+        await asyncio.sleep(0.12)
+        turn = AgentLoopOutput(
+            prompt_ids=[1, 2],
+            response_ids=[3, 4],
+            response_mask=[1, 1],
+            version_start=0,
+            version_end=1,
+        )
+        call = {"id": "c1", "name": "submit_painting", "arguments": {}}
+        msg = {
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "submit_painting", "arguments": "{}"}}
+            ],
+        }
+        return turn, [call], msg, "stop", 1
+
+    worker._sample_turn = slow_paused_turn
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            out = await worker.run_one_query(
+                [],
+                [
+                    json.dumps(
+                        {
+                            "environment": "robopaint",
+                            "task_name": "t1",
+                            "dataset_version": "v2",
+                            "reference_image": "stage1/t1/reference.png",
+                            "reference_sha256": "0" * 64,
+                            "seed": 107,
+                        }
+                    )
+                ],
+            )
+        assert out.extra_fields["termination_reason"] == "submit_painting"
+        assert out.extra_fields["reward"] == 0.61
+        assert worker._latest_rollout_version == 1
+
+    asyncio.run(scenario())

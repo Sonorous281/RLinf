@@ -906,10 +906,10 @@ class RolloutBuffer:
         if self.task_samplers:
             for name, sampler in self.task_samplers.items():
                 for mk, mv in sampler.metrics(self.release_step).items():
-                    metrics[f"rollout/buffer/sampler/{name}/{mk}"] = mv
+                    metrics[f"sampler/{name}/{mk}"] = mv
         elif self.single_sampler is not None:
             for mk, mv in self.single_sampler.metrics(self.release_step).items():
-                metrics[f"rollout/buffer/sampler/{mk}"] = mv
+                metrics[f"sampler/{mk}"] = mv
         return metrics
 
 

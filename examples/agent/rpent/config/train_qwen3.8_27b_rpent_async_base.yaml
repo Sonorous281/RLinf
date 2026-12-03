@@ -56,6 +56,8 @@ agentloop:
   max_turns: 40
   max_turns_per_env:
     robodojo: 60
+    robopaint: 80
+  interrupt_turn_on_timeout: false        # never cancel in-flight SGLang generation during collocated Megatron pauses
   mask_truncated_turn: false              # keep truncated turns in loss for -0.1 penalty
   process_reward_envs:
     - robodojo
