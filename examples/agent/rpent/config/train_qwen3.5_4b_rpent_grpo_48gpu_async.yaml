@@ -1,6 +1,6 @@
 # 4-node (32 RL GPUs + dedicated Sim/SAM3 nodes) Collocated Async GRPO overlay for Qwen3.5-4B (Harness v2).
 # Inherits Trajectory-Mean GRPO, Harness v2 dynamic compaction/jaw_mm/default image_size,
-# align_multimodal_inputs + chunked LM head, and 3-layer OOM retry defaults from base.
+# BF16 image replay prefetch + cleanup_after_step, and 3-layer OOM retry defaults from base.
 defaults:
   - train_qwen3.5_4b_rpent_grpo_48gpu
   - _self_
@@ -51,3 +51,7 @@ rollout:
   pause_mode: retract
   enforce_eager: false
   cuda_graph_max_bs: 16
+
+actor:
+  expect_multi_modal_inputs: true
+  trim_right_padding: true

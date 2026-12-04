@@ -533,7 +533,6 @@ def _pin_bundled_cudart() -> None:
     try:
         import nvidia.cuda_runtime
 
-        # NVIDIA wheels may expose a namespace package without __file__.
         bundled_paths = [
             os.path.join(path, "lib")
             for path in nvidia.cuda_runtime.__path__

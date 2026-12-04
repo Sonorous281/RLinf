@@ -423,7 +423,7 @@ def test_append_only_history_merges_rollout_weight_versions_and_generate_calls()
         is_end=True,
         extra_fields={"chain_id": 0, "turn_id": 1, "generate_calls": 1},
     )
-    merged = merge_prefix_turns([t0, t1], max_seq_length=64)
+    merged = merge_prefix_turns([t0, t1], max_scored_tokens=64)
     assert len(merged) == 1
     row = merged[0]
     assert row.response_ids == [4, 5, 6, 7, 8, 9]
@@ -494,6 +494,7 @@ def test_three_stage_88gpu_configs_validate_end_to_end(
 def test_actor_use_group_split_consensus_across_dp_ranks():
     """Verify DP consensus guard exists so uneven group counts cannot deadlock NCCL."""
     import inspect
+
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
     src = inspect.getsource(MAMegatronActor.run_training)

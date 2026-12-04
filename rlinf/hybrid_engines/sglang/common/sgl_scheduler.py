@@ -34,8 +34,6 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.scheduler import Scheduler as _Scheduler
 from sglang.srt.managers.scheduler import logger
-
-# Keep the ``ORIG__`` prefix so ``Patcher.apply()`` does not recursively rewrite this target.
 from sglang.srt.managers.scheduler import (
     run_scheduler_process as ORIG__run_scheduler_process,
 )

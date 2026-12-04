@@ -350,6 +350,13 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
     ("config_name", "num_nodes", "replicas", "dp_size", "phys_workers"),
     [
         (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_64gpu",
+            6,
+            24,
+            6,
+            {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
+        ),
+        (
             "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu",
             6,
             24,
@@ -487,6 +494,7 @@ def test_pear_72gpu_and_88gpu_3stage_configs_validate_and_fit_physical_pools(
     monkeypatch.setattr(
         cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: fake_placement
     )
+    assert cfg_mod.release_image_replay_enabled(cfg.rollout) is True
+    assert int(cfg.agentloop.max_scored_tokens) == 32768
     cfg_mod.validate_reasoning_cfg(cfg)
-    cfg_mod.validate_multimodal_learner_cfg(cfg)
     cfg_mod.validate_rpent_async_cfg(cfg)

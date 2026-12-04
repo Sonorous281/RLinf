@@ -141,6 +141,7 @@ tools:
     max_episode_steps: 10000
     episodes_per_worker: null
     output_dir: ${runner.logger.log_path}/episodes
+    store_images_on_disk: true
     record_artifacts: false
     remote_toolkit_endpoint: null
     max_actions_per_call: 3
@@ -166,7 +167,6 @@ rollout:
   rollout_backend: sglang
   sglang:
     backend_type: server
-    align_multimodal_inputs: true
     enable_weights_cpu_backup: true
     enable_memory_saver: true
     attention_backend: triton
@@ -192,6 +192,7 @@ rollout:
     CUDA_HOME: /usr/local/cuda
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}
     RLINF_TIMEOUT: "${oc.env:RLINF_TIMEOUT,28800}"
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal
     SGLANG_MM_BUFFER_SIZE_MB: "0"
     PYTORCH_ALLOC_CONF: expandable_segments:False
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
@@ -218,6 +219,7 @@ actor:
   spec_name: decoder_gpt
   enable_dp_load_balance: true
   pack_traj: false
+  response_only_logits: true
   seed: 1234
   offload_optimizer: true
   offload_weight: true
@@ -225,7 +227,6 @@ actor:
   model:
     model_type: qwen3_5
     precision: bf16
-    lm_head_chunk_size: 256
     seq_length: ${runner.seq_length}
     encoder_seq_length: ${runner.seq_length}
     megatron_checkpoint: null
@@ -298,6 +299,10 @@ actor:
     ckpt_convertor:
       model: Qwen3.5-4B
       hf_model_path: ${rollout.model.model_path}
+  multimodal:
+    prefetch_batches: 2
+    prefetch_bytes: 4294967296
+    cleanup_after_step: true
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM
     PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

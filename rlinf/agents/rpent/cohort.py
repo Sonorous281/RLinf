@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from rlinf.agents.rpent.simulators import episode_task
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.scheduler import Channel
+from rlinf.utils.image_replay import cleanup_replay_dirs, collect_result_replay_dirs
 
 if TYPE_CHECKING:
     from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
@@ -153,9 +154,14 @@ class SyncCohortCoordinator:
         if state is None or state["id"] != cohort_id:
             return {"admitted_ids": [], "metrics": []}
         if output_channel is None:
+            for res in state["results"].values():
+                cleanup_replay_dirs(collect_result_replay_dirs(res))
             return {"admitted_ids": [], "metrics": []}
 
         selected = state.get("selected", set())
+        for cid, res in state["results"].items():
+            if cid not in selected:
+                cleanup_replay_dirs(collect_result_replay_dirs(res))
         admitted_ids: list[int] = []
         raw_metrics: list[dict[str, Any]] = []
         for cid in sorted(selected):

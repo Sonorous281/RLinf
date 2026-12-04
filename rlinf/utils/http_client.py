@@ -294,14 +294,14 @@ class InferenceHTTPClient:
             body["sampling_params"] = sampling_params
         if image_data is not None:
 
-            def encode_image(value):
-                if isinstance(value, (bytes, bytearray)):
+            def _encode_image(value):
+                if isinstance(value, bytes):
                     return base64.b64encode(value).decode("ascii")
-                if isinstance(value, Sequence) and not isinstance(value, str):
-                    return [encode_image(item) for item in value]
+                if isinstance(value, list):
+                    return [_encode_image(item) for item in value]
                 return value
 
-            body["image_data"] = encode_image(image_data)
+            body["image_data"] = _encode_image(image_data)
         return body
 
     def post(

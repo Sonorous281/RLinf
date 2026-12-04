@@ -103,7 +103,6 @@ rollout
       decode_log_interval: 500000
       use_torch_compile: False
       torch_compile_max_bs: 128
-      align_multimodal_inputs: False
 
     vllm:
       attention_backend: FLASH_ATTN  # [FLASH_ATTN, XFORMERS]
@@ -165,8 +164,6 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
-   * - ``rollout.sglang.align_multimodal_inputs``
-     - 对齐 SGLang rollout 与 Megatron-Bridge 训练间的图像输入和 token；详见 :ref:`passing-image-inputs`。
 
 **vLLM 后端（``rollout.vllm``）：**
 
@@ -297,7 +294,6 @@ actor
       gradient_accumulation_fusion: False
       moe_token_dispatcher_type: alltoall
       use_cpu_initialization: False
-      lm_head_chunk_size: 0
 
     optim:
       optimizer: adam
@@ -461,8 +457,6 @@ actor
      - MoE token 分发器（例如 ``alltoall``）。
    * - ``actor.model.use_cpu_initialization``
      - 在 CPU 上初始化权重以降低显存峰值。
-   * - ``actor.model.lm_head_chunk_size``
-     - 按指定 token 数分块计算 LM head logits 以降低显存峰值（例如 ``256``，``0`` 表示关闭；仅限 Megatron 多轮 Agent 任务）。
 
 **优化器**
 

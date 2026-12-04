@@ -43,21 +43,20 @@ from rlinf.workers.rollout_buffer.difficulty_sampler import (
 )
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
 
-
 # ---------------------------------------------------------------------------
 # Feature 2: Process reward + Length/Truncation penalty + Dr.GRPO + Sampler
 # ---------------------------------------------------------------------------
 
 
 def test_rpent_episode_reward_exact_formula():
-    common = dict(
-        process_reward_envs={"robodojo", "robolab"},
-        process_reward_cap=0.5,
-        length_penalty_soft_tokens=3072,
-        length_penalty_max_tokens=8192,
-        length_penalty_coef=0.15,
-        truncation_penalty=-0.1,
-    )
+    common = {
+        "process_reward_envs": {"robodojo", "robolab"},
+        "process_reward_cap": 0.5,
+        "length_penalty_soft_tokens": 3072,
+        "length_penalty_max_tokens": 8192,
+        "length_penalty_coef": 0.15,
+        "truncation_penalty": -0.1,
+    }
 
     # 1. Truncated turn -> always -0.1 regardless of native success / process score
     res = compute_rpent_episode_reward(
@@ -519,7 +518,6 @@ def test_all_12_stage_scale_algo_hydra_configs(
         cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: fake_placement
     )
     cfg_mod.validate_reasoning_cfg(cfg)
-    cfg_mod.validate_multimodal_learner_cfg(cfg)
     cfg_mod.validate_rpent_async_cfg(cfg)
 
 
@@ -529,6 +527,7 @@ def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(mon
     pause duration is capped instead of triggering spurious episode_timeout,
     while genuine active timeouts with no version bump still fire."""
     import asyncio
+
     from rlinf.agents.rpent import agent_loop as al_mod
     AgentLoopOutput = al_mod.AgentLoopOutput
 

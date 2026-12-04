@@ -32,23 +32,28 @@ from uuid import uuid4
 import httpx
 from omegaconf import DictConfig, OmegaConf
 from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+from robots.rl.protocol.wire import (
+    BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,  # noqa: F401
+)
+from robots.rl.protocol.wire import (
+    unpack_execute_response as _unpack_execute_response,  # noqa: F401
+)
 
 from rlinf.agents.rpent.cohort import SyncCohortCoordinator
 from rlinf.agents.rpent.history import (
     AppendOnlyHistory,
     CompactionConfig,
     EpisodeConversation,
-    build_turn_multimodal_inputs,
     merge_prefix_turns,
 )
 from rlinf.agents.rpent.simulators import episode_task, mixed_simulators
 from rlinf.agents.tokenization import get_agentic_tokenizer
-from rlinf.config import rollout_aligns_multimodal_inputs
+from rlinf.config import release_image_replay_enabled
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.scheduler import Channel
+from rlinf.utils.image_replay import cleanup_replay_dirs
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
     GroupDiscarded,
@@ -200,19 +205,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self._http: httpx.AsyncClient | None = None
         self._latest_rollout_version: int = 0
         self._cohort_coord = SyncCohortCoordinator(self)
-        precision = OmegaConf.select(
-            cfg, "actor.model.precision", default=None
-        ) or OmegaConf.select(cfg, "rollout.model.precision", default=None)
-        self._pixel_dtype = (
-            torch_dtype_from_precision(precision) if precision is not None else None
-        )
-        unk_id = getattr(self.tokenizer, "unk_token_id", None)
-        visual_ids: set[int] = set()
-        for tok in ("<|vision_start|>", "<|image_pad|>", "<|video_pad|>"):
-            tid = self.tokenizer.convert_tokens_to_ids(tok)
-            if isinstance(tid, int) and tid != unk_id:
-                visual_ids.add(tid)
-        self._visual_special_token_ids: frozenset[int] = frozenset(visual_ids)
 
         self.extra_keys_turn = [
             "turn_id",
@@ -608,6 +600,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         conv: EpisodeConversation,
         history: AppendOnlyHistory,
         weight_version: int | None,
+        store_dir: str | None = None,
     ) -> tuple[
         AgentLoopOutput | None,
         list[dict[str, Any]],
@@ -615,26 +608,28 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         str,
         int | None,
     ]:
-        """Render prompt tokens, run span-aligned SGLang generation, and parse."""
-        _ = episode_id
+        """Render prompt tokens, run SGLang generation with image capture, and parse."""
         max_new = int(self.cfg.algorithm.sampling_params.max_new_tokens)
         seq_limit = int(self.cfg.runner.seq_length)
-        align_enabled = rollout_aligns_multimodal_inputs(self.cfg)
+        release_capture = release_image_replay_enabled(self.cfg.rollout)
+        if store_dir is None:
+            store_dir = (
+                str(
+                    Path(self.cfg.tools.rpent.output_dir)
+                    / episode_id
+                    / "training_images"
+                )
+                if self.cfg.tools.rpent.get("store_images_on_disk", False)
+                and self.cfg.tools.rpent.get("output_dir")
+                else None
+            )
 
         for overflow_attempt in range(2):
             messages = conv.wire_messages()
             conv_images = conv.images()
-            # Resolve cached_property ``processor`` on the event-loop thread before to_thread().
-            proc = self.processor if (align_enabled and conv_images) else None
             with history.request() as commit_history:
                 rendered = await asyncio.to_thread(
-                    history.render_turn,
-                    messages,
-                    conv.tools,
-                    conv_images,
-                    processor=proc,
-                    pixel_dtype=self._pixel_dtype,
-                    image_cache=self._multimodal_image_cache,
+                    history.render_turn, messages, conv.tools, conv_images
                 )
                 prompt_ids, images = rendered.input_ids, rendered.images
                 budget = self._output_budget(len(prompt_ids))
@@ -649,14 +644,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     "max_new_tokens": budget,
                     "stop_token_ids": [self.tokenizer.eos_token_id],
                 }
+                capture_images = None
+                if release_capture and images:
+                    capture_images = {
+                        "image_spans": rendered.image_spans,
+                        "history": history.image_history,
+                        "token_budget": (
+                            seq_limit,
+                            int(self.cfg.algorithm.sampling_params.max_new_tokens),
+                        ),
+                        "store_dir": store_dir,
+                    }
                 try:
                     generated = await self.generate(
                         prompt_ids,
                         sampling_params=sampling_params,
                         image_data=images or None,
-                        image_spans=rendered.image_spans
-                        if (align_enabled and images)
-                        else None,
+                        capture_images=capture_images,
                     )
                 except RuntimeError as exc:
                     msg = str(exc)
@@ -674,22 +678,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         f"Rollout generate failed: {msg}", kind="model_transport"
                     ) from exc
 
-                response_ids = generated["output_ids"]
-                if (
-                    align_enabled
-                    and self._visual_special_token_ids
-                    and self._visual_special_token_ids.intersection(response_ids)
-                ):
-                    raise RPentEpisodeError(
-                        "Model sampled literal visual special token outside image spans",
-                        kind="model_transport",
-                    )
-
-                multimodal = (
-                    build_turn_multimodal_inputs(rendered, len(response_ids))
-                    if (align_enabled and images)
-                    else None
-                )
+                multimodal = None
+                if release_capture and images:
+                    multimodal = generated["multimodal_input"]
+                    prompt_ids = history.accept_capture(multimodal)
+                    history.image_history = generated["image_history"]
+                else:
+                    generated["prompt_token_ids"] = prompt_ids
 
                 token_versions = generated.get("weight_versions")
                 if self.cfg.runner.get("synchronous", True):
@@ -703,14 +698,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"Policy weight version drifted mid-episode: {weight_version} -> {ver}"
                         )
                     weight_version = ver
-                    weight_versions = [ver] * len(response_ids)
+                    weight_versions = [ver] * len(generated["output_ids"])
                     turn_version_start = ver
                     turn_version_end = ver
                 else:
                     weight_versions = (
                         token_versions
                         if isinstance(token_versions, list)
-                        and len(token_versions) == len(response_ids)
+                        and len(token_versions) == len(generated["output_ids"])
                         else None
                     )
                     if weight_versions:
@@ -720,6 +715,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         turn_version_start = generated.get("version_start")
                         turn_version_end = generated.get("version_end")
 
+                response_ids = generated["output_ids"]
                 response_text, calls, message = await self._parse_response(
                     response_ids, conv.tools, turn_idx
                 )
@@ -732,7 +728,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     response_text=response_text,
                     response_logprobs=generated.get("logprobs"),
                     response_weight_versions=weight_versions,
-                    multi_modal_inputs=multimodal,
+                    response_images=multimodal,
                     version_start=turn_version_start,
                     version_end=turn_version_end,
                     is_end=generated.get("finish_reason") == "stop",
@@ -765,6 +761,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         tool_timeout_s = self._tool_timeout_for(task_env)
         open_timeout_s = float(rpent_cfg.get("open_timeout_s", tool_timeout_s))
         queue_timeout_s = float(rpent_cfg.get("queue_timeout_s", open_timeout_s))
+        store_dir = (
+            str(Path(rpent_cfg.output_dir) / episode_id / "training_images")
+            if rpent_cfg.get("store_images_on_disk", False)
+            and rpent_cfg.get("output_dir")
+            else None
+        )
         turns: list[AgentLoopOutput] = []
         reward = 0.0
         success = truncated = False
@@ -993,6 +995,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         )
                         canvas_sha256 = executed.get("canvas_sha256")
                         break
+            except BaseException:
+                cleanup_replay_dirs([store_dir])
+                raise
             finally:
                 cleanup = asyncio.create_task(
                     self._close_session(client, endpoint, sid)
@@ -1004,6 +1009,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     raise
 
         if not turns:
+            cleanup_replay_dirs([store_dir])
             raise RPentEpisodeError(
                 f"Episode {episode_id} ended with 0 sampled turns ({reason})",
                 kind="env_setup",
@@ -1046,10 +1052,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             reward = reward_info["reward"]
         for turn in turns:
             turn.reward_score = reward
-        raw_seq_len = OmegaConf.select(self.cfg, "runner.seq_length", default=None)
-        max_seq_len = None if raw_seq_len is None else int(raw_seq_len)
+        max_scored = int(
+            OmegaConf.select(self.cfg, "agentloop.max_scored_tokens", default=None)
+            or OmegaConf.select(
+                self.cfg, "algorithm.sampling_params.max_new_tokens", default=32768
+            )
+        )
         output_turns = (
-            merge_prefix_turns(turns, max_seq_length=max_seq_len)
+            merge_prefix_turns(turns, max_scored)
             if self.cfg.agentloop.get("merge_prefix_turns", True)
             else turns
         )
@@ -1170,7 +1180,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     async def admit_rollout_candidates(
         self, cohort_id: str, output_channel: Channel | None
     ) -> dict[str, Any]:
-        """Emit selected candidate payloads and return metrics."""
+        """Emit selected candidate payloads, clean unselected replay dirs, and return metrics."""
         return await self._coordinator().admit_candidates(cohort_id, output_channel)
 
     # ------------------------------------------------------------------

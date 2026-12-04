@@ -37,11 +37,10 @@ def accumulate_token_metadata(recv_obj, request_states: dict) -> None:
 def decode_generation_result(result: dict, *, return_logprobs: bool) -> dict:
     """Validate engine metadata before completing the requesting channel call."""
     # Text can omit matched stop tokens; preserve the exact generated IDs.
-    meta = result["meta_info"]
     result_dict = {
         "output_ids": result["output_ids"],
-        "finish_reason": meta["finish_reason"]["type"],
-        "prompt_tokens": meta.get("prompt_tokens"),
+        "finish_reason": result["meta_info"]["finish_reason"]["type"],
+        "prompt_tokens": result["meta_info"]["prompt_tokens"],
     }
     if "prompt_token_ids" in result:
         result_dict["prompt_token_ids"] = result["prompt_token_ids"]

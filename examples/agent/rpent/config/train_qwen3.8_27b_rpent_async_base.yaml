@@ -53,6 +53,7 @@ rollout_buffer:
 agentloop:
   task_name: rpent
   max_actor_accept_staleness: 4
+  max_scored_tokens: 32768
   max_turns: 40
   max_turns_per_env:
     robodojo: 60
