@@ -1,0 +1,120 @@
+# Stage 3 (Steps 201-280): Sim2Real Hardening & Annealing + RoboPaint Stage 2+3 — 7-Env 72-GPU PEAR Async RL
+# Total: 48x H100 (6 rollout/training nodes) + 23x healthy H100 (3 simulator nodes, PEAR 1-slot + CUDA MPS)
+#
+# Launch simulator pools with Stage 3 Sim2Real flags enabled:
+#   - RPENT_SIM2REAL_CONFIG=stage3             (automatically no-op on RoboPaint so 2D pigment colors stay exact!)
+#   - RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1       (robolab pool: 50/50 left/right shoulder camera)
+#
+# RoboPaint cumulative curriculum: Stage 3 trains on Stage 2 + Stage 3 (all 400 tasks).
+# Active environments & 128-group PEAR async Sim2Real annealing mix:
+# - robolab   (Franka + Robotiq 2F-85, 50/50 L/R shoulder): min  2 / max 36 | inflight  9g ( 72s,  72 phys) | buf 44
+# - robotwin  (dual-arm Large_D435 512x384):                min 10 / max 30 | inflight 17g (136s, 144 phys) | buf 38
+# - robodojo  (dual-arm ARX-X5 512x384):                    min  1 / max 22 | inflight  4g ( 32s,  32 phys) | buf 30
+# - robopaint (Stage 2 + Stage 3, Sim2Real isolated):       min  8 / max 24 | inflight 17g (136s, 144 phys) | buf 32
+# - maniskill (incl. TwoRobot + so100 + drawing):           min  8 / max 28 | inflight 17g (136s, 144 phys) | buf 34
+# - libero    (standard + libero_10):                       min 12 / max 48 | inflight 44g (352s, 356 phys) | buf 56
+# - metaworld (contact-primitive retention, strict cap 8):  min  8 / max  8 | inflight 10g ( 80s, 136 phys) | buf 16
+# Totals: sum(min)=49 (79g elastic), sum(max)=196 (non-isaac=138 >= 128), sum(inflight)=118 (944s), sum(buf)=250 <= 256, physical=1028
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - _self_
+
+cluster:
+  num_nodes: 6
+  component_placement:
+    actor: 0-47
+    rollout: 0-47
+    agentloop: 0-47
+    reward: 0-47
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-72gpu
+  max_steps: 280
+
+data:
+  sampling_batch_size: 118
+
+env:
+  rpent: ${stage3_7env_sim2real_72gpu_pools}
+
+stage3_7env_sim2real_72gpu_pools:
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 16      # min floor: 2 groups (PEAR async non-stalling floor; up to 36g max)
+    sampling_episodes: 72     # max inflight: 9 groups wave-streamed (PEAR 1-slot + CUDA MPS, 72 phys = 6/GPU on 12 GPUs)
+  robotwin:
+    endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+    rollout_episodes: 80      # min floor: 10 groups
+    sampling_episodes: 136    # max inflight: 17 groups (144 phys = 24/GPU on 6 fast GPUs)
+  robodojo:
+    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/train.jsonl
+    rollout_episodes: 8       # min floor: 1 group (PEAR async non-stalling floor; up to 22g max)
+    sampling_episodes: 32     # max inflight: 4 groups wave-streamed (PEAR 1-slot + CUDA MPS, 32 phys = 8/GPU on 4 Vulkan-healthy GPUs)
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage2/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage3/train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups
+    sampling_episodes: 136    # max inflight: 17 groups (144 phys = 24/GPU on 6 fast GPUs)
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups
+    sampling_episodes: 136    # max inflight: 17 groups (144 phys = 24/GPU across 6 dedicated fast Vulkan GPUs)
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/libero_10.jsonl
+    rollout_episodes: 96      # min floor: 12 groups
+    sampling_episodes: 352    # max inflight: 44 groups (356 phys across GPUs [0..5])
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups
+    sampling_episodes: 80     # max inflight: 10 groups (strictly capped at 8g/step; avoids buffer-full spin)
+
+rollout_buffer:
+  max_inflight_groups: 118
+  max_buffered_groups: 256
+  min_groups_per_task:
+    robolab: 2
+    robotwin: 10
+    robodojo: 1
+    robopaint: 8
+    maniskill: 8
+    libero: 12
+    metaworld: 8
+  max_groups_per_task:
+    robolab: 36
+    robotwin: 30
+    robodojo: 22
+    robopaint: 24
+    maniskill: 28
+    libero: 48
+    metaworld: 8
+  max_inflight_per_task:
+    robolab: 9
+    robotwin: 17
+    robodojo: 4
+    robopaint: 17
+    maniskill: 17
+    libero: 44
+    metaworld: 10
+  max_buffered_per_task:
+    robolab: 44
+    robotwin: 38
+    robodojo: 30
+    robopaint: 32
+    maniskill: 34
+    libero: 56
+    metaworld: 16
+  difficulty_sampler:
+    enabled: true

@@ -274,3 +274,219 @@ def test_agent_loop_pause_safe_timeout_does_not_cancel_inflight_weight_bump() ->
         assert worker._latest_rollout_version == 1
 
     asyncio.run(scenario())
+
+
+def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
+    monkeypatch, tmp_path
+) -> None:
+    """RPentEpisodeError survives Ray pickle round-trip, retries scorer 5xx, and dumps samples safely."""
+    import pickle
+
+    from rlinf.agents.rpent.agent_loop import RPentEpisodeError
+
+    err = RPentEpisodeError("gateway timeout", kind="scorer_http", retryable=False)
+    restored = pickle.loads(pickle.dumps(err))
+    assert isinstance(restored, RPentEpisodeError)
+    assert restored.kind == "scorer_http"
+    assert restored.retryable is False
+    assert str(restored) == "rpent_scorer_http: gateway timeout"
+
+    default_err = pickle.loads(pickle.dumps(RPentEpisodeError("generic")))
+    assert default_err.kind == "episode_error"
+    assert default_err.retryable is True
+
+    # SimpleNamespace cfg without .get() is a safe no-op; configured dir writes at most 2 samples.
+    worker = object.__new__(RPentAgentLoopWorker)
+    worker.cfg = SimpleNamespace(tools=SimpleNamespace(rpent=SimpleNamespace()))
+    worker._maybe_dump_sample_images(
+        environment="robolab",
+        phase="init",
+        images=[b"png0"],
+        cameras=["over_shoulder_left_camera"],
+    )
+
+    dump_dir = tmp_path / "samples"
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"synchronous": False, "async_mode": True},
+            "agentloop": {"max_infra_retries": 1, "infra_retry_backoff_s": 0.0},
+            "rollout": {"replica_affinity": False},
+            "tools": {"rpent": {"sample_image_dump_dir": str(dump_dir)}},
+        }
+    )
+    for idx in range(3):
+        worker._maybe_dump_sample_images(
+            environment="robolab",
+            phase="init",
+            images=[f"png{idx}".encode()],
+            cameras=["over_shoulder_right_camera"],
+        )
+    assert (dump_dir / "robolab_init_over_shoulder_right_camera_sample0.png").read_bytes() == b"png0"
+    assert (dump_dir / "robolab_init_over_shoulder_right_camera_sample1.png").read_bytes() == b"png1"
+    shoulders = list(dump_dir.glob("robolab_shoulders_*.jsonl"))
+    assert len(shoulders) == 1
+    assert len(shoulders[0].read_text().strip().splitlines()) == 3
+
+    # scorer_http with HTTP 5xx is treated as retryable in run_one_query.
+    worker._rollout_num_instances = 1
+    worker.session_server_client = None
+    worker.log_warning = lambda _: None
+    calls = 0
+
+    async def flaky_scorer(_task):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RPentEpisodeError("HTTP 503 busy", kind="scorer_http", retryable=False)
+        return SimpleNamespace(extra_fields={})
+
+    worker._run_episode = flaky_scorer
+    out = asyncio.run(worker.run_one_query([1], [json.dumps({"environment": "robopaint"})]))
+    assert calls == 2
+    assert out.extra_fields["infra_retries"] == 1
+
+
+@pytest.mark.parametrize(
+    ("config_name", "num_nodes", "replicas", "dp_size", "phys_workers"),
+    [
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu",
+            6,
+            24,
+            6,
+            {"robolab": 105, "robopaint": 180, "maniskill": 270, "libero": 396, "metaworld": 207},
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_72gpu",
+            6,
+            24,
+            6,
+            {
+                "robolab": 72,
+                "robotwin": 144,
+                "robodojo": 32,
+                "robopaint": 144,
+                "maniskill": 144,
+                "libero": 356,
+                "metaworld": 136,
+            },
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_72gpu",
+            6,
+            24,
+            6,
+            {
+                "robolab": 72,
+                "robotwin": 144,
+                "robodojo": 32,
+                "robopaint": 144,
+                "maniskill": 144,
+                "libero": 356,
+                "metaworld": 136,
+            },
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_88gpu",
+            8,
+            32,
+            8,
+            {"robolab": 126, "robopaint": 180, "maniskill": 270, "libero": 396, "metaworld": 207},
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_88gpu",
+            8,
+            32,
+            8,
+            {
+                "robolab": 84,
+                "robotwin": 144,
+                "robodojo": 48,
+                "robopaint": 144,
+                "maniskill": 144,
+                "libero": 360,
+                "metaworld": 144,
+            },
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_88gpu",
+            8,
+            32,
+            8,
+            {
+                "robolab": 84,
+                "robotwin": 144,
+                "robodojo": 48,
+                "robopaint": 144,
+                "maniskill": 144,
+                "libero": 360,
+                "metaworld": 144,
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("algo_mode", ["tis", "bypass"])
+def test_pear_72gpu_and_88gpu_3stage_configs_validate_and_fit_physical_pools(
+    monkeypatch,
+    config_name: str,
+    num_nodes: int,
+    replicas: int,
+    dp_size: int,
+    phys_workers: dict[str, int],
+    algo_mode: str,
+) -> None:
+    import rlinf.config as cfg_mod
+    from rlinf.runners.rpent_runner import validate_sim_pool_capacity
+
+    with initialize_config_dir(config_dir=_CONFIG_DIR, version_base="1.1"):
+        cfg = compose(config_name=config_name, overrides=[f"rpent_algo={algo_mode}"])
+
+    assert int(cfg.cluster.num_nodes) == num_nodes
+    assert int(cfg.data.sampling_batch_size) == int(cfg.rollout_buffer.max_inflight_groups)
+    assert sum(cfg.rollout_buffer.max_inflight_per_task.values()) == int(
+        cfg.rollout_buffer.max_inflight_groups
+    )
+    assert sum(cfg.rollout_buffer.min_groups_per_task.values()) <= 128
+    non_isaac_max = sum(
+        v
+        for k, v in cfg.rollout_buffer.max_groups_per_task.items()
+        if k not in {"robolab", "robodojo"}
+    )
+    assert non_isaac_max >= 128 - sum(
+        cfg.rollout_buffer.min_groups_per_task.get(k, 0) for k in ("robolab", "robodojo")
+    )
+
+    sims = mixed_simulators(cfg)
+    assert set(sims) == set(phys_workers)
+    port_to_env = {s.endpoint.rsplit(":", 1)[-1]: name for name, s in sims.items()}
+    assert len(port_to_env) == len(sims)
+
+    validate_sim_pool_capacity(
+        simulators=sims,
+        default_endpoint=None,
+        sampling_groups=int(cfg.data.sampling_batch_size),
+        group_size=int(cfg.algorithm.group_size),
+        num_agent_workers=num_nodes * 8,
+        episodes_per_worker=None,
+        fetch_health=lambda ep: {
+            "ok": True,
+            "workers_total": phys_workers[port_to_env[ep.rsplit(":", 1)[-1]]],
+            "workers_idle": phys_workers[port_to_env[ep.rsplit(":", 1)[-1]]],
+        },
+    )
+
+    fake_placement = SimpleNamespace(
+        is_collocated=True,
+        is_disaggregated=False,
+        placement_mode=SimpleNamespace(name="COLLOCATED"),
+        rollout_num_model_instances=replicas,
+        actor_dp_size=dp_size,
+    )
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **k: None)
+    monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.12.post1")
+    monkeypatch.setattr(
+        cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: fake_placement
+    )
+    cfg_mod.validate_reasoning_cfg(cfg)
+    cfg_mod.validate_multimodal_learner_cfg(cfg)
+    cfg_mod.validate_rpent_async_cfg(cfg)

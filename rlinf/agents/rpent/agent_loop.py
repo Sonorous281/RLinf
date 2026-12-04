@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import os
 import random
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -129,10 +132,29 @@ def compute_rpent_episode_reward(
 class RPentEpisodeError(RuntimeError):
     """An episode failure with explicit retry eligibility."""
 
-    def __init__(self, message: str, *, kind: str, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "episode_error",
+        retryable: bool = True,
+    ) -> None:
+        self._raw_message = message
         super().__init__(f"rpent_{kind}: {message}")
         self.kind = kind
         self.retryable = retryable
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            _unpickle_rpent_episode_error,
+            (self._raw_message, self.kind, self.retryable),
+        )
+
+
+def _unpickle_rpent_episode_error(
+    message: str, kind: str, retryable: bool
+) -> RPentEpisodeError:
+    return RPentEpisodeError(message, kind=kind, retryable=retryable)
 
 
 class RPentAgentLoopWorker(MultiAgentLoopWorker):
@@ -408,6 +430,50 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             yield
         finally:
             sem.release()
+
+    def _maybe_dump_sample_images(
+        self,
+        *,
+        environment: str,
+        phase: str,
+        images: Sequence[bytes] | None,
+        cameras: Sequence[str] | None = None,
+    ) -> None:
+        tools_cfg = getattr(getattr(self, "cfg", None), "tools", None)
+        rpent_cfg = getattr(tools_cfg, "rpent", None)
+        dump_root = (
+            rpent_cfg.get("sample_image_dump_dir")
+            if hasattr(rpent_cfg, "get")
+            else getattr(rpent_cfg, "sample_image_dump_dir", None)
+        )
+        if not dump_root:
+            return
+        try:
+            out_dir = Path(str(dump_root))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if phase == "init" and environment == "robolab" and cameras:
+                with (out_dir / f"robolab_shoulders_{os.getpid()}.jsonl").open("a") as fh:
+                    fh.write(json.dumps({"camera": str(cameras[0])}) + "\n")
+            if not images:
+                return
+            for idx, raw_png in enumerate(images):
+                cam = str(cameras[idx]) if cameras and idx < len(cameras) else f"cam{idx}"
+                safe_cam = "".join(c if c.isalnum() or c in "_-" else "_" for c in cam)
+                for slot in range(2):
+                    target = out_dir / f"{environment}_{phase}_{safe_cam}_sample{slot}.png"
+                    if target.exists():
+                        continue
+                    try:
+                        fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                    except FileExistsError:
+                        continue
+                    try:
+                        os.write(fd, raw_png)
+                    finally:
+                        os.close(fd)
+                    break
+        except Exception:
+            pass
 
     @staticmethod
     def _opening_environment(opened: dict[str, Any], task: dict[str, Any]) -> str:
@@ -735,6 +801,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 episode_timeout_s = self._episode_timeout_for(environment)
                 tool_timeout_s = self._tool_timeout_for(environment)
                 progress_score = opened.get("progress_score")
+                self._maybe_dump_sample_images(
+                    environment=environment,
+                    phase="init",
+                    images=initial_images,
+                    cameras=opened.get("image_cameras") or (),
+                )
                 try:
                     conv = EpisodeConversation(
                         system_prompt=opened["system_prompt"],
@@ -900,6 +972,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         tool_s += time.monotonic() - tool_started
 
                     done = self._execution_done(executed, environment=environment)
+                    if images:
+                        self._maybe_dump_sample_images(
+                            environment=environment,
+                            phase=f"turn{len(turns)}",
+                            images=images,
+                            cameras=executed.get("image_cameras") or (),
+                        )
                     conv.append_tool_result(
                         tool_name=name,
                         tool_call_id=calls[0]["id"],
@@ -1014,7 +1093,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             try:
                 result = await self._run_episode(task)
             except RPentEpisodeError as exc:
-                if not exc.retryable:
+                is_retryable = exc.retryable or (
+                    exc.kind == "scorer_http" and "HTTP 5" in str(exc)
+                )
+                if not is_retryable:
                     raise
                 errors.append(
                     {"type": type(exc).__name__, "kind": exc.kind, "message": str(exc)}
