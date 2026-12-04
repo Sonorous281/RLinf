@@ -212,7 +212,12 @@ def test_sampler_uses_raw_task_reward_while_filter_uses_shaped_reward():
                     "down_sampling_config": {"reject_equal_reward": True},
                 },
             },
-            "data": {"rollout_batch_size": 2, "shuffle": False, "seed": 1, "num_workers": 0},
+            "data": {
+                "rollout_batch_size": 2,
+                "shuffle": False,
+                "seed": 1,
+                "num_workers": 0,
+            },
             "rollout_buffer": {
                 "max_inflight_groups": 4,
                 "max_buffered_groups": 6,
@@ -328,7 +333,9 @@ def test_config_and_runner_allow_collocated_async_recompute_without_session_serv
 
     cfg_dir = Path(__file__).resolve().parents[2] / "examples/agent/rpent/config"
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
-        cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu")
+        cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu"
+        )
 
     fake_placement = SimpleNamespace(
         is_collocated=True,
@@ -441,10 +448,42 @@ def test_inplace_recompute_uses_weights_only_and_clean_infer_batch(monkeypatch):
     [
         ("train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu", 8, 32, 8, 4, 160, 288),
         ("train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu", 8, 32, 8, 6, 160, 288),
-        ("train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu", 8, 32, 8, 6, 160, 288),
-        ("train_qwen3.8_27b_rpent_async_grpo_stage1_4env_168gpu", 16, 64, 16, 4, 256, 384),
-        ("train_qwen3.8_27b_rpent_async_grpo_stage2_6env_168gpu", 16, 64, 16, 6, 256, 384),
-        ("train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_168gpu", 16, 64, 16, 6, 256, 384),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu",
+            8,
+            32,
+            8,
+            6,
+            160,
+            288,
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_4env_168gpu",
+            16,
+            64,
+            16,
+            4,
+            256,
+            384,
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage2_6env_168gpu",
+            16,
+            64,
+            16,
+            6,
+            256,
+            384,
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_168gpu",
+            16,
+            64,
+            16,
+            6,
+            256,
+            384,
+        ),
     ],
 )
 @pytest.mark.parametrize("algo_mode", ["tis", "bypass"])
@@ -521,7 +560,9 @@ def test_all_12_stage_scale_algo_hydra_configs(
     cfg_mod.validate_rpent_async_cfg(cfg)
 
 
-def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(monkeypatch):
+def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(
+    monkeypatch,
+):
     """Collocated training pauses bump weight version (v -> v+1) even when the
     turn resumes cleanly with version_start == version_end == v+1. Ensure the
     pause duration is capped instead of triggering spurious episode_timeout,
@@ -529,6 +570,7 @@ def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(mon
     import asyncio
 
     from rlinf.agents.rpent import agent_loop as al_mod
+
     AgentLoopOutput = al_mod.AgentLoopOutput
 
     clock = [1000.0]
@@ -622,7 +664,7 @@ def test_rpent_episode_timeout_excludes_collocated_pause_across_version_bump(mon
     idx = [0]
 
     async def fake_sample_turn(
-        episode_id, turn_idx, conv, history, weight_version=None
+        episode_id, turn_idx, conv, history, weight_version=None, store_dir=None
     ):
         dt, v_s, v_e, calls = turn_plan[idx[0]]
         idx[0] += 1

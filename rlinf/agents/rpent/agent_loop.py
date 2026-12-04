@@ -444,19 +444,27 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             out_dir = Path(str(dump_root))
             out_dir.mkdir(parents=True, exist_ok=True)
             if phase == "init" and environment == "robolab" and cameras:
-                with (out_dir / f"robolab_shoulders_{os.getpid()}.jsonl").open("a") as fh:
+                with (out_dir / f"robolab_shoulders_{os.getpid()}.jsonl").open(
+                    "a"
+                ) as fh:
                     fh.write(json.dumps({"camera": str(cameras[0])}) + "\n")
             if not images:
                 return
             for idx, raw_png in enumerate(images):
-                cam = str(cameras[idx]) if cameras and idx < len(cameras) else f"cam{idx}"
+                cam = (
+                    str(cameras[idx]) if cameras and idx < len(cameras) else f"cam{idx}"
+                )
                 safe_cam = "".join(c if c.isalnum() or c in "_-" else "_" for c in cam)
                 for slot in range(2):
-                    target = out_dir / f"{environment}_{phase}_{safe_cam}_sample{slot}.png"
+                    target = (
+                        out_dir / f"{environment}_{phase}_{safe_cam}_sample{slot}.png"
+                    )
                     if target.exists():
                         continue
                     try:
-                        fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                        fd = os.open(
+                            str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644
+                        )
                     except FileExistsError:
                         continue
                     try:
@@ -865,6 +873,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         conv=conv,
                         history=history,
                         weight_version=weight_version,
+                        store_dir=store_dir,
                     )
                     try:
                         (
