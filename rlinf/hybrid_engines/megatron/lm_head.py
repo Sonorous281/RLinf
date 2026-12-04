@@ -101,6 +101,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         calculate_entropy,
         gradient_accumulation_fusion,
         need_dummy_grad,
+        shared_weight,
     ):
         log_probs = torch.empty(
             targets.shape, dtype=torch.float32, device=hidden.device
@@ -135,6 +136,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
             and ctx.main_grad.dtype == torch.float32
         )
         ctx.need_dummy_grad = bool(need_dummy_grad)
+        ctx.shared_weight = bool(shared_weight)
         if entropy is not None:
             ctx.mark_non_differentiable(entropy)
         ctx.set_materialize_grads(False)
@@ -208,7 +210,14 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 for i, dst in enumerate(ctx.main_grad.chunk(_WEIGHT_GRAD_TILES)):
                     dst.add_(weight_tiles[i].to(dst.dtype))
                     weight_tiles[i] = None
-            if hasattr(weight, "grad_added_to_main_grad"):
+            if ctx.shared_weight:
+                # When embeddings and the LM head share ``weight``, the input
+                # embedding backward still writes its gradient into ``weight.grad``
+                # later in this pass. Keep ``grad_added_to_main_grad`` False so
+                # Megatron DDP's post-hook adds that embedding gradient on top of
+                # the LM-head gradient already accumulated into ``main_grad``.
+                grad_weight = torch.zeros_like(weight) if ctx.need_dummy_grad else None
+            elif hasattr(weight, "grad_added_to_main_grad"):
                 weight.grad_added_to_main_grad = True
                 grad_weight = torch.zeros_like(weight) if ctx.need_dummy_grad else None
             else:
@@ -224,6 +233,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
             grad_hidden,
             grad_weight,
             grad_bias,
+            None,
             None,
             None,
             None,
@@ -247,6 +257,7 @@ def chunked_vocab_parallel_log_probs(
     calculate_entropy: bool = False,
     gradient_accumulation_fusion: bool = False,
     need_dummy_grad: bool = True,
+    shared_weight: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Score active positions without retaining sequence-by-vocabulary logits.
 
@@ -266,6 +277,10 @@ def chunked_vocab_parallel_log_probs(
         need_dummy_grad: Return a zero gradient tensor when accumulating into
             ``main_grad`` (required when ``overlap_grad_reduce`` is enabled so
             Megatron DDP's backward post-hook runs).
+        shared_weight: True when ``weight`` is tied with the local input
+            word-embedding parameter on the same pipeline stage; keeps
+            ``grad_added_to_main_grad`` False so Megatron DDP still accumulates
+            the input-embedding gradient into ``main_grad``.
 
     Returns:
         Labels-shaped log_probs, zero outside label_mask, and optional entropy.
@@ -300,6 +315,7 @@ def chunked_vocab_parallel_log_probs(
         calculate_entropy,
         gradient_accumulation_fusion,
         need_dummy_grad,
+        shared_weight,
     )
     result = {"log_probs": log_probs.masked_fill(~flat_mask, 0).view_as(labels)}
     if entropy is not None:

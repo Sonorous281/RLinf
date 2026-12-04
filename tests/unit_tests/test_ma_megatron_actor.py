@@ -3254,3 +3254,166 @@ def test_chunked_actor_forwards_multimodal_kwargs(monkeypatch):
     assert model.seen_kwargs["pixel_values"] is pixel_values
     assert model.seen_kwargs["image_grid_thw"] is image_grid_thw
     assert model.seen_kwargs["mm_token_type_ids"] is mm_token_type_ids
+
+
+@pytest.mark.parametrize("need_dummy_grad", [False, True])
+def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_grad):
+    from rlinf.hybrid_engines.megatron.lm_head import chunked_vocab_parallel_log_probs
+
+    torch.manual_seed(97)
+    vocab, dim = 24, 6
+    w_init = torch.randn(vocab, dim, dtype=torch.bfloat16)
+    proj = torch.randn(dim, dim, dtype=torch.bfloat16)
+
+    w_ref = torch.nn.Parameter(w_init.clone())
+    expected_main_grad = torch.zeros_like(w_ref, dtype=torch.float32)
+
+    w_tied = torch.nn.Parameter(w_init.clone())
+    w_tied.main_grad = torch.zeros_like(w_tied, dtype=torch.float32)
+    w_tied.grad_added_to_main_grad = False
+
+    def ddp_post_hook(param):
+        if param.grad is not None and (
+            not param.grad_added_to_main_grad
+            or getattr(param, "zero_out_wgrad", False)
+        ):
+            param.main_grad.add_(param.grad.data)
+        param.grad = None
+
+    w_tied.register_post_accumulate_grad_hook(ddp_post_hook)
+
+    for step in range(2):
+        x = torch.randint(vocab, (8,))
+        y = torch.randint(vocab, (8,))
+        mask = torch.tensor([False, False, False, True, True, True, False, True])
+
+        # Exact dense tied-weight reference.
+        w_ref.grad = None
+        h_ref = torch.nn.functional.embedding(x, w_ref) @ proj
+        lp_ref = (
+            torch.nn.functional.linear(h_ref, w_ref)
+            .float()
+            .log_softmax(-1)
+            .gather(1, y[:, None])
+            .squeeze(1)
+        )
+        (lp_ref * mask.float()).sum().backward()
+        expected_main_grad += w_ref.grad.float()
+
+        # Chunked LM head with shared_weight=True + Megatron DDP post-hook.
+        h_tied = torch.nn.functional.embedding(x, w_tied) @ proj
+        scores = chunked_vocab_parallel_log_probs(
+            h_tied,
+            w_tied,
+            y,
+            mask,
+            chunk_size=2,
+            need_dummy_grad=need_dummy_grad,
+            shared_weight=True,
+        )
+        (scores["log_probs"] * mask.float()).sum().backward()
+        assert not w_tied.grad_added_to_main_grad
+        assert w_tied.grad is None
+
+    torch.testing.assert_close(
+        w_tied.main_grad, expected_main_grad, atol=0.05, rtol=0.02
+    )
+
+
+def test_chunked_scoring_detects_tied_language_model_embedding_weight():
+    pytest.importorskip("megatron.core")
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    from rlinf.hybrid_engines.megatron.output_projection import (
+        chunked_scoring,
+        install_chunked_projection,
+    )
+
+    torch.manual_seed(99)
+    vocab, dim = 16, 4
+    shared_w = torch.nn.Parameter(torch.randn(vocab, dim, dtype=torch.bfloat16))
+    shared_w.main_grad = torch.zeros_like(shared_w, dtype=torch.float32)
+    shared_w.grad_added_to_main_grad = False
+
+    def ddp_post_hook(param):
+        if param.grad is not None and (
+            not param.grad_added_to_main_grad
+            or getattr(param, "zero_out_wgrad", False)
+        ):
+            param.main_grad.add_(param.grad.data)
+        param.grad = None
+
+    shared_w.register_post_accumulate_grad_hook(ddp_post_hook)
+
+    class _FakeOutput(ColumnParallelLinear):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.weight = None
+            self.bias = None
+            self.is_expert = False
+            self.gather_output = False
+            self.skip_bias_add = False
+            self.sequence_parallel = False
+            self.disable_grad_reduce = True
+            self.gradient_accumulation_fusion = False
+            self.tp_group = None
+            self.config = SimpleNamespace()
+
+    _FakeOutput.forward = ColumnParallelLinear.forward
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_process = True
+            self.language_model = torch.nn.Module()
+            self.language_model.embedding = torch.nn.Module()
+            self.language_model.embedding.word_embeddings = torch.nn.Module()
+            self.language_model.embedding.word_embeddings.weight = shared_w
+            self.language_model.output_layer = _FakeOutput()
+            self.proj = torch.nn.Parameter(torch.randn(dim, dim, dtype=torch.bfloat16))
+
+        def forward(self, x):
+            h = torch.nn.functional.embedding(
+                x, self.language_model.embedding.word_embeddings.weight
+            ) @ self.proj
+            # Pass tied weight explicitly as GPTModel does when skip_weight_param_allocation=True.
+            out, _ = self.language_model.output_layer(
+                h.transpose(0, 1), self.language_model.embedding.word_embeddings.weight
+            )
+            return out.transpose(0, 1).squeeze(-1)
+
+    model = _FakeVLM()
+    install_chunked_projection(model)
+
+    x = torch.tensor([[1, 2, 3, 4, 5, 6]])
+    y = torch.tensor([[2, 3, 4, 5, 6, 7]])
+    mask = torch.tensor([[False, False, True, True, True, True]])
+
+    # Exact dense reference
+    w_ref = torch.nn.Parameter(shared_w.detach().clone())
+    h_ref = torch.nn.functional.embedding(x, w_ref) @ model.proj.detach()
+    lp_ref = (
+        torch.nn.functional.linear(h_ref, w_ref)
+        .float()
+        .log_softmax(-1)
+        .gather(-1, y.unsqueeze(-1))
+        .squeeze(-1)
+    )
+    (lp_ref * mask.float()).sum().backward()
+
+    with chunked_scoring(
+        model,
+        labels=y,
+        label_mask=mask,
+        chunk_size=2,
+        temperature=1.0,
+        calculate_entropy=False,
+        need_dummy_grad=False,
+    ):
+        lp = model(x)
+    (lp * mask.float()).sum().backward()
+
+    assert not shared_w.grad_added_to_main_grad
+    torch.testing.assert_close(
+        shared_w.main_grad, w_ref.grad.float(), atol=0.05, rtol=0.02
+    )

@@ -4091,3 +4091,61 @@ def test_async_agent_runner_collocated_lifecycle_and_best_effort_stop():
     events.clear()
     runner._stop_rollouts(best_effort=True)
     assert events == []
+
+
+def test_forward_generate_retries_transient_upstream_send_error(monkeypatch):
+    """_forward_generate retries sglang_router stale-socket send errors, not other 500s."""
+    from rlinf.utils.http_client import HTTPStatusError
+
+    async def _fast_sleep(_s):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    async def _exercise():
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._per_task_generate_timeout_s = {}
+        worker._generate_timeout_s = 60.0
+        worker.log_warning = lambda _msg: None
+
+        attempts = 0
+        transient_body = (
+            '{"error":{"type":"Internal Server Error",'
+            '"code":"call_upstream_request_error",'
+            '"message":"error sending request for url (http://10.0.0.1:30001/generate)"}}'
+        )
+
+        async def _flaky_post(body, headers, timeout_s):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise HTTPStatusError(
+                    f"POST /generate failed with HTTP 500: {transient_body}",
+                    status=500,
+                    body=transient_body,
+                )
+            return {"output_ids": [1, 2], "meta_info": {"weight_version": 1}}
+
+        worker._post_generate = _flaky_post
+        res = await worker._forward_generate({"input_ids": [0]}, 42, "libero")
+        assert res["output_ids"] == [1, 2]
+        assert attempts == 3
+
+        # Non-send 500 must NOT be retried (would risk double sampling).
+        bad_attempts = 0
+
+        async def _fatal_post(body, headers, timeout_s):
+            nonlocal bad_attempts
+            bad_attempts += 1
+            raise HTTPStatusError(
+                "POST /generate failed with HTTP 500: internal OOM",
+                status=500,
+                body="internal OOM",
+            )
+
+        worker._post_generate = _fatal_post
+        with pytest.raises(HTTPStatusError):
+            await worker._forward_generate({"input_ids": [0]}, 42, "libero")
+        assert bad_attempts == 1
+
+    asyncio.run(_exercise())

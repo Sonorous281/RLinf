@@ -47,7 +47,7 @@ from rlinf.data.schema.reasoning_results import (
     PayloadRef,
 )
 from rlinf.scheduler import Channel, Worker
-from rlinf.utils.http_client import InferenceHTTPClient
+from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
@@ -1012,17 +1012,37 @@ class SessionServerWorker(Worker):
             params.update(overrides)
         return params
 
+    @staticmethod
+    def _is_transient_upstream_send_error(exc: Exception) -> bool:
+        """Return whether ``exc`` failed before reaching the upstream engine.
+
+        Covers direct router connect errors and ``sglang_router`` HTTP 500
+        ``call_upstream_request_error`` responses caused by reusing a stale
+        pooled keep-alive socket that the upstream uvicorn server already
+        closed. In both cases no generation started, so retrying draws no
+        duplicate sample.
+        """
+        if isinstance(exc, aiohttp.ClientConnectorError):
+            return True
+        if isinstance(exc, HTTPStatusError) and exc.status == 500:
+            detail = exc.body or str(exc)
+            return (
+                "call_upstream_request_error" in detail
+                and "error sending request for url" in detail
+            )
+        return False
+
     async def _forward_generate(
         self, body: dict, routing_key: int, task_name: str
     ) -> dict:
-        """POST to the router's /generate; connect failures are retried.
+        """POST to the router's /generate; transient send failures are retried.
 
-        Only ``ClientConnectorError`` is retried: the connection was never
-        established, so the request was never sent and resending draws no new
-        sample. Timeouts and every other error raise without a retry — a
-        read timeout means the request may already have been sampled, so
-        resending would re-roll the turn, and the failure goes back to the
-        agent instead.
+        Only pre-dispatch transport failures (router connect failures and
+        ``sglang_router`` ``call_upstream_request_error`` send errors on stale
+        keep-alive sockets) are retried. Timeouts and every other error raise
+        without a retry — a read timeout means the request may already have
+        been sampled, so resending would re-roll the turn, and the failure goes
+        back to the agent instead.
         """
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
@@ -1032,13 +1052,15 @@ class SessionServerWorker(Worker):
         for attempt in range(max_retries):
             try:
                 return await self._post_generate(body, headers, timeout_s)
-            except aiohttp.ClientConnectorError as exc:
+            except (aiohttp.ClientConnectorError, HTTPStatusError) as exc:
+                if not self._is_transient_upstream_send_error(exc):
+                    raise
                 self.log_warning(
-                    f"Router connection error on generate attempt "
+                    f"Transient router send error on generate attempt "
                     f"{attempt + 1}/{max_retries + 1} "
                     f"({type(exc).__name__}: {exc}), retrying"
                 )
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.2 * (attempt + 1))
         return await self._post_generate(body, headers, timeout_s)
 
     async def _post_generate(

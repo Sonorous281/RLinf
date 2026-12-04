@@ -36,6 +36,17 @@ def _resolve_output_layer(module: torch.nn.Module) -> torch.nn.Module:
     return layer
 
 
+def _resolve_embedding_weight(module: torch.nn.Module) -> torch.nn.Parameter | None:
+    """Return the local word-embedding weight when present on this stage."""
+    for owner in (module, getattr(module, "language_model", None)):
+        embedding = getattr(owner, "embedding", None)
+        word_embeddings = getattr(embedding, "word_embeddings", None)
+        weight = getattr(word_embeddings, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            return weight
+    return None
+
+
 # GPT still transposes the returned tensor. Keep differentiable log_probs on
 # its normal forward path with one channel per token and pass structured scores
 # (including detached entropy) out through the active scoring context.
@@ -45,8 +56,9 @@ _scoring = ContextVar("megatron_actor_output_scoring", default=None)
 @contextmanager
 def chunked_scoring(model, **score_args):
     layer = _resolve_output_layer(model)
+    emb_weight = _resolve_embedding_weight(model)
     captured = {}
-    token = _scoring.set((layer, score_args, captured))
+    token = _scoring.set((layer, emb_weight, score_args, captured))
     try:
         yield captured
     finally:
@@ -59,6 +71,7 @@ class _ChunkedProjection:
         if scoring is None or scoring[0] is not self:
             return super().forward(input_, *args, **kwargs)
 
+        _, emb_weight, score_args, captured = scoring
         runtime_gather_output = kwargs.get(
             "runtime_gather_output", args[1] if len(args) > 1 else None
         )
@@ -69,6 +82,9 @@ class _ChunkedProjection:
         weight = kwargs.get("weight", args[0] if args else None)
         if weight is None:
             weight = self.weight
+        shared_weight = (
+            emb_weight is not None and weight is emb_weight and weight.requires_grad
+        )
         hidden = input_.to(weight.dtype)
         group = self.tp_group
         tp_enabled = group is not None and group.size() > 1
@@ -87,9 +103,10 @@ class _ChunkedProjection:
             bias=self.bias,
             tp_group=group if tp_enabled else None,
             gradient_accumulation_fusion=self.gradient_accumulation_fusion,
-            **scoring[1],
+            shared_weight=shared_weight,
+            **score_args,
         )
-        scoring[2].update(scores)
+        captured.update(scores)
         return scores["log_probs"].unsqueeze(-1).transpose(0, 1), None
 
 

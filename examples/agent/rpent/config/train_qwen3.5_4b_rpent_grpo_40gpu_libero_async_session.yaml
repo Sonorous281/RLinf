@@ -27,9 +27,9 @@ session_server:
   num_servers: 4
   payload_shards: 2
   generate_timeout_s: 3600
-  engine_keep_alive_s: 120
+  engine_keep_alive_s: 900
   keep_alive_s: 15
-  routing_granularity: half_group
+  routing_granularity: trajectory
   fold_continuous_turns: true
 
 reward:
