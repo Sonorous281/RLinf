@@ -3257,7 +3257,9 @@ def test_chunked_actor_forwards_multimodal_kwargs(monkeypatch):
 
 
 @pytest.mark.parametrize("need_dummy_grad", [False, True])
-def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_grad):
+def test_chunked_lm_head_tied_embedding_with_zero_out_wgrad_and_ddp_hook(
+    need_dummy_grad,
+):
     from rlinf.hybrid_engines.megatron.lm_head import chunked_vocab_parallel_log_probs
 
     torch.manual_seed(97)
@@ -3268,9 +3270,14 @@ def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_
     w_ref = torch.nn.Parameter(w_init.clone())
     expected_main_grad = torch.zeros_like(w_ref, dtype=torch.float32)
 
+    # Megatron PP=1 tied embeddings set ``zero_out_wgrad = True`` in
+    # LanguageModule.setup_embeddings_and_output_layer() so DDP still folds
+    # the input embedding's ``.grad`` into ``main_grad`` after the LM head sets
+    # ``grad_added_to_main_grad = True`` and returns a zero/None grad_weight.
     w_tied = torch.nn.Parameter(w_init.clone())
     w_tied.main_grad = torch.zeros_like(w_tied, dtype=torch.float32)
     w_tied.grad_added_to_main_grad = False
+    w_tied.zero_out_wgrad = True
 
     def ddp_post_hook(param):
         if param.grad is not None and (
@@ -3282,7 +3289,7 @@ def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_
 
     w_tied.register_post_accumulate_grad_hook(ddp_post_hook)
 
-    for step in range(2):
+    for _ in range(2):
         x = torch.randint(vocab, (8,))
         y = torch.randint(vocab, (8,))
         mask = torch.tensor([False, False, False, True, True, True, False, True])
@@ -3300,7 +3307,7 @@ def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_
         (lp_ref * mask.float()).sum().backward()
         expected_main_grad += w_ref.grad.float()
 
-        # Chunked LM head with shared_weight=True + Megatron DDP post-hook.
+        # Chunked LM head with Megatron's zero_out_wgrad=True + DDP post-hook.
         h_tied = torch.nn.functional.embedding(x, w_tied) @ proj
         scores = chunked_vocab_parallel_log_probs(
             h_tied,
@@ -3309,10 +3316,9 @@ def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_
             mask,
             chunk_size=2,
             need_dummy_grad=need_dummy_grad,
-            shared_weight=True,
         )
         (scores["log_probs"] * mask.float()).sum().backward()
-        assert not w_tied.grad_added_to_main_grad
+        assert w_tied.grad_added_to_main_grad
         assert w_tied.grad is None
 
     torch.testing.assert_close(
@@ -3320,7 +3326,7 @@ def test_chunked_lm_head_preserves_tied_embedding_grad_with_ddp_hook(need_dummy_
     )
 
 
-def test_chunked_scoring_detects_tied_language_model_embedding_weight():
+def test_chunked_scoring_tied_vlm_embedding_accumulates_both_grads_with_ddp_hook():
     pytest.importorskip("megatron.core")
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
@@ -3334,6 +3340,7 @@ def test_chunked_scoring_detects_tied_language_model_embedding_weight():
     shared_w = torch.nn.Parameter(torch.randn(vocab, dim, dtype=torch.bfloat16))
     shared_w.main_grad = torch.zeros_like(shared_w, dtype=torch.float32)
     shared_w.grad_added_to_main_grad = False
+    shared_w.zero_out_wgrad = True
 
     def ddp_post_hook(param):
         if param.grad is not None and (
@@ -3385,35 +3392,40 @@ def test_chunked_scoring_detects_tied_language_model_embedding_weight():
     model = _FakeVLM()
     install_chunked_projection(model)
 
-    x = torch.tensor([[1, 2, 3, 4, 5, 6]])
-    y = torch.tensor([[2, 3, 4, 5, 6, 7]])
-    mask = torch.tensor([[False, False, True, True, True, True]])
-
-    # Exact dense reference
     w_ref = torch.nn.Parameter(shared_w.detach().clone())
-    h_ref = torch.nn.functional.embedding(x, w_ref) @ model.proj.detach()
-    lp_ref = (
-        torch.nn.functional.linear(h_ref, w_ref)
-        .float()
-        .log_softmax(-1)
-        .gather(-1, y.unsqueeze(-1))
-        .squeeze(-1)
-    )
-    (lp_ref * mask.float()).sum().backward()
+    expected_main_grad = torch.zeros_like(w_ref, dtype=torch.float32)
 
-    with chunked_scoring(
-        model,
-        labels=y,
-        label_mask=mask,
-        chunk_size=2,
-        temperature=1.0,
-        calculate_entropy=False,
-        need_dummy_grad=False,
-    ):
-        lp = model(x)
-    (lp * mask.float()).sum().backward()
+    for step in range(2):
+        x = torch.randint(vocab, (1, 6))
+        y = torch.randint(vocab, (1, 6))
+        mask = torch.tensor([[False, False, True, True, True, True]])
 
-    assert not shared_w.grad_added_to_main_grad
+        w_ref.grad = None
+        h_ref = torch.nn.functional.embedding(x, w_ref) @ model.proj.detach()
+        lp_ref = (
+            torch.nn.functional.linear(h_ref, w_ref)
+            .float()
+            .log_softmax(-1)
+            .gather(-1, y.unsqueeze(-1))
+            .squeeze(-1)
+        )
+        (lp_ref * mask.float()).sum().backward()
+        expected_main_grad += w_ref.grad.float()
+
+        with chunked_scoring(
+            model,
+            labels=y,
+            label_mask=mask,
+            chunk_size=2,
+            temperature=1.0,
+            calculate_entropy=False,
+            need_dummy_grad=False,
+        ):
+            lp = model(x)
+        (lp * mask.float()).sum().backward()
+        assert shared_w.grad_added_to_main_grad
+        assert shared_w.grad is None
+
     torch.testing.assert_close(
-        shared_w.main_grad, w_ref.grad.float(), atol=0.05, rtol=0.02
+        shared_w.main_grad, expected_main_grad, atol=0.05, rtol=0.02
     )
