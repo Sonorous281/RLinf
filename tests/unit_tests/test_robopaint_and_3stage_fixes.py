@@ -502,6 +502,107 @@ def test_pear_72gpu_and_88gpu_3stage_configs_validate_and_fit_physical_pools(
         cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: fake_placement
     )
     assert cfg_mod.release_image_replay_enabled(cfg.rollout) is True
+    assert float(cfg.rollout.sglang.mamba_full_memory_ratio) == pytest.approx(0.65)
     assert int(cfg.agentloop.max_scored_tokens) == 32768
     cfg_mod.validate_reasoning_cfg(cfg)
     cfg_mod.validate_rpent_async_cfg(cfg)
+
+
+def test_least_inflight_trajectory_affinity_avoids_congested_replica_and_preserves_turn_pinning() -> (
+    None
+):
+    """Least-Inflight replica affinity keeps per-trajectory turn pinning while routing new groups around slow instances."""
+    import contextvars
+
+    from rlinf.workers.agent.agent_loop import (
+        AgentLoopOutput,
+        MultiAgentLoopOutput,
+        MultiAgentLoopWorker,
+    )
+
+    slow_gate = asyncio.Event()
+    traj_turn_keys: list[list[int]] = []
+
+    class _FakeWorker(MultiAgentLoopWorker):
+        def __init__(self, rank: int = 0, num_instances: int = 8):
+            self._rank = rank
+            self.cfg = OmegaConf.create(
+                {
+                    "rollout": {"replica_affinity": True},
+                    "algorithm": {"group_size": 4},
+                }
+            )
+            self._rollout_num_instances = num_instances
+            self.rollout_request_key = 0
+            self.session_server_client = None
+            self._traj_rollout_key = contextvars.ContextVar(
+                f"traj_key_{rank}", default=None
+            )
+            self.print_outputs = False
+            self.return_logprobs = False
+            self.extra_keys_turn = None
+            self.extra_keys_traj = None
+
+        async def run_one_query(self, prompt_ids, answer=None):
+            turns: list[int] = []
+            for _ in range(3):
+                k = self._traj_rollout_key.get()
+                assert k is not None
+                turns.append(k)
+                if k == 2 and not slow_gate.is_set():
+                    await slow_gate.wait()
+                else:
+                    await asyncio.sleep(0)
+            traj_turn_keys.append(turns)
+            return MultiAgentLoopOutput(
+                single_turn_outputs=[
+                    AgentLoopOutput(prompt_ids=[1], response_ids=[2], reward_score=1.0)
+                ]
+            )
+
+    class _DummyChan:
+        def put(self, item, async_op=True):
+            return SimpleNamespace(async_wait=lambda: asyncio.sleep(0))
+
+    async def _run() -> None:
+        # Staggered initial cursor check across worker ranks
+        w0 = _FakeWorker(rank=0, num_instances=8)
+        w1 = _FakeWorker(rank=1, num_instances=8)
+        assert w0._ensure_replica_load_tracker()[1] == 0
+        assert w1._ensure_replica_load_tracker()[1] == 4
+
+        out = _DummyChan()
+        # Group 0 (size 4) takes instances {0, 1, 2, 3}; instance 2 stalls on slow_gate,
+        # while {0, 1, 3} finish their 3 turns and release inflight back to 0.
+        g0_task = asyncio.create_task(
+            w0.run_agentloop_rollout_group(
+                [1], "ans", group_size=4, output_channel=out, group_id=0
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert w0._replica_inflight == [0, 0, 1, 0, 0, 0, 0, 0]
+
+        # Next 4 sequential groups (16 trajectories) MUST all route around congested instance 2!
+        for gid in range(1, 5):
+            await w0.run_agentloop_rollout_group(
+                [1], "ans", group_size=4, output_channel=out, group_id=gid
+            )
+            assert w0._replica_inflight[2] == 1
+
+        # Verify none of those 16 completed trajectories touched congested instance 2,
+        # and every trajectory stayed pinned to a single instance across all 3 turns.
+        completed_so_far = list(traj_turn_keys)
+        assert len(completed_so_far) == 3 + 16
+        for turns in completed_so_far:
+            assert len(set(turns)) == 1
+        for turns in completed_so_far[3:]:
+            assert turns[0] != 2
+
+        slow_gate.set()
+        await g0_task
+        assert w0._replica_inflight == [0] * 8
+        assert len(traj_turn_keys) == 20
+
+    asyncio.run(_run())
+

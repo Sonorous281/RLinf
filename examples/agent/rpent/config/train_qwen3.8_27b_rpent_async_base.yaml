@@ -94,6 +94,7 @@ rollout:
   sglang:
     torch_compile_max_bs: 64
     context_length: 65536
+    mamba_full_memory_ratio: 0.65
   tensor_parallel_size: 2
   max_running_requests: 64
   cuda_graph_max_bs: 64

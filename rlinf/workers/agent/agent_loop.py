@@ -139,6 +139,12 @@ class AgentLoopWorker(Worker):
         self._traj_rollout_key: contextvars.ContextVar[Optional[int]] = (
             contextvars.ContextVar("rlinf_traj_rollout_key", default=None)
         )
+        n_inst = max(1, self._rollout_num_instances)
+        group_stride = max(
+            1, int((cfg.get("algorithm") or {}).get("group_size", 1))
+        )
+        self._replica_inflight: list[int] = [0] * n_inst
+        self._replica_rr_cursor: int = (self._rank * group_stride) % n_inst
         self.print_outputs = cfg.agentloop.print_outputs
         if cfg.runner.task_type == "reasoning_eval":
             self.return_logprobs = False
@@ -180,6 +186,46 @@ class AgentLoopWorker(Worker):
         self._idle_seconds = 0.0
         self._idle_window_start = None
         self._idle_since = None
+
+    def _ensure_replica_load_tracker(self) -> tuple[list[int], int]:
+        """Lazily initialize per-instance in-flight trajectory counts and staggered cursor."""
+        n_inst = max(1, int(getattr(self, "_rollout_num_instances", 1)))
+        inflight = getattr(self, "_replica_inflight", None)
+        if inflight is None or len(inflight) != n_inst:
+            inflight = [0] * n_inst
+            self._replica_inflight = inflight
+            rank = int(getattr(self, "_rank", 0) or 0)
+            cfg = getattr(self, "cfg", None) or {}
+            group_stride = max(
+                1, int((cfg.get("algorithm") or {}).get("group_size", 1))
+            )
+            self._replica_rr_cursor = (rank * group_stride) % n_inst
+        return inflight, int(getattr(self, "_replica_rr_cursor", 0))
+
+    def _acquire_traj_replica_key(self, used_in_group: set[int]) -> int:
+        """Select the least-inflight rollout instance (spreading siblings across instances)."""
+        inflight, cursor = self._ensure_replica_load_tracker()
+        n_inst = len(inflight)
+        prefer_unused = len(used_in_group) < n_inst
+        best_key = cursor % n_inst
+        best_score: Optional[tuple[int, int, int]] = None
+        for offset in range(n_inst):
+            cand = (cursor + offset) % n_inst
+            reused = 1 if (prefer_unused and cand in used_in_group) else 0
+            score = (inflight[cand], reused, offset)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_key = cand
+        inflight[best_key] += 1
+        used_in_group.add(best_key)
+        self._replica_rr_cursor = (best_key + 1) % n_inst
+        return best_key
+
+    def _release_traj_replica_key(self, key: int) -> None:
+        """Decrement the in-flight trajectory count for a finished or cancelled trajectory."""
+        inflight = getattr(self, "_replica_inflight", None)
+        if inflight is not None and 0 <= key < len(inflight):
+            inflight[key] = max(0, inflight[key] - 1)
 
     def init_worker(
         self,
@@ -800,19 +846,21 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             and group_id is not None
             and self._rollout_num_instances > 1
         )
+        used_in_group: set[int] = set()
 
         async def _run_traj(traj_idx: int) -> MultiAgentLoopOutput:
             token = None
-            if use_traj_affinity:
-                target_key = (
-                    group_id * group_size + traj_idx
-                ) % self._rollout_num_instances
-                token = self._traj_rollout_key.set(target_key)
+            target_key: Optional[int] = None
             try:
+                if use_traj_affinity:
+                    target_key = self._acquire_traj_replica_key(used_in_group)
+                    token = self._traj_rollout_key.set(target_key)
                 return await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
             finally:
                 if token is not None:
                     self._traj_rollout_key.reset(token)
+                if target_key is not None:
+                    self._release_traj_replica_key(target_key)
 
         rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = [
             asyncio.create_task(_run_traj(traj_idx)) for traj_idx in range(group_size)
