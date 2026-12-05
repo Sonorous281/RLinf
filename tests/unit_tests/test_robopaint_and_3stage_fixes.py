@@ -357,6 +357,13 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
         ),
         (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu",
+            8,
+            32,
+            8,
+            {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
+        ),
+        (
             "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu",
             6,
             24,
