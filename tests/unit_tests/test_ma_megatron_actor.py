@@ -3429,3 +3429,228 @@ def test_chunked_scoring_tied_vlm_embedding_accumulates_both_grads_with_ddp_hook
     torch.testing.assert_close(
         shared_w.main_grad, expected_main_grad, atol=0.05, rtol=0.02
     )
+
+
+def test_chunked_lm_head_active_indices_skips_masked_tokens_and_handles_empty(
+    monkeypatch,
+):
+    from rlinf.hybrid_engines.megatron import lm_head as lm_head_mod
+
+    torch.manual_seed(101)
+    hidden = torch.randn(1, 20, 6, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(32, 6, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(32, (1, 20))
+    # Only 3 response positions out of 20 tokens (simulating prompt + image tokens).
+    mask = torch.zeros(1, 20, dtype=torch.bool)
+    mask[0, [4, 11, 18]] = True
+    masked_labels = labels.masked_fill(~mask, -100)
+    scale = torch.randn(1, 20)
+
+    dense = torch.nn.functional.linear(hidden, weight, bias).float() / 0.8
+    dense_lp = dense.log_softmax(-1)
+    expected_lp = (
+        dense_lp.gather(-1, labels.unsqueeze(-1)).squeeze(-1).masked_fill(~mask, 0)
+    )
+    expected_ent = (-(dense_lp.exp() * dense_lp).sum(-1)).masked_fill(~mask, 0)
+    ref_grads = torch.autograd.grad(
+        (expected_lp * scale).sum(), (hidden, weight, bias)
+    )
+
+    projected_tokens = 0
+    orig_chunk_dist = lm_head_mod._chunk_distribution
+
+    def counted_chunk_dist(h, *args, **kwargs):
+        nonlocal projected_tokens
+        projected_tokens += h.shape[0]
+        return orig_chunk_dist(h, *args, **kwargs)
+
+    monkeypatch.setattr(lm_head_mod, "_chunk_distribution", counted_chunk_dist)
+    active_indices = mask.reshape(-1).nonzero(as_tuple=True)[0]
+    actual = lm_head_mod.chunked_vocab_parallel_log_probs(
+        hidden,
+        weight,
+        masked_labels,
+        mask,
+        chunk_size=2,
+        temperature=0.8,
+        bias=bias,
+        calculate_entropy=True,
+        active_indices=active_indices,
+    )
+    assert projected_tokens == 3
+    torch.testing.assert_close(actual["log_probs"], expected_lp, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(actual["entropy"], expected_ent, atol=2e-5, rtol=2e-5)
+    actual_grads = torch.autograd.grad(
+        (actual["log_probs"] * scale).sum(), (hidden, weight, bias)
+    )
+    for got, want in zip(actual_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, want, atol=0.02, rtol=0.02)
+
+    # Empty active_indices (e.g. DP dummy row or prompt-only CP shard) projects 0 tokens
+    # while still firing Megatron's tied-embedding DDP main_grad post-hook cleanly.
+    projected_tokens = 0
+    w_tied = torch.nn.Parameter(torch.randn(16, 4, dtype=torch.bfloat16))
+    w_tied.main_grad = torch.zeros_like(w_tied, dtype=torch.float32)
+    w_tied.grad_added_to_main_grad = False
+    w_tied.zero_out_wgrad = True
+    hook_calls = 0
+
+    def ddp_post_hook(param):
+        nonlocal hook_calls
+        hook_calls += 1
+        if param.grad is not None and (
+            not param.grad_added_to_main_grad or getattr(param, "zero_out_wgrad", False)
+        ):
+            param.main_grad.add_(param.grad.data)
+        param.grad = None
+
+    w_tied.register_post_accumulate_grad_hook(ddp_post_hook)
+    x = torch.randint(16, (1, 6))
+    h_empty = torch.nn.functional.embedding(x, w_tied)
+    empty_mask = torch.zeros(1, 6, dtype=torch.bool)
+    empty_out = lm_head_mod.chunked_vocab_parallel_log_probs(
+        h_empty,
+        w_tied,
+        torch.zeros(1, 6, dtype=torch.long),
+        empty_mask,
+        chunk_size=4,
+        need_dummy_grad=True,
+        active_indices=torch.empty(0, dtype=torch.long),
+    )
+    (empty_out["log_probs"] * 0.0).sum().backward()
+    assert projected_tokens == 0
+    assert w_tied.grad_added_to_main_grad is True
+    assert hook_calls == 1
+    assert w_tied.main_grad.abs().sum().item() == 0.0
+
+
+def _dp_padding_scale_process(rank, split_counts, init_file):
+    from megatron.core import parallel_state
+
+    from rlinf.algorithms.loss_scales import group_scale, restore_source_dp_normalization
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    parallel_state.initialize_model_parallel()
+    try:
+        actor = object.__new__(MAMegatronActor)
+        actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+        actor.num_train_steps = 1
+        actor.cfg = OmegaConf.create(
+            {
+                "actor": {"micro_batch_size": 1},
+                "algorithm": {"use_valid_token_scale": False},
+            }
+        )
+        actor.role_cfg = actor.cfg.actor
+
+        # Six identical valid action tokens distributed across 4 real rows,
+        # split across 2 DP ranks as either (2, 2) or (1, 3).
+        all_rows = [
+            (torch.tensor([1, 2, 3]), torch.tensor([False, True, True])),
+            (torch.tensor([1, 2]), torch.tensor([False, True])),
+            (torch.tensor([1, 2, 3]), torch.tensor([False, True, True])),
+            (torch.tensor([1, 2]), torch.tensor([False, True])),
+        ]
+        offset = sum(split_counts[:rank])
+        local_rows = all_rows[offset : offset + split_counts[rank]]
+        batch = {
+            "input_ids": [r for r, _ in local_rows],
+            "attention_mask": [torch.ones_like(r, dtype=torch.bool) for r, _ in local_rows],
+            "response_mask": [m for _, m in local_rows],
+            "advantages": [torch.ones(len(r), dtype=torch.float32) for r, _ in local_rows],
+            "loss_scales": [m.float() for _, m in local_rows],
+            "idx_to_traj": list(range(offset, offset + len(local_rows))),
+            "extra:source_dp": torch.full((len(local_rows),), rank, dtype=torch.long),
+        }
+        ctx = {
+            "folding_scale": [],
+            "actor_global_batch_size": 4,
+            "data_parallel_world_size": 2,
+        }
+        batch = group_scale(ctx, batch)
+        restore_source_dp_normalization(
+            batch, ctx, parallel_state.get_data_parallel_group(), "cpu"
+        )
+        batch["_is_real_row"] = torch.ones(len(batch["input_ids"]), dtype=torch.int64)
+        padded = actor._pad_ragged_rows(batch)
+        is_real = padded.pop("_is_real_row")
+        pad_scale = actor._setup_dp_padding_loss_scale(
+            is_real, len(padded["input_ids"])
+        )
+
+        # Simulate Megatron microbatch gradient accumulation (1/M per microbatch)
+        # followed by DDP gradient AVG across 2 ranks: each real row contributes
+        # -mean(adv * loss_scale) on active tokens, dummy rows contribute 0.
+        param = torch.tensor(0.0, requires_grad=True)
+        total_mb = len(padded["input_ids"])
+        for adv, lscale, mask in zip(
+            padded["advantages"],
+            padded["loss_scales"],
+            padded["response_mask"],
+            strict=True,
+        ):
+            if mask.any():
+                row_loss = -(param * (adv * lscale)[mask]).mean() * pad_scale
+            else:
+                row_loss = param * 0.0
+            (row_loss / total_mb).backward()
+        grad = param.grad.detach().clone()
+        dist.all_reduce(grad, op=dist.ReduceOp.AVG, group=parallel_state.get_data_parallel_group())
+        assert grad.item() == pytest.approx(-1.0, abs=1e-6)
+
+        # When use_valid_token_scale=True, pad compensation must stay 1.0 (no double scale).
+        actor.cfg.algorithm.use_valid_token_scale = True
+        assert actor._setup_dp_padding_loss_scale(is_real, total_mb) == 1.0
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("split_counts", [(2, 2), (1, 3)])
+def test_dp_padding_loss_scale_keeps_gradient_invariant_across_splits(
+    tmp_path, split_counts
+):
+    pytest.importorskip("megatron.core")
+    mp.spawn(
+        _dp_padding_scale_process,
+        args=(split_counts, str(tmp_path / "dp-pad-scale")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_ma_megatron_actor_training_chunked_lm_head_skips_prompt_tokens(
+    scoring_actor, monkeypatch
+):
+    from rlinf.hybrid_engines.megatron import lm_head as lm_head_mod
+
+    actor, batch = scoring_actor
+    actor.lm_head_chunk_size = 2
+    actor.cfg.algorithm.entropy_bonus = 0.0
+    actor.calculate_entropy = False
+    actor.calculate_entropy_loss = False
+    actor.return_loss = True
+    model = _DecoderStage(chunked=True)
+
+    projected_tokens = 0
+    orig_chunk_dist = lm_head_mod._chunk_distribution
+
+    def counted_chunk_dist(h, *args, **kwargs):
+        nonlocal projected_tokens
+        projected_tokens += h.shape[0]
+        return orig_chunk_dist(h, *args, **kwargs)
+
+    monkeypatch.setattr(lm_head_mod, "_chunk_distribution", counted_chunk_dist)
+    # 4-token sequence with only 2 active response tokens (positions 1 and 3 -> predictors 0 and 2).
+    scores, loss_fn = actor.get_forward_step_func()(iter([batch]), model)
+    loss, _ = loss_fn(scores)
+    loss.backward()
+    assert projected_tokens == 2

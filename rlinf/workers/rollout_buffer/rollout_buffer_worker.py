@@ -21,8 +21,12 @@ from typing import Any, Optional
 import torch
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
-from torch.utils.data import ConcatDataset, Dataset, RandomSampler, SequentialSampler
+from torch.utils.data import ConcatDataset, Dataset, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
+try:
+    from torchdata.stateful_dataloader.sampler import RandomSampler
+except ImportError:
+    from torch.utils.data import RandomSampler
 
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch

@@ -1769,3 +1769,87 @@ def test_release_batch_waits_for_run_continuously_channel_wiring():
             await asyncio.wait_for(resident, timeout=5)
 
     asyncio.run(run())
+
+
+def test_shuffled_checkpoint_resume_preserves_multi_epoch_order():
+    """Shuffled dataloader checkpointing preserves permutation and RNG state across epochs."""
+    from torch.utils.data import ConcatDataset
+
+    def _draw(dl, it_box, count: int) -> list[int]:
+        out: list[int] = []
+        for _ in range(count):
+            if it_box[0] is None:
+                it_box[0] = iter(dl)
+            try:
+                batch = next(it_box[0])
+            except StopIteration:
+                it_box[0] = iter(dl)
+                batch = next(it_box[0])
+            out.extend(batch["idx"].tolist())
+        return out
+
+    # 1. Single-task shuffled dataloader crossing Epoch 1 -> Epoch 2 -> Epoch 3.
+    cfg_single = _cfg(rollout_batch_size=2, shuffle=True)
+
+    def _make_single():
+        w = RolloutBufferWorker.__new__(RolloutBufferWorker)
+        w.buffer = RolloutBuffer(cfg_single, _ToyDataset(10))
+        w.log_warning = mock.MagicMock()
+        w.log_info = mock.MagicMock()
+        w._pending_fetch = None
+        return w
+
+    ref = _make_single()
+    ref_order = _draw(ref.buffer.dataloader, [None], 18)  # >3 epochs (5 batches/epoch)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        w1 = _make_single()
+        it1 = [None]
+        part1 = _draw(w1.buffer.dataloader, it1, 7)  # mid-epoch 2
+        asyncio.run(w1.save_checkpoint(tmp_dir))
+
+        w2 = _make_single()
+        asyncio.run(w2.load_checkpoint(tmp_dir, start_step=7))
+        part2 = _draw(w2.buffer.dataloader, [None], 11)
+        assert part1 + part2 == ref_order
+
+    # 2. Multi-task per-task shuffled dataloader crossing Epoch 2 -> Epoch 3.
+    cfg_multi = _cfg(rollout_batch_size=2, shuffle=True)
+    with open_dict(cfg_multi):
+        cfg_multi.rollout_buffer.min_groups_per_task = {"libero": 1}
+        cfg_multi.rollout_buffer.max_groups_per_task = {"libero": 2}
+        cfg_multi.rollout_buffer.max_inflight_per_task = {"libero": 4}
+        cfg_multi.rollout_buffer.max_buffered_per_task = {"libero": 4}
+
+    def _make_multi():
+        w = RolloutBufferWorker.__new__(RolloutBufferWorker)
+        w.buffer = RolloutBuffer(cfg_multi, ConcatDataset([_ToyDataset(10)]))
+        w.log_warning = mock.MagicMock()
+        w.log_info = mock.MagicMock()
+        w._pending_fetch = None
+        return w
+
+    ref_m = _make_multi()
+    ref_m_order = _draw(ref_m.buffer.task_dataloaders["libero"], [None], 35)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        m1 = _make_multi()
+        part1_m = _draw(m1.buffer.task_dataloaders["libero"], [None], 14)  # mid-epoch 2
+        asyncio.run(m1.save_checkpoint(tmp_dir))
+
+        m2 = _make_multi()
+        asyncio.run(m2.load_checkpoint(tmp_dir, start_step=14))
+        part2_m = _draw(m2.buffer.task_dataloaders["libero"], [None], 21)
+        assert part1_m + part2_m == ref_m_order
+
+        # 3. Legacy data.pt lacking stateful sampler_iter_state still loads cleanly.
+        legacy_path = os.path.join(tmp_dir, "data.pt")
+        legacy_sd = torch.load(legacy_path, weights_only=False)
+        legacy_sd["multi_task_dataloaders"]["libero"]["_sampler_iter_state"] = {
+            "samples_yielded": 4
+        }
+        torch.save(legacy_sd, legacy_path)
+        m3 = _make_multi()
+        asyncio.run(m3.load_checkpoint(tmp_dir, start_step=4))
+        next_item = next(iter(m3.buffer.task_dataloaders["libero"]))["idx"].tolist()
+        assert len(next_item) == 1

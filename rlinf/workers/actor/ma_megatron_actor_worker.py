@@ -192,19 +192,29 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             lengths = [len(row) for row in rows]
             labels = [torch.cat((row[1:], row.new_zeros(1))) for row in rows]
             label, _ = preprocess_ragged_seqs(labels)
-            label_mask, _ = preprocess_ragged_seqs(
-                [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
-            )
-            train_mtp = self.return_loss and getattr(self, "trains_mtp", False)
-            mtp_mask = None
-            if train_mtp:
-                response_rows = [
-                    mask.to(device=rows[0].device, dtype=torch.float32)
+            active_indices = None
+            if self.return_loss and "response_mask" in batch:
+                # Training loss only consumes predictions aligned to response_mask;
+                # build the shifted mask on CPU so active response indices avoid any
+                # GPU->CPU sync and skip prompt/image/tool tokens in chunked LM head.
+                shifted_response_cpu = [
+                    torch.cat((mask[1:].bool().cpu(), torch.zeros(1, dtype=torch.bool)))
                     for mask in batch["response_mask"]
                 ]
-                mtp_mask, _ = preprocess_ragged_seqs(
-                    [torch.cat((mask[1:], mask.new_zeros(1))) for mask in response_rows]
+                label_mask_cpu, _ = preprocess_ragged_seqs(shifted_response_cpu)
+                label_mask = label_mask_cpu.to(device=rows[0].device)
+                if self.lm_head_chunk_size:
+                    active_indices = (
+                        label_mask_cpu.reshape(-1)
+                        .nonzero(as_tuple=True)[0]
+                        .to(device=rows[0].device)
+                    )
+            else:
+                label_mask, _ = preprocess_ragged_seqs(
+                    [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
                 )
+            train_mtp = self.return_loss and getattr(self, "trains_mtp", False)
+            mtp_mask = label_mask.to(dtype=torch.float32) if train_mtp else None
             module = unwrap_model(model)
             model_inputs = self.ragged_model_inputs(batch, module, rows)
             packed_params = model_inputs["packed_seq_params"]
@@ -239,6 +249,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
                 return ret
 
+            logits_processor_args = {"label": label, "label_mask": label_mask}
+            if active_indices is not None:
+                logits_processor_args["active_indices"] = active_indices
             output = self.custom_forward(
                 model,
                 model_inputs["input_ids"],
@@ -246,7 +259,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 model_inputs["position_ids"],
                 sequence_parallel=self.transformer_config.sequence_parallel,
                 logits_processor=logits_processor,
-                logits_processor_args={"label": label, "label_mask": label_mask},
+                logits_processor_args=logits_processor_args,
                 mtp_labels=label if train_mtp else None,
                 mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
@@ -401,6 +414,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         * self.num_microbatches
                     )
                     loss *= loss_scale.item()
+                elif getattr(self, "_dp_padding_loss_scale", 1.0) != 1.0:
+                    loss = loss * self._dp_padding_loss_scale
 
                 # add to log
                 metrics_data.update(
@@ -432,6 +447,34 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return output, loss_func
 
         return forward_output_and_loss_func
+
+    def _setup_dp_padding_loss_scale(
+        self, is_real_row: Optional[torch.Tensor], local_total_rows: int
+    ) -> float:
+        """Compensate Megatron's global average for DP dummy padding rows."""
+        if is_real_row is None or self.cfg.algorithm.use_valid_token_scale:
+            self._dp_padding_loss_scale = 1.0
+            return 1.0
+        local_real = int(is_real_row.sum().item())
+        counts = torch.tensor(
+            [local_real, local_total_rows],
+            dtype=torch.float64,
+            device=self.torch_platform.current_device(),
+        )
+        dp_group = parallel_state.get_data_parallel_group()
+        if (
+            dp_group is not None
+            and torch.distributed.is_initialized()
+            and parallel_state.get_data_parallel_world_size() > 1
+        ):
+            torch.distributed.all_reduce(
+                counts, op=torch.distributed.ReduceOp.SUM, group=dp_group
+            )
+        global_real = counts[0].item()
+        global_total = counts[1].item()
+        scale = (global_total / global_real) if global_real > 0 else 1.0
+        self._dp_padding_loss_scale = scale
+        return scale
 
     def _setup_valid_token_scale(self, batch: Optional[DynamicActorBatch] = None):
         if batch is None:
@@ -568,6 +611,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 group=dp_group,
             )
             use_group_split = bool(agree.item())
+        batch["_is_real_row"] = torch.ones(len(batch["input_ids"]), dtype=torch.int64)
         if use_group_split:
             from rlinf.data.schema.actor_batch import partition_group_minibatches
 
@@ -599,12 +643,16 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         with self.worker_timer("run_training"):
             training_metrics_list = []
             for idx, global_batch in enumerate(global_batches):
+                is_real_row = global_batch.pop("_is_real_row", None)
                 if self.cfg.algorithm.use_valid_token_scale:
                     self._setup_valid_token_scale(global_batch)
                 assert len(global_batch["input_ids"]) > 0, (
                     "Dynamic DP load balancing must produce nonempty actor minibatches."
                 )
                 global_batch_size_per_dp = len(global_batch["input_ids"])
+                self._setup_dp_padding_loss_scale(
+                    is_real_row, global_batch_size_per_dp
+                )
                 dp_size = parallel_state.get_data_parallel_world_size()
                 configure_batch_sizes(
                     rank=torch.distributed.get_rank(),
@@ -617,7 +665,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     num_microbatches * self.cfg.actor.micro_batch_size
                     == global_batch_size_per_dp
                 )
-                training_metrics = self.training_step(global_batch)
+                try:
+                    training_metrics = self.training_step(global_batch)
+                finally:
+                    self._dp_padding_loss_scale = 1.0
                 training_metrics_list.append(training_metrics)
 
         # Gather weights if overlap_param_gather before the next weight sync

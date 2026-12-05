@@ -3105,3 +3105,113 @@ def test_rpent_sample_turn_overflow_compaction_matches_conversation_signature():
     )
     assert turn_output is not None and finish == "stop"
     assert compact_calls == [(100, True)]
+
+
+@pytest.mark.parametrize("episode_success", [True, False])
+def test_rpent_retry_turn_masked_only_on_episode_success(episode_success: bool):
+    """Invalid tool-call retry turns are masked only if the episode succeeds."""
+    import asyncio
+    import json
+    import struct
+
+    import httpx
+    from omegaconf import OmegaConf
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sessions/open"):
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "s1",
+                    "environment": "libero",
+                    "system_prompt": "sys",
+                    "user_message": "usr",
+                    "initial_observation": "{}",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "view_env",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "done": False,
+                    "success": False,
+                    "truncated": False,
+                },
+            )
+        if request.url.path.endswith("/execute"):
+            meta = json.dumps(
+                {
+                    "text": "done",
+                    "done": True,
+                    "success": episode_success,
+                    "truncated": False,
+                }
+            ).encode("utf-8")
+            packed = struct.pack("!I", len(meta)) + meta + struct.pack("!I", 0)
+            return httpx.Response(
+                200,
+                content=packed,
+                headers={"content-type": "application/vnd.rpent.execute+octet-stream"},
+            )
+        return httpx.Response(200, json={"closed": True})
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"seq_length": 1024, "synchronous": False},
+            "agentloop": {
+                "max_turns": 5,
+                "episode_timeout_s": 60,
+                "merge_prefix_turns": False,
+            },
+            "tools": {"rpent": {"image_size": None, "include_jaw_mm": False}},
+        }
+    )
+    worker._episode_sem = None
+    worker._compaction = None
+    worker._mask_truncated_turn = False
+    worker._thinking_enabled = False
+    worker.session_server_client = object()  # keep per-turn outputs unmerged
+    worker.agentic_tokenizer = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _tok: 999)
+    )
+    worker._endpoint_for = lambda _task: "http://sim:28561"
+
+    async def _fake_sample_turn(
+        *, episode_id, turn_idx, conv, history, weight_version
+    ):
+        del episode_id, conv, history
+        if turn_idx == 0:
+            # Unknown tool name triggers validate_or_retry(..., should_retry=True).
+            calls = [{"id": "c0", "name": "bogus_tool", "arguments": "{}"}]
+            msg = {"role": "assistant", "content": "bad", "tool_calls": calls}
+            out = AgentLoopOutput(prompt_ids=[1, 2], response_ids=[10, 11])
+            return out, calls, msg, "stop", weight_version
+        calls = [{"id": "c1", "name": "view_env", "arguments": "{}"}]
+        msg = {"role": "assistant", "content": "good", "tool_calls": calls}
+        out = AgentLoopOutput(prompt_ids=[1, 2, 10, 11, 3], response_ids=[20, 21, 22])
+        return out, calls, msg, "stop", weight_version
+
+    worker._sample_turn = _fake_sample_turn
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            worker._client = lambda: client
+            return await worker._run_episode({"environment": "libero", "seed": 0})
+
+    result = asyncio.run(_run())
+    assert len(result.single_turn_outputs) == 2
+    retry_turn, valid_turn = result.single_turn_outputs
+    assert retry_turn.reward_score == float(episode_success)
+    assert valid_turn.reward_score == float(episode_success)
+    if episode_success:
+        assert retry_turn.response_mask == [0, 0]
+    else:
+        assert retry_turn.response_mask is None
+    assert valid_turn.response_mask is None

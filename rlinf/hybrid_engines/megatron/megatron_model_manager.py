@@ -863,6 +863,7 @@ class MegatronModelManager:
         chunk_size,
         calculate_entropy,
         model_forward_kwargs,
+        active_indices=None,
     ):
         from rlinf.hybrid_engines.megatron.output_projection import chunked_scoring
 
@@ -878,6 +879,7 @@ class MegatronModelManager:
             chunk_size=chunk_size,
             calculate_entropy=calculate_entropy,
             need_dummy_grad=need_dummy_grad,
+            active_indices=active_indices,
         ) as captured:
             scores = model(
                 input_ids=input_ids,
@@ -943,6 +945,7 @@ class MegatronModelManager:
                     chunk_size=lm_head_chunk_size,
                     calculate_entropy=calculate_entropy,
                     model_forward_kwargs=model_forward_kwargs,
+                    active_indices=logits_processor_args.get("active_indices"),
                 )
             output = model(
                 input_ids=input_ids.contiguous(),

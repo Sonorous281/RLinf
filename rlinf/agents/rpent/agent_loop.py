@@ -695,6 +695,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             )
             history = AppendOnlyHistory(self.agentic_tokenizer)
             turns: list[AgentLoopOutput] = []
+            retry_turns: list[AgentLoopOutput] = []
             weight_version: int | None = None
             done = bool(opened["done"])
             success = bool(opened["success"])
@@ -779,11 +780,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     if err_kind is not None:
                         if should_retry:
-                            # Never positively reinforce an invalid tool-call turn
-                            # if the subsequent retry leads to episode success.
-                            turn_output.response_mask = [0] * len(
-                                turn_output.response_ids
-                            )
+                            # Defer masking until episode outcome is known: mask
+                            # only when the episode succeeds so positive GRPO
+                            # advantage never reinforces an invalid tool call,
+                            # while failed episodes keep negative gradient on it.
+                            retry_turns.append(turn_output)
                             continue
                         reason = err_kind
                         break
@@ -840,6 +841,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 f"Episode {episode_id} ended with 0 sampled turns ({reason})",
                 kind="env_setup",
             )
+
+        if success and retry_turns:
+            for turn_output in retry_turns:
+                turn_output.response_mask = [0] * len(turn_output.response_ids)
 
         reward = float(success)
         for turn in turns:

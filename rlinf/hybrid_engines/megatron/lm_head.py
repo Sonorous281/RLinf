@@ -247,6 +247,7 @@ def chunked_vocab_parallel_log_probs(
     calculate_entropy: bool = False,
     gradient_accumulation_fusion: bool = False,
     need_dummy_grad: bool = True,
+    active_indices: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Score active positions without retaining sequence-by-vocabulary logits.
 
@@ -266,6 +267,9 @@ def chunked_vocab_parallel_log_probs(
         need_dummy_grad: Return a zero gradient tensor when accumulating into
             ``main_grad`` (required when ``overlap_grad_reduce`` is enabled so
             Megatron DDP's backward post-hook runs).
+        active_indices: Optional 1D flat token indices (precomputed on CPU to
+            avoid GPU-to-CPU sync) restricting LM-head projection and backward
+            rematerialization solely to active response positions.
 
     Returns:
         Labels-shaped log_probs, zero outside label_mask, and optional entropy.
@@ -289,11 +293,49 @@ def chunked_vocab_parallel_log_probs(
         tp_group = None
     flat_mask = label_mask.reshape(-1).bool()
     flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+    flat_labels = labels.reshape(-1).masked_fill(~flat_mask, 0)
+    if active_indices is not None:
+        if active_indices.ndim != 1:
+            raise ValueError(
+                f"active_indices must be a 1D tensor, got shape {tuple(active_indices.shape)}"
+            )
+        active_indices = active_indices.to(device=hidden.device, dtype=torch.long)
+        selected_hidden = flat_hidden.index_select(0, active_indices)
+        selected_labels = flat_labels.index_select(0, active_indices)
+        selected_mask = flat_mask.index_select(0, active_indices)
+        selected_log_probs, selected_entropy = _ChunkedLogProbs.apply(
+            selected_hidden,
+            weight,
+            bias,
+            selected_labels,
+            chunk_size,
+            temperature,
+            tp_group,
+            calculate_entropy,
+            gradient_accumulation_fusion,
+            need_dummy_grad,
+        )
+        selected_log_probs = selected_log_probs.masked_fill(~selected_mask, 0)
+        log_probs = torch.zeros(
+            (flat_hidden.shape[0],),
+            dtype=selected_log_probs.dtype,
+            device=selected_log_probs.device,
+        ).scatter(0, active_indices, selected_log_probs)
+        result = {"log_probs": log_probs.view_as(labels)}
+        if selected_entropy is not None:
+            entropy = torch.zeros(
+                (flat_hidden.shape[0],),
+                dtype=selected_entropy.dtype,
+                device=selected_entropy.device,
+            ).scatter(0, active_indices, selected_entropy)
+            result["entropy"] = entropy.view_as(labels)
+        return result
+
     log_probs, entropy = _ChunkedLogProbs.apply(
         flat_hidden,
         weight,
         bias,
-        labels.reshape(-1).masked_fill(~flat_mask, 0),
+        flat_labels,
         chunk_size,
         temperature,
         tp_group,
