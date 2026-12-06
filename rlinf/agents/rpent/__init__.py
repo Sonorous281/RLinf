@@ -14,7 +14,11 @@
 
 """RPent embodied RL agent loop components."""
 
-from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker, RPentEpisodeError
+from rlinf.agents.rpent.agent_loop import (
+    RPentAgentLoopWorker,
+    RPentEpisodeError,
+    apply_group_invalid_tool_mask,
+)
 from rlinf.agents.rpent.history import (
     AppendOnlyHistory,
     CompactionConfig,
@@ -37,6 +41,7 @@ __all__ = [
     "RPentEpisodeError",
     "SimulatorBatchSampler",
     "SimulatorSpec",
+    "apply_group_invalid_tool_mask",
     "episode_task",
     "merge_prefix_turns",
     "mixed_simulators",

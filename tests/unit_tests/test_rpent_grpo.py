@@ -2576,7 +2576,9 @@ def test_image_replay_bf16_storage_and_safe_cleanup(tmp_path) -> None:
 
     dirs = collect_replay_dirs([entry])
     assert dirs == {img_dir.resolve()}
-    assert collect_result_replay_dirs({"multi_modal_inputs": [entry]}) == {img_dir.resolve()}
+    assert collect_result_replay_dirs({"multi_modal_inputs": [entry]}) == {
+        img_dir.resolve()
+    }
 
     removed = cleanup_replay_dirs([*dirs, other_dir])
     assert removed == 1
@@ -3189,3 +3191,619 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert admitted == {"robolab": 48, "maniskill": 40, "libero": 40, "metaworld": 32}
     next_task, block_reason = buf.select_next_task()
     assert next_task is None and block_reason == "inflight_limit"
+
+
+def test_merge_prefix_turns_maintains_invalid_response_mask_and_token_budget() -> None:
+    """merge_prefix_turns aligns invalid_response_mask across gaps while counting invalid tokens in budget."""
+    t_valid0 = AgentLoopOutput(
+        prompt_ids=[1, 2, 3],
+        response_ids=[10, 11],
+        response_logprobs=[-0.1, -0.2],
+        extra_fields={"turn_id": 0, "chain_id": 0, "invalid_tool_call": False},
+    )
+    t_invalid1 = AgentLoopOutput(
+        prompt_ids=[1, 2, 3, 10, 11, 90, 91],
+        response_ids=[20, 21, 22],
+        response_logprobs=[-0.3, -0.4, -0.5],
+        extra_fields={"turn_id": 1, "chain_id": 0, "invalid_tool_call": True},
+    )
+    t_valid2 = AgentLoopOutput(
+        prompt_ids=[1, 2, 3, 10, 11, 90, 91, 20, 21, 22, 92],
+        response_ids=[30, 31],
+        response_logprobs=[-0.6, -0.7],
+        is_end=True,
+        extra_fields={"turn_id": 2, "chain_id": 0, "invalid_tool_call": False},
+    )
+
+    merged = merge_prefix_turns([t_valid0, t_invalid1, t_valid2], max_scored_tokens=16)
+    assert len(merged) == 1
+    row = merged[0]
+    assert row.response_ids == [10, 11, 90, 91, 20, 21, 22, 92, 30, 31]
+    assert row.response_mask == [1, 1, 0, 0, 1, 1, 1, 0, 1, 1]
+    assert row.extra_fields["invalid_response_mask"] == [0, 0, 0, 0, 1, 1, 1, 0, 0, 0]
+    assert len(row.extra_fields["invalid_response_mask"]) == len(row.response_mask)
+    assert row.extra_fields["invalid_tool_call"] is True
+    assert row.extra_fields["invalid_tool_turns"] == 1
+
+    # Invalid turn's 3 tokens still count toward max_scored_tokens budget (2 + 3 > 4 -> split).
+    split = merge_prefix_turns([t_valid0, t_invalid1, t_valid2], max_scored_tokens=4)
+    assert len(split) == 3
+    assert split[0].extra_fields["invalid_response_mask"] == [0, 0]
+    assert split[1].extra_fields["invalid_response_mask"] == [1, 1, 1]
+    assert split[2].extra_fields["invalid_response_mask"] == [0, 0]
+
+
+@pytest.mark.parametrize("merge_turns", [True, False])
+def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
+    merge_turns: bool,
+) -> None:
+    """Continuous-reward groups gate invalid tool calls strictly by R_i >= mean_r vs R_i < mean_r."""
+    import asyncio
+
+    import httpx
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": True, "synchronous": False},
+            "algorithm": {"group_size": 4, "sampling_params": {"max_new_tokens": 64}},
+            "data": {"rollout_batch_size": 1, "sampling_batch_size": 1},
+            "agentloop": {
+                "merge_prefix_turns": merge_turns,
+                "max_scored_tokens": 64,
+                "max_turns": 6,
+                "mask_truncated_turn": True,
+                "process_reward_envs": ["robolab"],
+                "process_reward_cap": 0.5,
+                "truncation_penalty": -0.1,
+            },
+            "tools": {
+                "rpent": {
+                    "tool_timeout_s": 5.0,
+                    "open_timeout_s": 5.0,
+                    "queue_timeout_s": 5.0,
+                }
+            },
+            "env": {
+                "rpent": {
+                    "robolab": {
+                        "endpoint": "http://127.0.0.1:28561",
+                        "train_data_paths": "robolab.jsonl",
+                    }
+                }
+            },
+        }
+    )
+
+    worker = object.__new__(RPentAgentLoopWorker)
+    worker.cfg = cfg
+    worker._rank = 0
+    worker._world_size = 1
+    worker.print_outputs = False
+    worker.return_logprobs = True
+    worker._compaction = None
+    worker._thinking_enabled = True
+    worker._sample_image_limit = 0
+    worker._sample_image_counts = {}
+    worker._mask_truncated_turn = True
+    worker._process_reward_envs = frozenset({"robolab"})
+    worker._process_reward_cap = 0.5
+    worker._length_penalty_soft_tokens = 3072
+    worker._length_penalty_max_tokens = 8192
+    worker._length_penalty_coef = 0.0
+    worker._truncation_penalty = -0.1
+    worker._max_turns_per_env = {}
+    worker._episode_timeout_s_per_env = {}
+    worker._tool_timeout_s_per_env = {}
+    worker._interrupt_turn_on_timeout = False
+    worker._simulators = mixed_simulators(cfg)
+    worker._episode_sem = asyncio.Semaphore(16)
+    worker.agentic_tokenizer = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 0)
+    )
+    worker.log_warning = lambda _: None
+    worker.extra_keys_turn = [
+        "turn_id",
+        "turn_ids",
+        "tool_names",
+        "generate_calls",
+        "rollout_weight_versions",
+        "invalid_tool_call",
+        "invalid_response_mask",
+        "invalid_tool_turns",
+    ]
+    worker.extra_keys_traj = [
+        "success",
+        "reward",
+        "truncated",
+        "task",
+        "environment",
+        "termination_reason",
+        "turns",
+        "task_reward",
+        "progress_score",
+        "response_truncated",
+        "invalid_tool_turns",
+        "invalid_tool_turns_masked_pos",
+        "invalid_tool_turns_kept_neg",
+        "infra_retries",
+        "infra_retry_errors",
+    ]
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "execute_actions",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"step": {"type": "number"}},
+                    "required": ["step"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions/open":
+            body = json.loads(request.content)
+            seed_val = body.get("task", body)["seed"]
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": f"sid-{seed_val}",
+                    "environment": "robolab",
+                    "system_prompt": "SYS",
+                    "user_message": "TASK",
+                    "initial_observation": "{}",
+                    "tools": tools,
+                    "done": False,
+                    "success": False,
+                    "truncated": False,
+                    "image_cameras": [],
+                    "images": [],
+                },
+            )
+        if request.url.path.endswith("/execute"):
+            sid = request.url.path.split("/")[2]
+            prog = 0.5 if sid == "sid-0" else 0.1
+            return httpx.Response(
+                200,
+                json={
+                    "text": '{"ok": true}',
+                    "done": False,
+                    "success": False,
+                    "truncated": False,
+                    "progress_score": prog,
+                    "images": [],
+                },
+            )
+        return httpx.Response(200, json={"closed": True})
+
+    # Scripts for 4 trajectories in the same group:
+    # - seed 0: valid execute_actions (progress=0.5 -> R_0=0.25, success=False!) ->
+    #           invalid NaN arg (should_retry=True) -> invalid unknown tool (should_retry=False, exits).
+    # - seed 1: invalid unknown tool (should_retry=True) -> finish=="length" truncated (R_1=-0.10).
+    # - seed 2: invalid bad schema (should_retry=True) -> multi-tool call (should_retry=False, R_2=0.0).
+    # - seed 3: valid execute_actions (progress=0.1 -> R_3=0.05 == mean_r!) ->
+    #           invalid unknown tool (should_retry=True) -> invalid unknown tool (should_retry=False, exits).
+    # Group rewards: [0.25, -0.10, 0.0, 0.05] -> mean_r = 0.05.
+    # - Traj 0 (R=0.25 >= 0.05, success=False) & Traj 3 (R=0.05 >= 0.05): invalid turns MUST be 0-masked!
+    # - Traj 1 (R=-0.10 < 0.05) & Traj 2 (R=0.0 < 0.05): invalid turns MUST stay 1-masked for negative gradient!
+    scripts: dict[int, list[tuple[list[int], list[dict], str]]] = {
+        0: [
+            (
+                [11, 12],
+                [{"id": "c0", "name": "execute_actions", "arguments": {"step": 1.0}}],
+                "stop",
+            ),
+            (
+                [21, 22, 23],
+                [
+                    {
+                        "id": "c1",
+                        "name": "execute_actions",
+                        "arguments": {"step": float("nan")},
+                    }
+                ],
+                "stop",
+            ),
+            (
+                [31, 32],
+                [{"id": "c2", "name": "nonexistent_tool", "arguments": {}}],
+                "stop",
+            ),
+        ],
+        1: [
+            (
+                [41, 42, 43],
+                [{"id": "c3", "name": "nonexistent_tool", "arguments": {}}],
+                "stop",
+            ),
+            ([51, 52], [], "length"),
+        ],
+        2: [
+            (
+                [61, 62],
+                [{"id": "c4", "name": "execute_actions", "arguments": {"bad": 1}}],
+                "stop",
+            ),
+            (
+                [71, 72, 73],
+                [
+                    {"id": "c5", "name": "execute_actions", "arguments": {"step": 1.0}},
+                    {"id": "c6", "name": "execute_actions", "arguments": {"step": 2.0}},
+                ],
+                "stop",
+            ),
+        ],
+        3: [
+            (
+                [81, 82],
+                [{"id": "c7", "name": "execute_actions", "arguments": {"step": 1.0}}],
+                "stop",
+            ),
+            (
+                [91, 92],
+                [{"id": "c8", "name": "nonexistent_tool", "arguments": {}}],
+                "stop",
+            ),
+            (
+                [93, 94],
+                [{"id": "c9", "name": "nonexistent_tool", "arguments": {}}],
+                "stop",
+            ),
+        ],
+    }
+
+    current_seed = 0
+
+    async def fake_sample_turn(*, turn_idx: int, **_kwargs):
+        resp_ids, calls, finish = scripts[current_seed][turn_idx]
+        # Build prefix-compatible prompt_ids across turns for merge_prefix_turns=True
+        prompt_ids = [1, 2]
+        for prev_idx in range(turn_idx):
+            prev_resp, _, _ = scripts[current_seed][prev_idx]
+            prompt_ids.extend(prev_resp)
+            prompt_ids.append(99)  # 1-token tool-response gap
+        out = AgentLoopOutput(
+            prompt_ids=prompt_ids,
+            response_ids=list(resp_ids),
+            response_logprobs=[-0.1] * len(resp_ids),
+            is_end=(finish == "stop"),
+            extra_fields={
+                "turn_id": turn_idx,
+                "chain_id": 0,
+                "tool_names": [c["name"] for c in calls],
+                "generate_calls": 1,
+            },
+        )
+        msg = {"content": "act", "tool_calls": calls}
+        return out, calls, msg, finish, 0
+
+    worker._sample_turn = fake_sample_turn
+
+    async def run_group():
+        nonlocal current_seed
+        outputs = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            worker._http = http
+            for seed in range(4):
+                current_seed = seed
+                ans = [
+                    json.dumps(
+                        {"environment": "robolab", "task_name": "Stack", "seed": seed}
+                    )
+                ]
+                outputs.append(await worker.run_one_query([1, 2], ans))
+        return outputs
+
+    task_results = asyncio.run(run_group())
+    assert [r.extra_fields["reward"] for r in task_results] == pytest.approx(
+        [0.25, -0.10, 0.0, 0.05]
+    )
+    assert [r.extra_fields["success"] for r in task_results] == [
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert [r.extra_fields["invalid_tool_turns"] for r in task_results] == [2, 1, 2, 2]
+
+    # Before group packing, invalid turns still carry response_mask == 1 on single episodes.
+    if not merge_turns:
+        assert task_results[0].single_turn_outputs[1].response_mask == [1, 1, 1]
+        assert task_results[0].single_turn_outputs[2].response_mask == [1, 1]
+        assert task_results[2].single_turn_outputs[0].response_mask == [1, 1]
+        assert task_results[2].single_turn_outputs[1].response_mask == [1, 1, 1]
+
+    group_ans = json.dumps({"environment": "robolab", "task_name": "Stack", "seed": 0})
+    extra = worker.gen_extra_fields(task_results, group_ans)
+    rollout_res = worker.get_rollout_result(task_results, *extra)
+
+    if merge_turns:
+        assert rollout_res.idx_to_traj == [0, 1, 2, 3]
+        # Traj 0 (R=0.25 > mean_r): valid [1,1], gap [0], inv [0,0,0], gap [0], inv [0,0]
+        assert rollout_res.response_mask[0] == [1, 1, 0, 0, 0, 0, 0, 0, 0]
+        # Traj 1 (R=-0.10 < mean_r): inv [1,1,1] KEPT!, gap [0], length-truncated [0,0]
+        assert rollout_res.response_mask[1] == [1, 1, 1, 0, 0, 0]
+        # Traj 2 (R=0.0 < mean_r): inv [1,1] KEPT!, gap [0], inv [1,1,1] KEPT!
+        assert rollout_res.response_mask[2] == [1, 1, 0, 1, 1, 1]
+        # Traj 3 (R=0.05 == mean_r): valid [1,1], gap [0], inv [0,0], gap [0], inv [0,0]
+        assert rollout_res.response_mask[3] == [1, 1, 0, 0, 0, 0, 0, 0]
+    else:
+        traj_masks: dict[int, list[list[int]]] = {0: [], 1: [], 2: [], 3: []}
+        for seq_idx, tid in enumerate(rollout_res.idx_to_traj):
+            traj_masks[tid].append(rollout_res.response_mask[seq_idx])
+        assert traj_masks[0] == [[1, 1], [0, 0, 0], [0, 0]]
+        assert traj_masks[1] == [[1, 1, 1], [0, 0]]
+        assert traj_masks[2] == [[1, 1], [1, 1, 1]]
+        assert traj_masks[3] == [[1, 1], [0, 0], [0, 0]]
+
+    raw_metrics = worker.get_rollout_metrics(rollout_res)
+    agg = _aggregate_metrics([raw_metrics])
+    assert agg["rpent/invalid_tool_turns"] == pytest.approx(7.0)
+    assert agg["rpent/invalid_tool_turns_per_episode"] == pytest.approx(7.0 / 4.0)
+    assert agg["rpent/invalid_tool_episode_rate"] == pytest.approx(1.0)
+    assert agg["rpent/robolab/invalid_tool_episode_rate"] == pytest.approx(1.0)
+    assert agg["rpent/invalid_tool_turns_masked_pos"] == pytest.approx(4.0)
+    assert agg["rpent/invalid_tool_turns_kept_neg"] == pytest.approx(3.0)
+
+
+def test_all_invalid_above_mean_trajectory_produces_safe_all_zero_actor_loss_mask() -> (
+    None
+):
+    """An all-invalid trajectory with R_i >= mean_r yields all-0 response_mask with finite 0 actor loss."""
+    import torch
+
+    from rlinf.agents.rpent.agent_loop import apply_group_invalid_tool_mask
+    from rlinf.algorithms.advantages import compute_grpo_turn_advantages
+    from rlinf.algorithms.loss_scales import agent_scale, group_scale, turn_scale
+    from rlinf.algorithms.losses import compute_ppo_actor_loss
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    # Group of 4 continuous-reward trajectories (e.g. robopaint / truncation mix):
+    # - Traj 0: R=0.0 (all invalid turns, retries exhausted), yet peers got -0.1 -> mean_r = -0.04,
+    #           so R_0 >= mean_r (A_0 > 0) and ALL tokens in Traj 0 become response_mask == 0!
+    # - Traj 1: R=0.14 (1 invalid turn + 1 valid turn, R_1 >= mean_r -> only invalid turn zeroed).
+    # - Traj 2: R=-0.10 (< mean_r -> invalid turn kept as 1 for negative gradient).
+    # - Traj 3: R=-0.20 (< mean_r -> invalid turn kept as 1 for negative gradient).
+    res = DynamicRolloutResult(
+        num_sequence=4,
+        group_size=4,
+        idx_to_traj=[0, 1, 2, 3],
+        prompt_lengths=[2, 2, 2, 2],
+        response_lengths=[4, 5, 3, 3],
+        input_ids=[
+            [1, 2, 10, 11, 12, 13],
+            [1, 2, 20, 21, 99, 22, 23],
+            [1, 2, 30, 31, 32],
+            [1, 2, 40, 41, 42],
+        ],
+        rollout_logprobs=[
+            [-0.2, -0.2, -0.2, -0.2],
+            [-0.3, -0.3, 0.0, -0.4, -0.4],
+            [-0.5, -0.5, -0.5],
+            [-0.6, -0.6, -0.6],
+        ],
+        is_end=[True, True, True, True],
+        rewards=[0.0, 0.14, -0.10, -0.20],
+        response_mask=[
+            [1, 1, 1, 1],
+            [1, 1, 0, 1, 1],
+            [1, 1, 1],
+            [1, 1, 1],
+        ],
+        extra_fields_turn={
+            "invalid_tool_call": [True, True, True, True],
+            "invalid_response_mask": [
+                [1, 1, 1, 1],
+                [1, 1, 0, 0, 0],
+                [1, 1, 1],
+                [1, 1, 1],
+            ],
+            "invalid_tool_turns": [2, 1, 1, 1],
+        },
+        extra_fields_traj={
+            "reward": [0.0, 0.14, -0.10, -0.20],
+            "invalid_tool_turns": [2, 1, 1, 1],
+        },
+        extra_fields_train={"idx_to_sub_traj": [0, 0, 0, 0]},
+    )
+
+    apply_group_invalid_tool_mask(res)
+    assert res.response_mask == [
+        [0, 0, 0, 0],  # Traj 0: 100% masked out (all invalid, A_0 > 0)
+        [0, 0, 0, 1, 1],  # Traj 1: invalid turn masked, valid turn gets 100% credit
+        [1, 1, 1],  # Traj 2: A_2 < 0 -> kept for negative gradient
+        [1, 1, 1],  # Traj 3: A_3 < 0 -> kept for negative gradient
+    ]
+    assert res.extra_fields_traj["invalid_tool_turns_masked_pos"] == [2, 1, 0, 0]
+    assert res.extra_fields_traj["invalid_tool_turns_kept_neg"] == [0, 0, 1, 1]
+
+    batch = res.to_actor_batch()
+    adv = compute_grpo_turn_advantages(
+        batch["rewards"],
+        group_size=4,
+        idx_to_traj=batch["idx_to_traj"],
+        advantage_mode="trajectory",
+        normalize_std=False,
+    )
+    batch["advantages"] = [
+        torch.full_like(mask, float(adv[i]), dtype=torch.float32) * mask.float()
+        for i, mask in enumerate(batch["response_mask"])
+    ]
+    batch["loss_scales"] = [m.float() for m in batch["response_mask"]]
+    ctx = {
+        "folding_scale": [],
+        "actor_global_batch_size": 4.0,
+        "data_parallel_world_size": 1,
+    }
+    batch = group_scale(ctx, batch)
+    batch = agent_scale(ctx, batch)
+    batch = turn_scale(ctx, batch)
+
+    # Traj 0 must have strictly 0 loss scale and finite values; Traj 1 puts full turn credit on last 2 tokens.
+    assert torch.all(batch["loss_scales"][0] == 0.0)
+    assert torch.isfinite(batch["loss_scales"][0]).all()
+    assert batch["loss_scales"][1][:5].sum().item() == pytest.approx(0.0)
+    assert batch["loss_scales"][1][5:].sum().item() > 0.0
+    assert batch["loss_scales"][2][2:].sum().item() > 0.0
+
+    # Verify response_only_logits per-row nonzero indexing & actor loss reduction.
+    padded = DynamicRolloutResult.materialize_actor_batch(
+        batch, seq_length=8, pad_token=0
+    )
+    shift_mask = padded["response_mask"][:, 1:]
+    for row_idx in range(shift_mask.shape[0]):
+        positions = shift_mask[row_idx].nonzero(as_tuple=True)[0]
+        if positions.numel() == 0:
+            positions = positions.new_zeros(1)
+        assert positions.numel() >= 1
+
+    logprobs = (padded["rollout_logprobs"][:, 1:].float() - 0.05).requires_grad_(True)
+    old_lp = padded["rollout_logprobs"][:, 1:].float()
+    loss, loss_metrics = compute_ppo_actor_loss(
+        logprobs=logprobs,
+        old_logprobs=old_lp,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.28,
+        advantages=padded["advantages"][:, 1:].float()
+        * padded["loss_scales"][:, 1:].float(),
+        loss_mask=shift_mask.bool(),
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert logprobs.grad is not None and torch.isfinite(logprobs.grad).all()
+    assert torch.all(logprobs.grad[0] == 0.0)
+
+
+def test_sync_cohort_collect_admitted_groups_applies_invalid_tool_gating() -> None:
+    """Synchronous cohort mode gates invalid tool calls when trajectories converge into groups."""
+    import queue
+
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.runners.rpent_runner import RPentGRPORunner
+
+    def _single_candidate(cid: int, reward: float, inv_mask: list[int], inv_turns: int):
+        return DynamicRolloutResult(
+            num_sequence=1,
+            group_size=1,
+            group_id=cid,
+            idx_to_traj=[0],
+            prompt_lengths=[2],
+            response_lengths=[len(inv_mask)],
+            input_ids=[[1, 2] + [10] * len(inv_mask)],
+            is_end=[True],
+            rewards=[reward],
+            response_mask=[1] * len(inv_mask) if False else [[1] * len(inv_mask)],
+            extra_fields_turn={
+                "invalid_tool_call": [inv_turns > 0],
+                "invalid_response_mask": [inv_mask],
+                "invalid_tool_turns": [inv_turns],
+            },
+            extra_fields_traj={
+                "reward": [reward],
+                "invalid_tool_turns": [inv_turns],
+                "invalid_tool_turns_masked_pos": [0],
+                "invalid_tool_turns_kept_neg": [0],
+            },
+            extra_fields_train={"idx_to_sub_traj": [0]},
+        )
+
+    cands = [
+        _single_candidate(
+            0, 0.62, [1, 1, 0, 0], 1
+        ),  # robopaint R=0.62 >= mean(0.39) -> mask inv
+        _single_candidate(
+            1, 0.16, [1, 1, 1], 1
+        ),  # robopaint R=0.16 < mean(0.39) -> keep inv
+    ]
+
+    selected_q: queue.Queue = queue.Queue()
+    for c in cands:
+        selected_q.put(c)
+    out_q: queue.Queue = queue.Queue()
+
+    class _FakeHandle:
+        def __init__(self, val):
+            self._val = val
+
+        def wait(self):
+            return self._val
+
+    class _FakeAgentLoop:
+        def admit_rollout_candidates(self, cohort_id, ch):
+            return _FakeHandle(
+                [
+                    {
+                        "admitted_ids": [0, 1],
+                        "metrics": [
+                            {
+                                "__sum__/rpent/invalid_tool_turns": 2,
+                                "__sum__/rpent/invalid_tool_turns_masked_pos": 0,
+                                "__sum__/rpent/invalid_tool_turns_kept_neg": 0,
+                            }
+                        ],
+                    }
+                ]
+            )
+
+    runner = object.__new__(RPentGRPORunner)
+    runner.agent_loop = _FakeAgentLoop()
+    runner.selected_channel = selected_q
+    runner.rollout_channel = out_q
+    runner._group_envs = {0: "robopaint"}
+
+    summaries, raw_metrics = runner._collect_admitted_groups(
+        "cohort-1", selected_groups=[0], selected_ids=[0, 1], group_size=2
+    )
+    assert len(summaries) == 1
+    packed = out_q.get_nowait()
+    assert packed.response_mask == [[0, 0, 1, 1], [1, 1, 1]]
+    agg = _aggregate_metrics(raw_metrics)
+    assert agg["rpent/invalid_tool_turns"] == pytest.approx(2.0)
+    assert agg["rpent/invalid_tool_turns_masked_pos"] == pytest.approx(1.0)
+    assert agg["rpent/invalid_tool_turns_kept_neg"] == pytest.approx(1.0)
+
+    # Bidirectional continuous-reward proof on robopaint (success != (R_i >= mean_r)):
+    # 1) success=False (R=0.44 < 0.5) with R >= mean_r (0.36) -> MUST mask invalid turn to 0.
+    # 2) success=True  (R=0.52 >= 0.5) with R < mean_r (0.7675) -> MUST keep invalid turn as 1.
+    from rlinf.agents.rpent.agent_loop import apply_group_invalid_tool_mask
+
+    g_low_mean = DynamicRolloutResult.from_trajectory_group(
+        [
+            _single_candidate(10, 0.68, [0, 0], 0),
+            _single_candidate(11, 0.44, [1, 1, 0], 1),
+            _single_candidate(12, 0.22, [1, 1, 0], 1),
+            _single_candidate(13, 0.10, [0, 0], 0),
+        ],
+        group_id=10,
+    )
+    g_low_mean.extra_fields_traj["success"] = [True, False, False, False]
+    apply_group_invalid_tool_mask(g_low_mean)
+    assert g_low_mean.response_mask[1] == [
+        0,
+        0,
+        1,
+    ]  # success=False, yet R=0.44 >= 0.36 -> masked!
+    assert g_low_mean.response_mask[2] == [1, 1, 1]  # R=0.22 < 0.36 -> kept!
+
+    g_high_mean = DynamicRolloutResult.from_trajectory_group(
+        [
+            _single_candidate(20, 0.90, [0, 0], 0),
+            _single_candidate(21, 0.85, [0, 0], 0),
+            _single_candidate(22, 0.80, [0, 0], 0),
+            _single_candidate(23, 0.52, [1, 1, 0], 1),
+        ],
+        group_id=20,
+    )
+    g_high_mean.extra_fields_traj["success"] = [True, True, True, True]
+    apply_group_invalid_tool_mask(g_high_mean)
+    assert g_high_mean.response_mask[3] == [
+        1,
+        1,
+        1,
+    ]  # success=True, yet R=0.52 < 0.7675 -> kept!

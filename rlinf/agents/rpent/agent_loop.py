@@ -162,6 +162,112 @@ def _unpickle_rpent_episode_error(
     return RPentEpisodeError(message, kind=kind, retryable=retryable)
 
 
+def apply_group_invalid_tool_mask(
+    rollout_result: DynamicRolloutResult,
+) -> DynamicRolloutResult:
+    """Gate invalid tool-call turn masks by continuous group-advantage sign.
+
+    Within each multi-trajectory group, compute the continuous reward mean
+    ``mean_r = sum(rewards) / len(rewards)``:
+    - If ``R_i >= mean_r`` (``A_i >= 0``), set ``response_mask = 0`` wherever
+      ``invalid_response_mask == 1`` so invalid tool calls are never positively
+      reinforced and 100% of positive credit stays on valid turns.
+    - If ``R_i < mean_r`` (``A_i < 0``), preserve ``response_mask = 1`` on
+      invalid tool-call tokens so below-mean trajectories receive the full
+      negative Dr.GRPO gradient.
+    """
+    group_size = int(rollout_result.group_size)
+    if group_size <= 1 or rollout_result.num_sequence == 0:
+        return rollout_result
+
+    turn_extra = rollout_result.extra_fields_turn or {}
+    raw_inv_masks = turn_extra.get("invalid_response_mask")
+    raw_inv_flags = turn_extra.get("invalid_tool_call")
+    raw_inv_counts = turn_extra.get("invalid_tool_turns")
+    if raw_inv_masks is None and raw_inv_flags is None:
+        return rollout_result
+
+    traj_extra = rollout_result.extra_fields_traj
+    raw_traj_rewards = (traj_extra or {}).get("reward")
+    if (
+        isinstance(raw_traj_rewards, list)
+        and len(raw_traj_rewards) == group_size
+        and all(r is not None for r in raw_traj_rewards)
+    ):
+        traj_rewards = [float(r) for r in raw_traj_rewards]
+    else:
+        meta_rewards = rollout_result.group_metadata().rewards
+        if len(meta_rewards) != group_size or any(r is None for r in meta_rewards):
+            return rollout_result
+        traj_rewards = [float(r) for r in meta_rewards if r is not None]
+
+    mean_r = sum(traj_rewards) / len(traj_rewards)
+    # Guard ~1e-16 IEEE-754 rounding when all group rewards are identical (A_i == 0).
+    is_non_negative_adv = [r >= mean_r - 1e-12 for r in traj_rewards]
+
+    existing_masks = rollout_result.response_mask
+    new_masks: list[list[int]] = []
+    masked_pos = [0] * group_size
+    kept_neg = [0] * group_size
+    mask_modified = existing_masks is not None
+
+    for seq_idx in range(rollout_result.num_sequence):
+        traj_idx = rollout_result.idx_to_traj[seq_idx]
+        rlen = rollout_result.response_lengths[seq_idx]
+        base_mask = (
+            [int(bool(x)) for x in existing_masks[seq_idx]]
+            if existing_masks is not None and existing_masks[seq_idx] is not None
+            else [1] * rlen
+        )
+        inv_flag = bool(
+            raw_inv_flags[seq_idx]
+            if raw_inv_flags is not None and seq_idx < len(raw_inv_flags)
+            else False
+        )
+        seq_inv_mask = (
+            raw_inv_masks[seq_idx]
+            if raw_inv_masks is not None and seq_idx < len(raw_inv_masks)
+            else None
+        )
+        inv_mask = (
+            [int(bool(x)) for x in seq_inv_mask]
+            if seq_inv_mask is not None
+            else [1 if inv_flag else 0] * rlen
+        )
+        if len(inv_mask) != len(base_mask):
+            raise ValueError(
+                f"invalid_response_mask length {len(inv_mask)} != response_mask length {len(base_mask)}"
+            )
+        raw_cnt = (
+            raw_inv_counts[seq_idx]
+            if raw_inv_counts is not None and seq_idx < len(raw_inv_counts)
+            else None
+        )
+        row_inv_turns = (
+            int(raw_cnt)
+            if raw_cnt is not None
+            else (1 if any(inv_mask) or inv_flag else 0)
+        )
+
+        if is_non_negative_adv[traj_idx]:
+            if any(inv_mask):
+                base_mask = [
+                    0 if inv else m for m, inv in zip(base_mask, inv_mask, strict=True)
+                ]
+                mask_modified = True
+            masked_pos[traj_idx] += row_inv_turns
+        else:
+            kept_neg[traj_idx] += row_inv_turns
+        new_masks.append(base_mask)
+
+    if mask_modified:
+        rollout_result.response_mask = new_masks
+    if traj_extra is not None:
+        traj_extra["invalid_tool_turns_masked_pos"] = masked_pos
+        traj_extra["invalid_tool_turns_kept_neg"] = kept_neg
+    return rollout_result
+
+
 class RPentAgentLoopWorker(MultiAgentLoopWorker):
     """Run RPent embodied episodes directly in-process over SimPoolServer HTTP."""
 
@@ -212,6 +318,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "tool_names",
             "generate_calls",
             "rollout_weight_versions",
+            "invalid_tool_call",
+            "invalid_response_mask",
+            "invalid_tool_turns",
         ]
         self._mask_truncated_turn = bool(
             cfg.agentloop.get("mask_truncated_turn", False)
@@ -286,6 +395,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "response_truncated",
             "length_penalty_phi",
             "max_turn_tokens",
+            "invalid_tool_turns",
+            "invalid_tool_turns_masked_pos",
+            "invalid_tool_turns_kept_neg",
             "infra_retries",
             "infra_retry_errors",
         ]
@@ -745,6 +857,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         "tool_names": [call["name"] for call in calls],
                         "chain_id": history.chain_id,
                         "generate_calls": 1,
+                        "invalid_tool_call": False,
+                        "invalid_response_mask": [0] * len(response_ids),
+                        "invalid_tool_turns": 0,
                         **(
                             {"rollout_weight_versions": list(weight_versions)}
                             if weight_versions is not None
@@ -776,6 +891,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             else None
         )
         turns: list[AgentLoopOutput] = []
+        invalid_tool_turns = 0
         reward = 0.0
         success = truncated = False
         reason = "request_limit"
@@ -926,6 +1042,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if turn_output is None:
                         reason = finish
                         break
+                    if turn_output.response_mask is None:
+                        turn_output.response_mask = [1] * len(turn_output.response_ids)
+                    turn_output.extra_fields.setdefault("invalid_tool_call", False)
+                    turn_output.extra_fields.setdefault(
+                        "invalid_response_mask",
+                        [0] * len(turn_output.response_ids),
+                    )
+                    turn_output.extra_fields.setdefault("invalid_tool_turns", 0)
                     turns.append(turn_output)
                     conv.append_assistant(
                         content=message.get("content"),
@@ -946,12 +1070,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
                     err_kind, _, args, should_retry = conv.validate_or_retry(calls)
                     if err_kind is not None:
+                        invalid_tool_turns += 1
+                        turn_output.extra_fields["invalid_tool_call"] = True
+                        turn_output.extra_fields["invalid_response_mask"] = [1] * len(
+                            turn_output.response_ids
+                        )
+                        turn_output.extra_fields["invalid_tool_turns"] = 1
                         if should_retry:
-                            # Never positively reinforce an invalid tool-call turn
-                            # if the subsequent retry leads to episode success.
-                            turn_output.response_mask = [0] * len(
-                                turn_output.response_ids
-                            )
                             continue
                         reason = err_kind
                         break
@@ -1096,6 +1221,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 "response_truncated": response_truncated,
                 "length_penalty_phi": reward_info["length_penalty_phi"],
                 "max_turn_tokens": reward_info["max_turn_tokens"],
+                "invalid_tool_turns": invalid_tool_turns,
+                "invalid_tool_turns_masked_pos": 0,
+                "invalid_tool_turns_kept_neg": 0,
             },
         )
 
@@ -1198,15 +1326,88 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
     def gen_extra_fields(self, task_results, answer):
         turn, traj, _group, train = super().gen_extra_fields(task_results, answer)
-        if turn and "rollout_weight_versions" in turn:
-            vals = turn["rollout_weight_versions"]
-            if any(v is None for v in vals):
-                turn.pop("rollout_weight_versions", None)
+        if turn:
+            if "rollout_weight_versions" in turn:
+                vals = turn["rollout_weight_versions"]
+                if any(v is None for v in vals):
+                    turn.pop("rollout_weight_versions", None)
+            flat_turns = [
+                single
+                for result in task_results
+                for single in result.single_turn_outputs
+            ]
+            if "invalid_tool_call" in turn:
+                turn["invalid_tool_call"] = [
+                    bool(v) if v is not None else False
+                    for v in turn["invalid_tool_call"]
+                ]
+            if "invalid_response_mask" in turn:
+                norm_inv_masks: list[list[int]] = []
+                for idx, raw_mask in enumerate(turn["invalid_response_mask"]):
+                    rlen = len(flat_turns[idx].response_ids)
+                    inv_flag = bool(
+                        flat_turns[idx].extra_fields.get("invalid_tool_call", False)
+                    )
+                    norm_inv_masks.append(
+                        [int(bool(x)) for x in raw_mask]
+                        if raw_mask is not None
+                        else [1 if inv_flag else 0] * rlen
+                    )
+                turn["invalid_response_mask"] = norm_inv_masks
+            if "invalid_tool_turns" in turn:
+                norm_inv_counts: list[int] = []
+                for idx, raw_cnt in enumerate(turn["invalid_tool_turns"]):
+                    if raw_cnt is not None:
+                        norm_inv_counts.append(int(raw_cnt))
+                    else:
+                        inv_flag = bool(
+                            flat_turns[idx].extra_fields.get("invalid_tool_call", False)
+                        )
+                        norm_inv_counts.append(1 if inv_flag else 0)
+                turn["invalid_tool_turns"] = norm_inv_counts
+        if traj:
+            if "invalid_tool_turns" in traj:
+                traj["invalid_tool_turns"] = [
+                    int(v)
+                    if v is not None
+                    else sum(
+                        int(
+                            t.extra_fields.get(
+                                "invalid_tool_turns",
+                                1 if t.extra_fields.get("invalid_tool_call") else 0,
+                            )
+                        )
+                        for t in task_results[i].single_turn_outputs
+                    )
+                    for i, v in enumerate(traj["invalid_tool_turns"])
+                ]
+            for key in ("invalid_tool_turns_masked_pos", "invalid_tool_turns_kept_neg"):
+                if key in traj:
+                    traj[key] = [0 if v is None else int(v) for v in traj[key]]
         group = {"task": episode_task(answer)}
         train["idx_to_sub_traj"] = [
             0 for result in task_results for _ in result.single_turn_outputs
         ]
         return turn, traj, group, train
+
+    def get_rollout_result(
+        self,
+        task_results: list[MultiAgentLoopOutput],
+        extra_fields_turn: dict[str, Any] | None,
+        extra_fields_traj: dict[str, Any] | None,
+        extra_fields_group: dict[str, Any] | None,
+        extra_fields_train: dict[str, Any],
+    ) -> DynamicRolloutResult:
+        rollout_result = super().get_rollout_result(
+            task_results,
+            extra_fields_turn,
+            extra_fields_traj,
+            extra_fields_group,
+            extra_fields_train,
+        )
+        if len(task_results) > 1:
+            apply_group_invalid_tool_mask(rollout_result)
+        return rollout_result
 
     def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
         traj = rollout_result.extra_fields_traj
@@ -1251,6 +1452,25 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 sum(traj["max_turn_tokens"]),
                 episodes,
             )
+        if "invalid_tool_turns" in traj:
+            inv_turns = [int(t or 0) for t in traj["invalid_tool_turns"]]
+            metrics["__sum__/rpent/invalid_tool_turns"] = sum(inv_turns)
+            metrics["__mean__/rpent/invalid_tool_turns_per_episode"] = (
+                sum(inv_turns),
+                episodes,
+            )
+            metrics["__mean__/rpent/invalid_tool_episode_rate"] = (
+                sum(t > 0 for t in inv_turns),
+                episodes,
+            )
+        if "invalid_tool_turns_masked_pos" in traj:
+            metrics["__sum__/rpent/invalid_tool_turns_masked_pos"] = sum(
+                int(t or 0) for t in traj["invalid_tool_turns_masked_pos"]
+            )
+        if "invalid_tool_turns_kept_neg" in traj:
+            metrics["__sum__/rpent/invalid_tool_turns_kept_neg"] = sum(
+                int(t or 0) for t in traj["invalid_tool_turns_kept_neg"]
+            )
         process_reward_envs = getattr(self, "_process_reward_envs", frozenset())
         for env in sorted(set(envs)):
             env_indices = [i for i, e in enumerate(envs) if e == env]
@@ -1271,6 +1491,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             if "response_truncated" in traj:
                 metrics[f"__mean__/rpent/{env}/response_truncated_rate"] = (
                     sum(bool(traj["response_truncated"][i]) for i in env_indices),
+                    n_env,
+                )
+            if "invalid_tool_turns" in traj:
+                metrics[f"__mean__/rpent/{env}/invalid_tool_episode_rate"] = (
+                    sum(
+                        int(traj["invalid_tool_turns"][i] or 0) > 0 for i in env_indices
+                    ),
                     n_env,
                 )
         for kind in sorted(set(_RETRY_KINDS) | counts.keys()):

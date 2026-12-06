@@ -32,6 +32,7 @@ from torch.utils.data import RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
+from rlinf.agents.rpent.agent_loop import apply_group_invalid_tool_mask
 from rlinf.agents.rpent.simulators import SimulatorBatchSampler, SimulatorSpec
 from rlinf.config import sampling_batch_size
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
@@ -453,9 +454,24 @@ class RPentGRPORunner(AgentRunner):
             episodes[res.group_id] = res
 
         group_summaries: list[dict[str, Any]] = []
+        masked_pos_total = 0
+        kept_neg_total = 0
+        has_gating_stats = False
         for gid in selected_groups:
             trajs = [episodes[gid * group_size + m] for m in range(group_size)]
             group_result = DynamicRolloutResult.from_trajectory_group(trajs, gid)
+            apply_group_invalid_tool_mask(group_result)
+            traj_extra = group_result.extra_fields_traj or {}
+            if "invalid_tool_turns_masked_pos" in traj_extra:
+                has_gating_stats = True
+                masked_pos_total += sum(
+                    int(v or 0) for v in traj_extra["invalid_tool_turns_masked_pos"]
+                )
+            if "invalid_tool_turns_kept_neg" in traj_extra:
+                has_gating_stats = True
+                kept_neg_total += sum(
+                    int(v or 0) for v in traj_extra["invalid_tool_turns_kept_neg"]
+                )
             rewards = group_result.group_metadata().rewards
             group_summaries.append(
                 {"group_id": gid, "env": self._group_envs[gid], "rewards": rewards}
@@ -463,6 +479,13 @@ class RPentGRPORunner(AgentRunner):
             self.rollout_channel.put(group_result)
 
         raw_metrics = [m for worker in admissions for m in worker["metrics"]]
+        if has_gating_stats:
+            raw_metrics.append(
+                {
+                    "__sum__/rpent/invalid_tool_turns_masked_pos": masked_pos_total,
+                    "__sum__/rpent/invalid_tool_turns_kept_neg": kept_neg_total,
+                }
+            )
         return group_summaries, raw_metrics
 
     def _run_oversampled_rollout(self) -> dict[str, float]:
