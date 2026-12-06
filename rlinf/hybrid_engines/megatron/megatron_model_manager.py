@@ -746,6 +746,104 @@ class MegatronModelManager:
                 preprocess_common_state_dict_fn=preprocess_common_state_dict,
             )
 
+    @staticmethod
+    @contextmanager
+    def _preserve_hdo_params_around_dummy_step():
+        """Prevent HybridDeviceOptimizer.dummy_step() from mutating loaded GPU weights.
+
+        During ``DistributedOptimizer.load_state_dict``, Megatron invokes
+        ``HybridDeviceOptimizer.dummy_step()`` when ``len(optimizer.state) == 0``,
+        which injects ``torch.randn_like(param)`` gradients and runs ``step()``,
+        perturbing the live ``orig_param`` shards that ``load_checkpoint`` just
+        populated from ``model_optim_rng.pt``.
+        """
+        try:
+            from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+                HybridDeviceOptimizer,
+            )
+        except ImportError:
+            yield
+            return
+
+        orig_dummy_step = HybridDeviceOptimizer.dummy_step
+
+        def _clean_dummy_step(hdo_self):
+            saved_params = [
+                (param, param.detach().clone())
+                for group in hdo_self.param_groups
+                for param in group["params"]
+            ]
+            try:
+                return orig_dummy_step(hdo_self)
+            finally:
+                h2d_stream = getattr(hdo_self, "_h2d_stream", None)
+                if h2d_stream is not None and torch.cuda.is_available():
+                    torch.cuda.current_stream().wait_stream(h2d_stream)
+                for param, saved in saved_params:
+                    param.data.copy_(saved)
+
+        HybridDeviceOptimizer.dummy_step = _clean_dummy_step
+        try:
+            yield
+        finally:
+            HybridDeviceOptimizer.dummy_step = orig_dummy_step
+
+    def _sync_hdo_after_checkpoint_load(self) -> None:
+        """Sync HybridDeviceOptimizer sub-optimizers with loaded FP32 master params.
+
+        Megatron's ``DistributedOptimizer.load_parameter_state_from_dp_zero`` writes
+        ``master_param``, ``exp_avg``, and ``exp_avg_sq`` into ``hdo.state`` without
+        calling ``hdo._sync_hdo_state_to_sub_optimizers()``, leaving ``cpu_optimizers``
+        with bf16-quantized ``fp32_param`` copies instead of the checkpoint's true
+        FP32 ``master_param``.
+        """
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer is None:
+            return
+        opts = (
+            optimizer.chained_optimizers
+            if isinstance(optimizer, ChainedOptimizer)
+            else [optimizer]
+        )
+        for opt in opts:
+            inner_opt = getattr(opt, "optimizer", None)
+            if (
+                inner_opt is None
+                or inner_opt.__class__.__name__ != "HybridDeviceOptimizer"
+            ):
+                continue
+            if len(inner_opt.state) == 0:
+                for orig_param, inner_param in getattr(
+                    inner_opt, "param_to_inner_param", {}
+                ).items():
+                    if inner_param is not orig_param:
+                        inner_param.data.copy_(orig_param.data)
+                continue
+
+            orig_update_fp32 = getattr(
+                inner_opt, "_update_fp32_params_by_new_state", None
+            )
+
+            def _safe_update_fp32(hdo=inner_opt):
+                if not getattr(hdo, "param_update_in_fp32", False):
+                    return
+                for param, state in hdo.state.items():
+                    if "master_param" not in state:
+                        continue
+                    target = hdo.param_to_fp32_param.get(param)
+                    if target is None:
+                        target = hdo.param_to_inner_param.get(param)
+                    if target is not None:
+                        target.data.copy_(state["master_param"])
+
+            if orig_update_fp32 is not None:
+                inner_opt._update_fp32_params_by_new_state = _safe_update_fp32
+            try:
+                inner_opt._sync_hdo_state_to_sub_optimizers()
+            finally:
+                if orig_update_fp32 is not None:
+                    inner_opt._update_fp32_params_by_new_state = orig_update_fp32
+
     def load_checkpoint(self, load_path):
         with self.ensure_onloaded_and_then_offload():
             args = get_args()
@@ -761,12 +859,14 @@ class MegatronModelManager:
 
             torch.load = trusted_torch_load
             try:
-                load_checkpoint(
-                    self.model,
-                    self.optimizer,
-                    self.lr_scheduler,
-                    checkpointing_context=self.checkpoint_context,
-                )
+                with self._preserve_hdo_params_around_dummy_step():
+                    load_checkpoint(
+                        self.model,
+                        self.optimizer,
+                        self.lr_scheduler,
+                        checkpointing_context=self.checkpoint_context,
+                    )
+                self._sync_hdo_after_checkpoint_load()
             finally:
                 torch.load = original_torch_load
 

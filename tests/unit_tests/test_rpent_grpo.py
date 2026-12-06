@@ -3807,3 +3807,97 @@ def test_sync_cohort_collect_admitted_groups_applies_invalid_tool_gating() -> No
         1,
         1,
     ]  # success=True, yet R=0.52 < 0.7675 -> kept!
+
+
+def test_megatron_load_checkpoint_preserves_orig_param_and_syncs_hdo_fp32_master(
+    monkeypatch,
+) -> None:
+    """load_checkpoint prevents HDO dummy_step weight corruption and syncs sub-bf16 FP32 master_param."""
+    from contextlib import nullcontext
+
+    import torch
+    from megatron.core.optimizer import ChainedOptimizer
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+        HybridDeviceOptimizer,
+    )
+
+    import rlinf.hybrid_engines.megatron.megatron_model_manager as mmm
+
+    if not torch.cuda.is_available():
+        fake_stream = SimpleNamespace(
+            wait_stream=lambda *_: None,
+            record_event=lambda: SimpleNamespace(
+                synchronize=lambda: None, wait=lambda *_: None
+            ),
+        )
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: fake_stream)
+        monkeypatch.setattr(torch.cuda, "stream", lambda *_: nullcontext())
+
+    true_master_fp32 = torch.tensor(
+        [1.0 + 3e-5, -2.0 + 5e-5, 0.5 - 1.5e-5, 0.25 + 7e-6], dtype=torch.float32
+    )
+    clean_ckpt_bf16 = true_master_fp32.to(torch.bfloat16)
+    assert not torch.equal(clean_ckpt_bf16.float(), true_master_fp32)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    orig_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16, device=dev))
+    hdo = HybridDeviceOptimizer(
+        [{"params": [orig_param], "lr": 1e-2, "weight_decay": 0.0}],
+        offload_fraction=1.0 if torch.cuda.is_available() else 0.0,
+        cpu_optimizer_cls=torch.optim.AdamW,
+        gpu_optimizer_cls=torch.optim.AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=torch.cuda.is_available(),
+    )
+    if not torch.cuda.is_available():
+        # Match CPU-offload target placement in CPU-only CI environments.
+        monkeypatch.setattr(hdo, "_move_new_state_to_right_device", lambda: None)
+
+    dist_opt_stub = SimpleNamespace(optimizer=hdo, model_chunks=[])
+    chained = ChainedOptimizer([dist_opt_stub])
+
+    mgr = mmm.MegatronModelManager.__new__(mmm.MegatronModelManager)
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.mbridge = False
+    mgr.model = [SimpleNamespace()]
+    mgr.optimizer = chained
+    mgr.lr_scheduler = None
+    mgr.checkpoint_context = {}
+    mgr._cfg = OmegaConf.create(
+        {"offload_weight": True, "offload_grad": False, "offload_optimizer": False}
+    )
+
+    offloaded_snapshot: list[torch.Tensor] = []
+    mgr.offload_model_weights_and_grad = lambda **_kw: offloaded_snapshot.append(
+        orig_param.detach().cpu().clone()
+    )
+    monkeypatch.setattr(mmm, "get_args", lambda: SimpleNamespace(load=None))
+
+    def _fake_megatron_load_checkpoint(model, optimizer, lr_scheduler, **_kw):
+        orig_param.data.copy_(clean_ckpt_bf16.to(dev))
+        # DistributedOptimizer.load_state_dict calls dummy_step() then rebuilds sub-optimizers.
+        hdo.dummy_step()
+        hdo._init_sub_optimizers()
+        hdo._sync_hdo_param_groups_to_sub_optimizers()
+        hdo.state[orig_param] = {
+            "step": torch.tensor(80.0, dtype=torch.float32),
+            "exp_avg": torch.full((4,), 0.125, dtype=torch.float32),
+            "exp_avg_sq": torch.full((4,), 0.0625, dtype=torch.float32),
+            "master_param": true_master_fp32.clone(),
+        }
+
+    monkeypatch.setattr(mmm, "load_checkpoint", _fake_megatron_load_checkpoint)
+    mgr.load_checkpoint("/tmp/clean_global_step_40")
+
+    assert torch.equal(orig_param.detach().cpu(), clean_ckpt_bf16)
+    assert len(offloaded_snapshot) == 1 and torch.equal(
+        offloaded_snapshot[0], clean_ckpt_bf16
+    )
+
+    fp32_param = hdo.param_to_fp32_param[orig_param]
+    assert torch.equal(fp32_param.detach().cpu(), true_master_fp32)
+    sub_state = hdo.sub_optimizers[0].state[fp32_param]
+    assert sub_state["step"].item() == pytest.approx(80.0)
+    assert torch.equal(sub_state["exp_avg"].cpu(), torch.full((4,), 0.125))
+    assert torch.equal(sub_state["exp_avg_sq"].cpu(), torch.full((4,), 0.0625))
