@@ -1853,3 +1853,80 @@ def test_shuffled_checkpoint_resume_preserves_multi_epoch_order():
         asyncio.run(m3.load_checkpoint(tmp_dir, start_step=4))
         next_item = next(iter(m3.buffer.task_dataloaders["libero"]))["idx"].tolist()
         assert len(next_item) == 1
+
+
+def test_difficulty_sampler_checkpoint_resume_2plus2_matches_4():
+    """2+2 checkpoint/resume with HierarchicalDifficultySampler matches 4 continuous steps."""
+    from torch.utils.data import ConcatDataset
+
+    class _SubtaskDataset(Dataset):
+        def __init__(self, n: int = 12):
+            self.n = n
+
+        def __len__(self):
+            return self.n
+
+        def __getitem__(self, idx):
+            subtask = f"subtask_{idx % 4}"
+            return DatasetItem(
+                prompt=torch.tensor([idx, idx + 1, idx + 2], dtype=torch.long),
+                length=3,
+                answer=f'{{"task_name": "{subtask}"}}',
+                idx=idx,
+            )
+
+    cfg = _cfg(rollout_batch_size=2, shuffle=True)
+    with open_dict(cfg):
+        cfg.rollout_buffer.min_groups_per_task = {"libero": 2}
+        cfg.rollout_buffer.max_groups_per_task = {"libero": 2}
+        cfg.rollout_buffer.max_inflight_per_task = {"libero": 4}
+        cfg.rollout_buffer.max_buffered_per_task = {"libero": 4}
+        cfg.rollout_buffer.difficulty_sampler = {
+            "enabled": True,
+            "ema_alpha": 0.3,
+            "cold_zero_threshold": 2,
+            "max_cooldown_steps": 8,
+        }
+
+    def _make_worker_ds():
+        w = RolloutBufferWorker.__new__(RolloutBufferWorker)
+        w.buffer = RolloutBuffer(cfg, ConcatDataset([_SubtaskDataset(12)]))
+        w.log_warning = mock.MagicMock()
+        w.log_info = mock.MagicMock()
+        w._pending_fetch = None
+        return w
+
+    def _step_draws(w: RolloutBufferWorker, step_range) -> list[int]:
+        drawn: list[int] = []
+        sampler = w.buffer.task_samplers["libero"]
+        for step in step_range:
+            w.buffer.release_step = step
+            for k in range(3):
+                idx = sampler.sample_index(step)
+                drawn.append(idx)
+                # Alternating all-0, mixed, all-1 rewards to exercise EMA + cooldown.
+                rewards = [0.0, 0.0] if (idx + k) % 3 == 0 else [0.0, 1.0]
+                sampler.record_outcome(idx, rewards, step)
+        return drawn
+
+    ref = _make_worker_ds()
+    ref_draws = _step_draws(ref, range(4))
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        w1 = _make_worker_ds()
+        part1 = _step_draws(w1, range(2))
+        asyncio.run(w1.save_checkpoint(tmp_dir))
+
+        w2 = _make_worker_ds()
+        asyncio.run(w2.load_checkpoint(tmp_dir, start_step=2))
+        part2 = _step_draws(w2, range(2, 4))
+
+        assert part1 + part2 == ref_draws
+        assert (
+            w2.buffer.task_samplers["libero"].state_dict()["task_ema"]
+            == ref.buffer.task_samplers["libero"].state_dict()["task_ema"]
+        )
+        assert (
+            w2.buffer.task_samplers["libero"].state_dict()["sample_cooldown_until"]
+            == ref.buffer.task_samplers["libero"].state_dict()["sample_cooldown_until"]
+        )

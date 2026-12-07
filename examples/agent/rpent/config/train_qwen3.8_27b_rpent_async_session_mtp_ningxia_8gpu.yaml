@@ -58,7 +58,7 @@ agentloop:
   task_name: rpent
   max_actor_accept_staleness: 4
   max_turns: 12
-  mask_truncated_turn: true
+  mask_truncated_turn: false
   merge_prefix_turns: false
   history_compaction:
     keep_messages: 6
@@ -82,13 +82,19 @@ rollout:
     model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
   sglang:
     enable_weights_cpu_backup: false
+    attention_backend: flashinfer
+    decode_log_interval: 200
     mamba_scheduler_strategy: extra_buffer
+    max_mamba_cache_size: 96
     context_length: 16384
     torch_compile_max_bs: 12
     speculative_algorithm: NEXTN
     speculative_num_steps: 3
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4
+    speculative_attention_mode: decode
+  env_vars:
+    SGLANG_MM_PRECOMPUTE_HASH: "1"
   router:
     type: sglang
     policy: manual
@@ -103,9 +109,9 @@ session_server:
   num_servers: 1
   payload_shards: 1
   generate_timeout_s: 3600
-  engine_keep_alive_s: 120
+  engine_keep_alive_s: 900
   keep_alive_s: 15
-  routing_granularity: half_group
+  routing_granularity: trajectory
   fold_continuous_turns: true
 
 reward:
@@ -114,7 +120,8 @@ reward:
 
 actor:
   model:
-    lm_head_chunk_size: 256
+    gradient_accumulation_fusion: true
+    lm_head_chunk_size: 1024
     load_mtp: false
     tensor_model_parallel_size: 4
     context_parallel_size: 1

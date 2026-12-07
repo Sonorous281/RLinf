@@ -9,7 +9,7 @@ runner:
   experiment_name: rpent-qwen3.8-27b-async-stage2-session-mtp-88gpu
 
 agentloop:
-  mask_truncated_turn: true
+  mask_truncated_turn: false
   merge_prefix_turns: false
   history_compaction:
     max_tokens: null
@@ -20,11 +20,17 @@ rollout:
   gpu_memory_utilization: 0.75
   sglang:
     enable_weights_cpu_backup: false
+    attention_backend: fa3
+    decode_log_interval: 200
     mamba_scheduler_strategy: extra_buffer
+    max_mamba_cache_size: 256
     speculative_algorithm: NEXTN
     speculative_num_steps: 3
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4
+    speculative_attention_mode: decode
+  env_vars:
+    SGLANG_MM_PRECOMPUTE_HASH: "1"
   router:
     type: sglang
     policy: manual
@@ -39,10 +45,15 @@ session_server:
   num_servers: 4
   payload_shards: 2
   generate_timeout_s: 3600
-  engine_keep_alive_s: 120
+  engine_keep_alive_s: 900
   keep_alive_s: 15
-  routing_granularity: half_group
+  routing_granularity: trajectory
   fold_continuous_turns: true
 
 reward:
   reward_type: null
+
+actor:
+  model:
+    gradient_accumulation_fusion: true
+    lm_head_chunk_size: 1024

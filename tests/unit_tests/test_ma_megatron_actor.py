@@ -3654,3 +3654,110 @@ def test_ma_megatron_actor_training_chunked_lm_head_skips_prompt_tokens(
     loss, _ = loss_fn(scores)
     loss.backward()
     assert projected_tokens == 2
+
+
+def test_dp_padding_unscales_logged_actor_metrics_and_logs_real_row_ratio(
+    scoring_actor, monkeypatch
+):
+    from megatron.core import parallel_state
+
+    actor, batch = scoring_actor
+    actor.lm_head_chunk_size = 0
+    actor.cfg.algorithm.entropy_bonus = 0.0
+    actor.cfg.algorithm.use_valid_token_scale = False
+    actor.calculate_entropy = False
+    actor.calculate_entropy_loss = False
+    actor.return_loss = True
+    model = _DecoderStage(chunked=False)
+
+    monkeypatch.setattr(
+        parallel_state,
+        "get_data_parallel_group",
+        lambda *a, **k: SimpleNamespace(size=lambda: 1),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *a, **k: None)
+
+    # Reference real row with no DP padding (dp_padding_scale = 1.0).
+    actor._dp_padding_loss_scale = 1.0
+    scores_ref, loss_fn_ref = actor.get_forward_step_func()(iter([batch]), model)
+    _, metrics_ref = loss_fn_ref(scores_ref)
+    assert metrics_ref["actor/dp_real_row_ratio"].item() == pytest.approx(1.0)
+
+    # Simulated 2-microbatch step with 1 real row + 1 zero-mask dummy row (scale = 2.0).
+    dummy_batch = dict(batch)
+    dummy_batch["response_mask"] = [
+        torch.zeros_like(t) for t in batch["response_mask"]
+    ]
+    dummy_batch["loss_scales"] = [torch.zeros_like(t) for t in batch["loss_scales"]]
+    dummy_batch["advantages"] = [torch.zeros_like(t) for t in batch["advantages"]]
+
+    actor._dp_padding_loss_scale = 2.0
+    scores_real, loss_fn_real = actor.get_forward_step_func()(iter([batch]), model)
+    _, metrics_real = loss_fn_real(scores_real)
+    scores_dummy, loss_fn_dummy = actor.get_forward_step_func()(
+        iter([dummy_batch]), model
+    )
+    _, metrics_dummy = loss_fn_dummy(scores_dummy)
+
+    for key in (
+        "actor/final_loss",
+        "actor/policy_loss",
+        "actor/ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+    ):
+        avg_val = 0.5 * (metrics_real[key] + metrics_dummy[key])
+        torch.testing.assert_close(avg_val, metrics_ref[key])
+
+    avg_ratio = 0.5 * (
+        metrics_real["actor/dp_real_row_ratio"]
+        + metrics_dummy["actor/dp_real_row_ratio"]
+    )
+    assert avg_ratio.item() == pytest.approx(0.5)
+
+
+def test_fold_continuous_turns_conserves_active_response_tokens_and_logprobs():
+    from rlinf.workers.rollout.session_server.assembly import fold_continuous_turns
+
+    # 3 continuous prefix-extending turns of lengths 4, 6, 8 with seq_length=6:
+    # turns 0+1 fold into one length-6 row, turn 2 starts a new length-8 row,
+    # conserving 100% of active response_mask tokens and logprobs.
+    raw = DynamicRolloutResult(
+        num_sequence=3,
+        group_size=1,
+        idx_to_traj=[0, 0, 0],
+        input_ids=[
+            [10, 11, 12, 13],
+            [10, 11, 12, 13, 14, 15],
+            [10, 11, 12, 13, 14, 15, 16, 17],
+        ],
+        prompt_lengths=[2, 4, 6],
+        response_lengths=[2, 2, 2],
+        rollout_logprobs=[
+            [-0.1, -0.2],
+            [-0.3, -0.4],
+            [-0.5, -0.6],
+        ],
+        is_end=[False, False, True],
+        rewards=[1.0, 1.0, 1.0],
+    )
+    folded = fold_continuous_turns(raw, max_seq_length=6)
+    assert folded.num_sequence == 2
+    assert [len(ids) for ids in folded.input_ids] == [6, 8]
+    raw_active = [
+        (tok, round(float(lp), 4))
+        for ids, pl, lps in zip(raw.input_ids, raw.prompt_lengths, raw.rollout_logprobs)
+        for tok, lp in zip(ids[pl:], lps)
+    ]
+    folded_active = [
+        (tok, round(float(lp), 4))
+        for ids, pl, mask, lps in zip(
+            folded.input_ids,
+            folded.prompt_lengths,
+            folded.response_mask,
+            folded.rollout_logprobs,
+        )
+        for tok, m, lp in zip(ids[pl:], mask, lps)
+        if m
+    ]
+    assert folded_active == raw_active

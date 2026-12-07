@@ -81,6 +81,30 @@ from rlinf.workers.rollout.session_server.assembly import (
 )
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
+# Per-microbatch masked-mean actor metrics that evaluate to 0.0 on zero-mask
+# DP dummy padding rows; rescale by N_padded / N_real so logged averages match
+# the true real-row mean (consistent with final_loss).
+_DP_PADDING_SCALED_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "actor/policy_loss",
+        "actor/policy_loss_abs",
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/clipped_ratio",
+        "actor/dual_cliped_ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+        "actor/dual_clip_fraction",
+        "actor/behav_clip_fraction",
+        "actor/proximal_ratio",
+        "actor/clipped_proximal_ratio",
+        "actor/proximal_approx_kl",
+        "actor/behav_approx_kl",
+        "actor/entropy_loss",
+        "actor/kl_loss",
+    }
+)
+
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     """The class for running the actor training using Megatron."""
@@ -404,6 +428,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     )
                     loss = loss * 0.0
 
+                dp_padding_scale = getattr(self, "_dp_padding_loss_scale", 1.0)
                 if self.cfg.algorithm.use_valid_token_scale:
                     loss_scale = (
                         mask.sum()
@@ -414,8 +439,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         * self.num_microbatches
                     )
                     loss *= loss_scale.item()
-                elif getattr(self, "_dp_padding_loss_scale", 1.0) != 1.0:
-                    loss = loss * self._dp_padding_loss_scale
+                elif dp_padding_scale != 1.0:
+                    loss = loss * dp_padding_scale
 
                 # add to log
                 metrics_data.update(
@@ -425,6 +450,16 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         "actor/entropy_loss": entropy_loss.detach(),
                         "actor/kl_loss": kl_loss.detach(),
                     }
+                )
+                if not self.cfg.algorithm.use_valid_token_scale and dp_padding_scale != 1.0:
+                    for metric_key in _DP_PADDING_SCALED_METRIC_KEYS:
+                        metric_val = metrics_data.get(metric_key)
+                        if metric_val is not None:
+                            metrics_data[metric_key] = metric_val * dp_padding_scale
+                metrics_data["actor/dp_real_row_ratio"] = torch.tensor(
+                    1.0 / dp_padding_scale,
+                    device=loss.device,
+                    dtype=torch.float32,
                 )
 
                 for k in sorted(metrics_data.keys()):
