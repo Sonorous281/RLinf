@@ -74,6 +74,8 @@ agentloop:
     keep_recent_thinking: 2
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
     HF_HUB_OFFLINE: "1"
     TRANSFORMERS_OFFLINE: "1"
     NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
@@ -100,6 +102,8 @@ rollout:
   cuda_graph_max_bs: 64
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
     NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
     GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
     NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
@@ -125,6 +129,8 @@ actor:
       model: Qwen3.5-27B
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
     NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
     GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
     NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
