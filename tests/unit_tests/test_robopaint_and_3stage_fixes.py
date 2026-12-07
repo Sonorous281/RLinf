@@ -364,6 +364,36 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
         ),
         (
+            "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu",
+            8,
+            32,
+            8,
+            {
+                "robolab": 48,
+                "robotwin": 104,
+                "robodojo": 32,
+                "robopaint": 104,
+                "maniskill": 104,
+                "libero": 360,
+                "metaworld": 136,
+            },
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu",
+            8,
+            32,
+            8,
+            {
+                "robolab": 48,
+                "robotwin": 104,
+                "robodojo": 32,
+                "robopaint": 104,
+                "maniskill": 104,
+                "libero": 360,
+                "metaworld": 136,
+            },
+        ),
+        (
             "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu",
             6,
             24,
@@ -605,4 +635,64 @@ def test_least_inflight_trajectory_affinity_avoids_congested_replica_and_preserv
         assert len(traj_turn_keys) == 20
 
     asyncio.run(_run())
+
+
+def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> None:
+    """80-GPU Stage 2 (145) & Stage 3 (225) save final checkpoints and actor-only handoff isolates data.pt."""
+    from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
+    from rlinf.utils.runner_utils import check_progress
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
+
+    with initialize_config_dir(config_dir=_CONFIG_DIR, version_base="1.1"):
+        cfg_s2 = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu")
+        cfg_s3 = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu"
+        )
+
+    assert int(cfg_s2.runner.max_steps) == 145
+    assert int(cfg_s2.runner.save_interval) == 10
+    assert bool(cfg_s2.rollout_buffer.difficulty_sampler.enabled) is True
+    rp_s2 = [str(p) for p in cfg_s2.env.rpent.robopaint.train_data_paths]
+    assert any("robopaint/stage1/train.jsonl" in p for p in rp_s2)
+    assert any("robopaint/stage2/train.jsonl" in p for p in rp_s2)
+    lib_s2 = [str(p) for p in cfg_s2.env.rpent.libero.train_data_paths]
+    assert any("libero/libero_10.jsonl" in p for p in lib_s2)
+    _, save_145, end_145 = check_progress(145, 145, 0, int(cfg_s2.runner.save_interval), 0)
+    assert save_145 is True and end_145 is True
+
+    assert int(cfg_s3.runner.max_steps) == 225
+    assert int(cfg_s3.runner.save_interval) == 10
+    assert bool(cfg_s3.rollout_buffer.difficulty_sampler.enabled) is True
+    rp_s3 = [str(p) for p in cfg_s3.env.rpent.robopaint.train_data_paths]
+    assert any("robopaint/stage2/train.jsonl" in p for p in rp_s3)
+    assert any("robopaint/stage3/train.jsonl" in p for p in rp_s3)
+    assert not any("robopaint/stage1/train.jsonl" in p for p in rp_s3)
+    _, save_225, end_225 = check_progress(225, 225, 0, int(cfg_s3.runner.save_interval), 0)
+    assert save_225 is True and end_225 is True
+
+    # Actor-only handoff dir (symlink actor/, omit data/data.pt) preserves global_step & isolates buffer state.
+    src_ckpt = tmp_path / "stage1" / "checkpoints" / "global_step_65"
+    (src_ckpt / "actor").mkdir(parents=True)
+    (src_ckpt / "data").mkdir(parents=True)
+    (src_ckpt / "data" / "data.pt").write_bytes(b"stale-5env-dataloader")
+
+    handoff = tmp_path / "handoff_s1_to_s2" / "global_step_65"
+    handoff.mkdir(parents=True)
+    (handoff / "actor").symlink_to(src_ckpt / "actor")
+    assert not (handoff / "data" / "data.pt").exists()
+    assert parse_global_step_from_checkpoint_path(handoff) == 65
+
+    warnings: list[str] = []
+    buf_worker = object.__new__(RolloutBufferWorker)
+    buf_worker.log_warning = warnings.append
+    sentinel_dl = object()
+    buf_worker.buffer = SimpleNamespace(
+        task_dataloaders={"libero": sentinel_dl, "robopaint": sentinel_dl},
+        task_samplers={},
+        release_step=0,
+    )
+    asyncio.run(buf_worker.load_checkpoint(str(handoff / "data"), start_step=65))
+    assert len(warnings) == 1 and "starts from the beginning" in warnings[0]
+    assert buf_worker.buffer.release_step == 0
+
 
