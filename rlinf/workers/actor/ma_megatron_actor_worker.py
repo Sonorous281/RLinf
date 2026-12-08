@@ -19,7 +19,6 @@ import torch.distributed
 from megatron.core import parallel_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
@@ -58,7 +57,6 @@ from rlinf.utils.distributed import (
     vocab_parallel_log_probs_from_logits,
 )
 from rlinf.utils.metric_utils import (
-    CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     compute_dp_staleness_metrics,
 )
 from rlinf.utils.placement import (
@@ -66,10 +64,12 @@ from rlinf.utils.placement import (
     PlacementMode,
 )
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
     clear_memory,
     configure_batch_sizes,
     cpu_dict,
     cpu_weight_swap,
+    validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
@@ -114,6 +114,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         """MAMegatronActor gathers the full step batch instead of streaming chunks."""
         return False
 
+    def _preserve_row_mean_under_dynamic_batch(self) -> bool:
+        """Keep per-row normalization when row-level or pack-traj scaling is active."""
+        if (self.cfg.get("critic") or {}).get("use_critic_model", False):
+            return False
+        return bool(self.cfg.algorithm.get("loss_scales")) or bool(
+            self.cfg.actor.get("pack_traj", True)
+        )
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
@@ -139,7 +147,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.torch_platform.current_device(),
         )
 
-    def get_forward_step_func(self):
+    def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Acquire the forward step function for the model."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
@@ -266,12 +274,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     ref_logprobs = batch["ref_logprobs"]
 
                 mask = batch["response_mask"]
+                loss_agg_func = (
+                    loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+                )
 
                 loss, metrics_data = policy_loss(
                     **build_policy_loss_kwargs(
                         task_type=self.cfg.runner.task_type,
                         algorithm_cfg=self.cfg.algorithm,
-                        loss_agg_func=self.loss_agg_func,
+                        loss_agg_func=loss_agg_func,
                         logprobs=curr_logprobs,
                         old_logprobs=old_logprobs,
                         advantages=advantages,
@@ -287,76 +298,36 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = align_next_token_scores(output["entropy"])
-                    entropy_loss = self.loss_agg_func(entropy, mask)
+                    entropy_loss = loss_agg_func(entropy, mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=loss.device)
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
-                    kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
+                    kl_loss = loss_agg_func(kld * batch["loss_scales"], mask)
                     loss = loss + kl_loss * self.kl_beta
 
                 loss = self._apply_early_stop_imp_ratio(loss, metrics_data)
 
-                if self.cfg.algorithm.use_valid_token_scale:
-                    loss_scale = (
-                        mask.sum()
-                        / self.global_valid_token
-                        * parallel_state.get_data_parallel_world_size()
-                        * self.num_microbatches
-                    )
-                    loss *= loss_scale.item()
-
-                # add to log
                 metrics_data.update(
                     {
-                        "actor/final_loss": loss.detach(),
                         "actor/entropy_loss": entropy_loss.detach(),
                         "actor/kl_loss": kl_loss.detach(),
                     }
                 )
+                loss = self._apply_microbatch_loss_scale(
+                    loss, metrics_data, mask, loss_ctx
+                )
+                metrics_data["actor/final_loss"] = loss.detach()
 
-                for k in sorted(metrics_data.keys()):
-                    v = metrics_data[k]
-                    if v is None:
-                        continue
-                    if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                        v = v.detach().clone()
-                        torch.distributed.all_reduce(
-                            v,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=parallel_state.get_data_parallel_group(),
-                        )
-                        metrics_data[k] = v
-                    else:
-                        metrics_data[k] = average_losses_across_data_parallel_group([v])
+                self._reduce_microbatch_metrics(metrics_data, mask, loss_ctx)
 
                 return loss, metrics_data
 
             return output, loss_func
 
         return forward_output_and_loss_func
-
-    def _setup_valid_token_scale(self, batch: Optional[DynamicActorBatch] = None):
-        if batch is None:
-            self.global_valid_token = (
-                self.average_response_len
-                * get_num_microbatches()
-                * self.cfg.actor.micro_batch_size
-            )
-        else:
-            loss_mask = batch["response_mask"]
-            global_valid_token = (
-                torch.stack([row.sum() for row in loss_mask])
-                .sum()
-                .to(self.torch_platform.current_device(), dtype=torch.float32)
-            )
-            torch.distributed.all_reduce(
-                global_valid_token, group=parallel_state.get_data_parallel_group()
-            )
-            self.global_valid_token = global_valid_token
-            return batch
 
     def run_training(
         self,
@@ -418,12 +389,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             ),
             "data_parallel_world_size": parallel_state.get_data_parallel_world_size(),
         }
+        use_valid_token_scale = validate_valid_token_scale_cfg(self.cfg.algorithm)
         for loss_scale_fn in self.loss_scale_fns:
             batch = loss_scale_fn(scale_context, batch)
         if self.pack_traj:
             batch = DynamicRolloutResult.pack_traj_batch(scale_context, batch)
-            if fixed_ppo_targets:
-                # PPO weights action tokens equally across folded turns.
+            if fixed_ppo_targets or use_valid_token_scale:
+                # Uniform token-weighted objectives weight action tokens equally across folded turns.
                 batch["loss_scales"] = [mask.float() for mask in batch["response_mask"]]
         self._restore_source_normalization(batch, scale_context)
         for key in list(batch.keys()):
@@ -451,8 +423,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         with self.worker_timer("run_training"):
             training_metrics_list = []
             for idx, global_batch in enumerate(global_batches):
-                if self.cfg.algorithm.use_valid_token_scale:
-                    self._setup_valid_token_scale(global_batch)
                 assert len(global_batch["input_ids"]) > 0, (
                     "Dynamic DP load balancing must produce nonempty actor minibatches."
                 )

@@ -13,13 +13,12 @@
 # limitations under the License.
 
 import copy
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.distributed
 from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 from torch.multiprocessing.reductions import reduce_tensor
 
@@ -33,7 +32,6 @@ from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
-from rlinf.utils.metric_utils import CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -41,7 +39,7 @@ from rlinf.utils.placement import (
 )
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
 from rlinf.utils.resharding.reshard_config import ReshardConfig
-from rlinf.utils.utils import retrieve_model_state_dict_in_cpu
+from rlinf.utils.utils import MicrobatchLossContext, retrieve_model_state_dict_in_cpu
 from rlinf.workers.megatron_worker import MegatronWorker
 from rlinf.workers.rollout.utils import (
     RankMapper,
@@ -176,7 +174,7 @@ class MegatronActor(MegatronWorker):
             loss = loss * 0.0
         return loss
 
-    def get_forward_step_func(self):
+    def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Acquire the forward step function for the model."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
@@ -283,12 +281,15 @@ class MegatronActor(MegatronWorker):
                         )
 
                 mask = batch["response_mask"][:, -response_len:]
+                loss_agg_func = (
+                    loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+                )
 
                 loss, metrics_data = policy_loss(
                     **build_policy_loss_kwargs(
                         task_type=self.cfg.runner.task_type,
                         algorithm_cfg=self.cfg.algorithm,
-                        loss_agg_func=self.loss_agg_func,
+                        loss_agg_func=loss_agg_func,
                         logprobs=curr_logprobs,
                         old_logprobs=old_logprobs,
                         advantages=advantages,
@@ -304,49 +305,30 @@ class MegatronActor(MegatronWorker):
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = output["entropy"][:, -response_len - 1 : -1].contiguous()
-                    entropy_loss = self.loss_agg_func(entropy, mask)
+                    entropy_loss = loss_agg_func(entropy, mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=loss.device)
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
-                    kl_loss = self.loss_agg_func(kld, mask)
+                    kl_loss = loss_agg_func(kld, mask)
                     loss = loss + kl_loss * self.kl_beta
 
                 loss = self._apply_early_stop_imp_ratio(loss, metrics_data)
 
-                if self.cfg.algorithm.use_valid_token_scale:
-                    loss_scale = (
-                        mask.sum()
-                        / self.global_valid_token
-                        * parallel_state.get_data_parallel_world_size()
-                        * self.num_microbatches
-                    )
-                    loss *= loss_scale.item()
-
-                # add to log
                 metrics_data.update(
                     {
-                        "actor/final_loss": loss.detach(),
                         "actor/entropy_loss": entropy_loss.detach(),
                         "actor/kl_loss": kl_loss.detach(),
                     }
                 )
+                loss = self._apply_microbatch_loss_scale(
+                    loss, metrics_data, mask, loss_ctx
+                )
+                metrics_data["actor/final_loss"] = loss.detach()
 
-                for k, v in metrics_data.items():
-                    if v is None:
-                        continue
-                    if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                        v = v.detach().clone()
-                        torch.distributed.all_reduce(
-                            v,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=parallel_state.get_data_parallel_group(),
-                        )
-                        metrics_data[k] = v
-                    else:
-                        metrics_data[k] = average_losses_across_data_parallel_group([v])
+                self._reduce_microbatch_metrics(metrics_data, mask, loss_ctx)
 
                 return loss, metrics_data
 

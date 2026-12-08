@@ -19,8 +19,9 @@ import math
 import os
 import random
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial, wraps
 from typing import Any, Callable, Iterable, Literal, Optional
 
@@ -522,6 +523,237 @@ def get_loss_agg_func(
         loss_agg,
         algorithm_cfg=algorithm_cfg,
         default_norm_constant=default_norm_constant,
+    )
+
+
+def get_packed_row_sum_agg_func(
+    loss_agg_func: Callable[..., torch.Tensor],
+) -> Optional[Callable[..., torch.Tensor]]:
+    """Return a per-row sum equivalent for a built-in loss aggregator.
+
+    When dynamic batching packs variable numbers of sequences into each
+    microbatch, reducing each sequence independently and summing across rows
+    (paired with a ``num_microbatches / num_rows`` microbatch scale) matches
+    single-sequence (``mbs=1``) aggregation across all built-in modes.
+
+    Returns ``None`` for custom aggregators so callers leave them unchanged.
+    """
+    if loss_agg_func in (masked_mean, seq_mean_token_mean):
+
+        def _packed_row_mean_sum(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            return sequence_masked_mean(values, mask, dim=-1).sum()
+
+        return _packed_row_mean_sum
+
+    if loss_agg_func is seq_mean_token_sum:
+
+        def _packed_row_token_sum(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            return sequence_masked_sum(values, mask, dim=-1).sum()
+
+        return _packed_row_token_sum
+
+    if loss_agg_func is seq_mean_token_sum_norm or (
+        isinstance(loss_agg_func, partial)
+        and loss_agg_func.func is seq_mean_token_sum_norm
+    ):
+        norm_constant = (
+            loss_agg_func.keywords.get("norm_constant")
+            if isinstance(loss_agg_func, partial)
+            else None
+        )
+
+        def _packed_row_token_sum_norm(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            denom = (
+                float(max(values.shape[-1], 1))
+                if norm_constant is None
+                else validate_positive_norm_constant(norm_constant, "norm_constant")
+            )
+            return sequence_masked_sum(values, mask, dim=-1).sum() / denom
+
+        return _packed_row_token_sum_norm
+
+    return None
+
+
+DEFAULT_SCALED_LOSS_METRIC_KEYS: tuple[str, ...] = (
+    "actor/policy_loss",
+    "actor/policy_loss_abs",
+    "actor/kl_loss",
+    "actor/entropy_loss",
+    "critic/value_loss",
+)
+
+
+def validate_valid_token_scale_cfg(algorithm_cfg: Any) -> bool:
+    """Validate ``algorithm.use_valid_token_scale`` and reject incompatible ``loss_scales``."""
+    raw = algorithm_cfg.get("use_valid_token_scale", False)
+    if raw is None:
+        use_valid_token_scale = False
+    elif isinstance(raw, bool):
+        use_valid_token_scale = raw
+    else:
+        raise ValueError(
+            f"Expected algorithm.use_valid_token_scale to be a bool, got {raw!r}."
+        )
+    if use_valid_token_scale and algorithm_cfg.get("loss_scales"):
+        raise ValueError(
+            "algorithm.use_valid_token_scale=True cannot be combined with "
+            f"non-empty algorithm.loss_scales={algorithm_cfg.get('loss_scales')!r}."
+        )
+    return use_valid_token_scale
+
+
+def count_valid_tokens(
+    mask: torch.Tensor | Sequence[torch.Tensor],
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Count valid tokens in a dense tensor or ragged sequence of mask rows."""
+    if isinstance(mask, torch.Tensor):
+        return mask.bool().sum().to(device=device, dtype=torch.float32)
+    if len(mask) == 0:
+        return torch.tensor(0.0, device=device, dtype=torch.float32)
+    return (
+        torch.stack([row.bool().sum() for row in mask])
+        .sum()
+        .to(device=device, dtype=torch.float32)
+    )
+
+
+@dataclass(frozen=True)
+class MicrobatchLossContext:
+    """Stateless per-minibatch loss aggregation and microbatch-scaling context.
+
+    Centralizes dynamic-batching and valid-token loss normalization across
+    Megatron and FSDP actors and critics without mutable worker attributes:
+
+    - ``"packed_row_sum"``: reduce each packed sequence independently via
+      :func:`get_packed_row_sum_agg_func` and rescale loss and loss metrics by
+      ``num_microbatches / num_rows`` (matches ``mbs=1``).
+    - ``"valid_token_scale"``: rescale loss and loss metrics by
+      ``mask.sum() / global_valid_tokens * dp_world_size * num_microbatches``
+      (exact global token-mean across microbatches and DP ranks).
+    - ``"dynamic_token_mean"``: rescale loss and loss metrics by
+      ``mask.sum() / global_valid_tokens * dp_world_size * num_microbatches``
+      so ``token-mean`` stays unbiased under variable microbatches.
+    - ``"passthrough"``: keep aggregator and loss scale unchanged.
+    """
+
+    agg_func: Callable[..., torch.Tensor]
+    mode: Literal[
+        "passthrough", "packed_row_sum", "valid_token_scale", "dynamic_token_mean"
+    ] = "passthrough"
+    num_microbatches: int = 1
+    num_rows: int = 1
+    global_valid_tokens: Optional[float | torch.Tensor] = None
+    dp_world_size: int = 1
+    weight_token_metrics: bool = False
+
+    def scale_loss_and_metrics(
+        self,
+        loss: torch.Tensor,
+        metrics_data: dict[str, Any],
+        mask: torch.Tensor,
+        *,
+        scaled_metric_keys: tuple[str, ...] = DEFAULT_SCALED_LOSS_METRIC_KEYS,
+    ) -> torch.Tensor:
+        """Apply the microbatch loss scale to ``loss`` and matching loss metrics."""
+        if self.mode == "passthrough":
+            return loss
+        if self.mode == "packed_row_sum":
+            scale: float | torch.Tensor = self.num_microbatches / self.num_rows
+        else:
+            denom = torch.as_tensor(
+                self.global_valid_tokens
+                if self.global_valid_tokens is not None
+                else 0.0,
+                device=loss.device,
+                dtype=torch.float32,
+            )
+            scale = torch.where(
+                denom > 0.0,
+                mask.to(device=loss.device, dtype=torch.bool).sum().float()
+                / denom.clamp_min(1.0)
+                * (self.dp_world_size * self.num_microbatches),
+                loss.new_zeros((), dtype=torch.float32),
+            )
+        loss = loss * scale
+        for key in scaled_metric_keys:
+            val = metrics_data.get(key)
+            if val is not None:
+                if isinstance(scale, torch.Tensor) and isinstance(val, torch.Tensor):
+                    metrics_data[key] = val * scale.to(device=val.device)
+                else:
+                    metrics_data[key] = val * scale
+        return loss
+
+
+def build_microbatch_loss_context(
+    loss_agg_func: Callable[..., torch.Tensor],
+    *,
+    enable_dynamic_batch_size: bool,
+    num_microbatches: int,
+    num_rows: int = 0,
+    use_valid_token_scale: bool = False,
+    global_valid_tokens: Optional[float | torch.Tensor] = None,
+    dp_world_size: int = 1,
+    preserve_row_mean: bool = False,
+    weight_token_metrics: bool = True,
+) -> MicrobatchLossContext:
+    """Resolve the stateless loss normalization context for one minibatch."""
+    if use_valid_token_scale:
+        if loss_agg_func is not masked_mean:
+            raise ValueError(
+                "use_valid_token_scale=True requires loss_agg_func='token-mean' (masked_mean)."
+            )
+        if global_valid_tokens is None:
+            raise ValueError("use_valid_token_scale=True requires global_valid_tokens.")
+        return MicrobatchLossContext(
+            agg_func=loss_agg_func,
+            mode="valid_token_scale",
+            num_microbatches=num_microbatches,
+            num_rows=max(num_rows, 1),
+            global_valid_tokens=global_valid_tokens,
+            dp_world_size=dp_world_size,
+            weight_token_metrics=weight_token_metrics,
+        )
+    if enable_dynamic_batch_size and num_rows > 0:
+        if loss_agg_func is masked_mean and not preserve_row_mean:
+            if global_valid_tokens is None:
+                raise ValueError(
+                    "Dynamic token-mean normalization requires global_valid_tokens."
+                )
+            return MicrobatchLossContext(
+                agg_func=loss_agg_func,
+                mode="dynamic_token_mean",
+                num_microbatches=num_microbatches,
+                num_rows=num_rows,
+                global_valid_tokens=global_valid_tokens,
+                dp_world_size=dp_world_size,
+                weight_token_metrics=weight_token_metrics,
+            )
+        packed_agg_func = get_packed_row_sum_agg_func(loss_agg_func)
+        if packed_agg_func is not None:
+            return MicrobatchLossContext(
+                agg_func=packed_agg_func,
+                mode="packed_row_sum",
+                num_microbatches=num_microbatches,
+                num_rows=num_rows,
+                dp_world_size=dp_world_size,
+                weight_token_metrics=weight_token_metrics,
+            )
+    return MicrobatchLossContext(
+        agg_func=loss_agg_func,
+        mode="passthrough",
+        num_microbatches=num_microbatches,
+        num_rows=max(num_rows, 1),
+        dp_world_size=dp_world_size,
+        weight_token_metrics=weight_token_metrics,
     )
 
 

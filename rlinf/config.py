@@ -3577,7 +3577,11 @@ def _validate_importance_sampling_cfg(
 def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
     """Validate ``algorithm.loss_agg_func`` and ``loss_agg_norm_constant``."""
     from rlinf.algorithms.registry import get_loss_agg_func
-    from rlinf.utils.utils import validate_positive_norm_constant
+    from rlinf.utils.utils import (
+        masked_mean,
+        validate_positive_norm_constant,
+        validate_valid_token_scale_cfg,
+    )
 
     norm_constant = algorithm_cfg.get("loss_agg_norm_constant", None)
     if norm_constant is not None:
@@ -3585,10 +3589,17 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
             norm_constant, "algorithm.loss_agg_norm_constant"
         )
 
+    use_valid_token_scale = validate_valid_token_scale_cfg(algorithm_cfg)
+
     loss_agg_func = algorithm_cfg.get("loss_agg_func", None)
     if loss_agg_func is not None:
         load_user_extension_module()
-        get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        resolved = get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        if use_valid_token_scale and resolved is not masked_mean:
+            raise ValueError(
+                "algorithm.use_valid_token_scale=True requires "
+                f"algorithm.loss_agg_func='token-mean', got {loss_agg_func!r}."
+            )
 
 
 def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
