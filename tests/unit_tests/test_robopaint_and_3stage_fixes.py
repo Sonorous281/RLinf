@@ -652,7 +652,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert int(cfg_s2.runner.max_steps) == 145
     assert int(cfg_s2.runner.save_interval) == 10
     assert bool(cfg_s2.rollout_buffer.difficulty_sampler.enabled) is True
-    assert bool(cfg_s2.tools.rpent.store_images_on_disk) is False
+    assert bool(cfg_s2.tools.rpent.store_images_on_disk) is True
     rp_s2 = [str(p) for p in cfg_s2.env.rpent.robopaint.train_data_paths]
     assert any("robopaint/stage1/train.jsonl" in p for p in rp_s2)
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s2)
@@ -664,7 +664,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert int(cfg_s3.runner.max_steps) == 225
     assert int(cfg_s3.runner.save_interval) == 10
     assert bool(cfg_s3.rollout_buffer.difficulty_sampler.enabled) is True
-    assert bool(cfg_s3.tools.rpent.store_images_on_disk) is False
+    assert bool(cfg_s3.tools.rpent.store_images_on_disk) is True
     rp_s3 = [str(p) for p in cfg_s3.env.rpent.robopaint.train_data_paths]
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s3)
     assert any("robopaint/stage3/train.jsonl" in p for p in rp_s3)

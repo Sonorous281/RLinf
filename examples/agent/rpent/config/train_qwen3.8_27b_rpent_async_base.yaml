@@ -82,7 +82,7 @@ agentloop:
 
 tools:
   rpent:
-    store_images_on_disk: false  # stream compact BF16 pixel_values in-memory via Ray object store (zero shared-FS training_images/ inodes)
+    store_images_on_disk: true  # persist BF16 pixel_refs on shared FS (cleaned per step) to avoid ChannelWorker Gloo/pickle bottleneck
     sleep_sim_pools_during_training: false
     max_actions_per_call: 4
     image_size: null  # null => unified per-env defaults (512x512 / 512x384 / 640x360)
