@@ -3761,3 +3761,214 @@ def test_fold_continuous_turns_conserves_active_response_tokens_and_logprobs():
         if m
     ]
     assert folded_active == raw_active
+
+
+def test_flop_balanced_partitions_reduces_quadratic_spread():
+    from rlinf.utils.data_iter_utils import (
+        estimate_sequence_flop_cost,
+        get_flop_balanced_partitions,
+        get_seqlen_balanced_partitions,
+    )
+
+    # Variable lengths where linear token sum leaves quadratic attention skewed.
+    seqlens = [48000, 32000, 24000, 24000, 16000, 16000, 12000, 12000, 8000, 8000]
+    k = 4
+    lin_parts = get_seqlen_balanced_partitions(seqlens, k_partitions=k, equal_size=False)
+    flop_parts = get_flop_balanced_partitions(seqlens, k_partitions=k, equal_size=False)
+
+    def _spread(parts):
+        costs = [sum(estimate_sequence_flop_cost(seqlens[i]) for i in p) for p in parts]
+        return max(costs) - min(costs)
+
+    assert sorted(i for p in flop_parts for i in p) == list(range(len(seqlens)))
+    assert _spread(flop_parts) <= _spread(lin_parts)
+
+    # Verify model-derived FLOP crossover coefficient on dense vs hybrid 3:1 GDN configs.
+    from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
+
+    class _DummyWorker(DynamicMegatronBatchMixin):
+        pass
+
+    worker = _DummyWorker()
+    worker.transformer_config = SimpleNamespace(
+        hidden_size=4096, ffn_hidden_size=11008, num_attention_heads=32, kv_channels=128
+    )
+    dense_7b = worker._flop_hidden_coeff()
+    assert 40000 <= dense_7b <= 60000
+
+    worker.transformer_config = SimpleNamespace(
+        hidden_size=2560,
+        ffn_hidden_size=9216,
+        num_attention_heads=16,
+        kv_channels=256,
+        linear_num_value_heads=32,
+        linear_attention_freq=None,
+    )
+    hybrid_4b = worker._flop_hidden_coeff()
+    assert 80000 <= hybrid_4b <= 120000
+
+    worker.transformer_config = SimpleNamespace(
+        hidden_size=5120,
+        ffn_hidden_size=17408,
+        num_attention_heads=24,
+        kv_channels=256,
+        linear_num_value_heads=48,
+        linear_attention_freq=None,
+    )
+    hybrid_27b = worker._flop_hidden_coeff()
+    assert 200000 <= hybrid_27b <= 280000
+
+
+@pytest.mark.parametrize(
+    "loss_agg_name",
+    ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"],
+)
+def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
+    scoring_actor, monkeypatch, loss_agg_name
+):
+    """Packed dynamic microbatches with turn_level loss_scales and DP dummy rows
+    must reproduce exact mbs=1 gradients, final_loss == policy_loss, and uncorrupted
+    ratio/KL metrics across all built-in loss aggregation modes."""
+    from megatron.core import parallel_state
+
+    from rlinf.utils.utils import (
+        masked_mean,
+        seq_mean_token_mean,
+        seq_mean_token_sum,
+    )
+
+    agg_map = {
+        "token-mean": masked_mean,
+        "seq-mean-token-mean": seq_mean_token_mean,
+        "seq-mean-token-sum": seq_mean_token_sum,
+    }
+    actor, _ = scoring_actor
+    actor.loss_agg_func = agg_map[loss_agg_name]
+    actor.lm_head_chunk_size = 0
+    actor.cfg.algorithm.entropy_bonus = 0.0
+    actor.cfg.algorithm.use_valid_token_scale = False
+    actor.calculate_entropy = False
+    actor.calculate_entropy_loss = False
+    actor.return_loss = True
+
+    monkeypatch.setattr(
+        parallel_state,
+        "get_data_parallel_group",
+        lambda *a, **k: SimpleNamespace(size=lambda: 1),
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_data_parallel_world_size", lambda *a, **k: 1
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *a, **k: None)
+
+    actor.cfg.actor.model.encoder_seq_length = 12
+    torch.manual_seed(7)
+    # 5 variable-length real rows + 2 zero-mask DP dummy padding rows (vocab=3 for _DecoderStage).
+    real_lens = [5, 8, 4, 10, 6]
+    rows_input, rows_mask, rows_adv, rows_scale, rows_old = [], [], [], [], []
+    is_real = []
+    for idx, length in enumerate(real_lens):
+        ids = torch.randint(0, 3, (length,), dtype=torch.long)
+        mask = torch.zeros(length, dtype=torch.bool)
+        # Active response tokens at varying ratios so naive global masked_mean fails badly.
+        active_start = max(1, length - (idx % 3 + 2))
+        mask[active_start:] = True
+        n_active = int(mask.sum().item())
+        adv = torch.full((length,), (-1.0 if idx % 2 else 1.0) * (0.5 + 0.2 * idx), dtype=torch.float32)
+        # Mirror turn_level loss_scale = |o_r| / total_traj_tokens.
+        scale = torch.full((length,), float(n_active) / 20.0, dtype=torch.float32)
+        old_lp = torch.full((length,), -1.8 - 0.05 * idx, dtype=torch.float32)
+        rows_input.append(ids)
+        rows_mask.append(mask)
+        rows_adv.append(adv)
+        rows_scale.append(scale)
+        rows_old.append(old_lp)
+        is_real.append(True)
+
+    # Append 2 zero-mask dummy rows (one co-packed with real rows, one solo dummy microbatch).
+    for _ in range(2):
+        rows_input.append(torch.tensor([1, 2], dtype=torch.long))
+        rows_mask.append(torch.zeros(2, dtype=torch.bool))
+        rows_adv.append(torch.zeros(2, dtype=torch.float32))
+        rows_scale.append(torch.zeros(2, dtype=torch.float32))
+        rows_old.append(torch.zeros(2, dtype=torch.float32))
+        is_real.append(False)
+
+    is_real_t = torch.tensor(is_real, dtype=torch.bool)
+
+    def _slice_batch(indices):
+        return {
+            "input_ids": [rows_input[i] for i in indices],
+            "response_mask": [rows_mask[i] for i in indices],
+            "advantages": [rows_adv[i] for i in indices],
+            "loss_scales": [rows_scale[i] for i in indices],
+            "rollout_logprobs": [rows_old[i] for i in indices],
+        }
+
+    # --- Reference: mbs=1 (7 microbatches, 5 real + 2 dummy) ---
+    model_ref = _DecoderStage(chunked=False)
+    init_state = {
+        k: (v.clone() if torch.is_tensor(v) else v)
+        for k, v in model_ref.state_dict().items()
+    }
+    actor.enable_dynamic_batch_size = False
+    actor._setup_dp_padding_loss_scale(is_real_t, len(rows_input))
+    ref_metrics = []
+    for i in range(len(rows_input)):
+        mb = _slice_batch([i])
+        scores, loss_fn = actor.get_forward_step_func()(iter([mb]), model_ref)
+        loss, m = loss_fn(scores)
+        (loss / len(rows_input)).backward()
+        ref_metrics.append(m)
+    ref_grad = torch.cat(
+        [p.grad.detach().reshape(-1) for p in model_ref.parameters() if p.grad is not None]
+    ).clone()
+    ref_final = torch.stack([m["actor/final_loss"] for m in ref_metrics]).mean()
+    ref_policy = torch.stack([m["actor/policy_loss"] for m in ref_metrics]).mean()
+    ref_ratio = torch.stack([m["actor/ratio"] for m in ref_metrics]).mean()
+
+    # --- Candidate: enable_dynamic_batch_size=True packing into 4 microbatches ---
+    # mb0: [0, 1] (2 real), mb1: [2, 3, 5] (2 real + 1 dummy), mb2: [4] (1 real), mb3: [6] (1 all-dummy)
+    partitions = [[0, 1], [2, 3, 5], [4], [6]]
+    model_dyn = _DecoderStage(chunked=False)
+    model_dyn.load_state_dict(init_state)
+    actor.enable_dynamic_batch_size = True
+    actor.dbs_indices = partitions
+    full_batch = _slice_batch(list(range(len(rows_input))))
+    actor._setup_dp_padding_loss_scale(is_real_t, len(rows_input))
+    actor._finalize_dynamic_loss_scale(full_batch, num_microbatches=len(partitions))
+
+    dyn_metrics = []
+    for part in partitions:
+        mb = _slice_batch(part)
+        scores, loss_fn = actor.get_forward_step_func()(iter([mb]), model_dyn)
+        loss, m = loss_fn(scores)
+        (loss / len(partitions)).backward()
+        dyn_metrics.append(m)
+    dyn_grad = torch.cat(
+        [p.grad.detach().reshape(-1) for p in model_dyn.parameters() if p.grad is not None]
+    ).clone()
+    dyn_final = torch.stack([m["actor/final_loss"] for m in dyn_metrics]).mean()
+    dyn_policy = torch.stack([m["actor/policy_loss"] for m in dyn_metrics]).mean()
+    dyn_ratio = torch.stack([m["actor/ratio"] for m in dyn_metrics]).mean()
+    dyn_real_ratio = torch.stack(
+        [m["actor/dp_real_row_ratio"] for m in dyn_metrics]
+    ).mean()
+
+    # Exact parity checks:
+    rel_err = (dyn_grad - ref_grad).abs().max() / ref_grad.abs().max().clamp_min(1e-12)
+    cos = torch.nn.functional.cosine_similarity(
+        dyn_grad.reshape(-1), ref_grad.reshape(-1), dim=0
+    )
+    assert rel_err.item() < 1e-5, f"Gradient mismatch: rel_err={rel_err.item()}"
+    assert cos.item() > 0.999999, f"Gradient direction mismatch: cos={cos.item()}"
+    torch.testing.assert_close(dyn_final, ref_final, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(dyn_final, dyn_policy, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(ref_final, ref_policy, rtol=1e-6, atol=1e-7)
+    # Ratio is unscaled cleanly for the 1 all-dummy microbatch (4/3), matching
+    # the exact mean across the 3 active microbatches (zero dummy shrinkage).
+    active_mb_ratios = [m["actor/ratio"] / (4.0 / 3.0) for m in dyn_metrics[:3]]
+    torch.testing.assert_close(
+        dyn_ratio, torch.stack(active_mb_ratios).mean(), rtol=1e-6, atol=1e-6
+    )
+    assert dyn_real_ratio.item() == pytest.approx(5.0 / 7.0)

@@ -7,13 +7,20 @@ defaults:
 
 runner:
   experiment_name: rpent-qwen3.5-4b-grpo-40gpu-libero-async-session-mtp
+  save_interval: 5
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 98304
 
 rollout:
+  gpu_memory_utilization: 0.82
+  cuda_graph_max_bs: 24
   sglang:
     enable_weights_cpu_backup: false
     attention_backend: fa3
     decode_log_interval: 200
     mamba_scheduler_strategy: extra_buffer
+    # Keep 160 slots (~15.6 GB) instead of 320 (~31.0 GB) so 64k multimodal
+    # trajectories retain ~756k KV tokens/GPU without prefix-cache thrashing.
     max_mamba_cache_size: 160
     speculative_algorithm: NEXTN
     speculative_num_steps: 3
@@ -25,5 +32,12 @@ rollout:
 
 actor:
   model:
+    persist_layer_norm: true
+    bias_activation_fusion: true
     gradient_accumulation_fusion: true
     lm_head_chunk_size: 1024
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+  env_vars:
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"

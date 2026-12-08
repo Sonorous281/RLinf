@@ -7,6 +7,35 @@ defaults:
 
 runner:
   experiment_name: rpent-qwen3.8-27b-async-stage1-session-mtp-88gpu
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 65536
+
+algorithm:
+  n_minibatches: 1
+
+data:
+  sampling_batch_size: 138
+
+stage1_4env_88gpu_pools:
+  robolab:
+    sampling_episodes: 288
+  maniskill:
+    sampling_episodes: 272
+  libero:
+    sampling_episodes: 288
+  metaworld:
+    sampling_episodes: 256
+
+rollout_buffer:
+  max_inflight_groups: 138
+  max_buffered_groups: 266
+  max_inflight_per_task:
+    robolab: 36
+    maniskill: 34
+    libero: 36
+    metaworld: 32
+  difficulty_sampler:
+    enabled: true
 
 agentloop:
   mask_truncated_turn: false
@@ -55,5 +84,13 @@ reward:
 
 actor:
   model:
+    context_parallel_size: 1
+    persist_layer_norm: true
+    bias_activation_fusion: true
     gradient_accumulation_fusion: true
     lm_head_chunk_size: 1024
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+  env_vars:
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"

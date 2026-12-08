@@ -7,6 +7,11 @@ defaults:
 
 runner:
   experiment_name: rpent-qwen3.8-27b-async-stage2-session-mtp-88gpu
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 65536
+
+algorithm:
+  n_minibatches: 1
 
 agentloop:
   mask_truncated_turn: false
@@ -55,5 +60,13 @@ reward:
 
 actor:
   model:
+    context_parallel_size: 1
+    persist_layer_norm: true
+    bias_activation_fusion: true
     gradient_accumulation_fusion: true
     lm_head_chunk_size: 1024
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+  env_vars:
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"

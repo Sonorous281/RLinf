@@ -69,6 +69,8 @@ from rlinf.utils.utils import (
     cpu_dict,
     cpu_weight_swap,
     masked_mean,
+    seq_mean_token_mean,
+    seq_mean_token_sum,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
@@ -81,13 +83,24 @@ from rlinf.workers.rollout.session_server.assembly import (
 )
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
-# Per-microbatch masked-mean actor metrics that evaluate to 0.0 on zero-mask
-# DP dummy padding rows; rescale by N_padded / N_real so logged averages match
-# the true real-row mean (consistent with final_loss).
-_DP_PADDING_SCALED_METRIC_KEYS: frozenset[str] = frozenset(
+# Row-loss metrics produced via ``loss_agg_func`` (which sums per-row means
+# inside a packed dynamic microbatch). Rescaled by (dp_size * num_microbatches)
+# / global_real so logged averages match the true real-row mean and ``final_loss``.
+_DP_ROW_LOSS_SCALED_METRIC_KEYS: frozenset[str] = frozenset(
     {
         "actor/policy_loss",
         "actor/policy_loss_abs",
+        "actor/entropy_loss",
+        "actor/kl_loss",
+    }
+)
+
+# Per-microbatch masked-mean actor metrics that only evaluate to 0.0 on
+# all-dummy microbatches (when packing K > 1 rows, a co-packed real row already
+# yields a true ratio/KL). Rescaled by (dp_size * num_microbatches) /
+# global_active_mbs, which equals N_padded / N_real when mbs == 1.
+_DP_MB_METRIC_UNSCALED_KEYS: frozenset[str] = frozenset(
+    {
         "actor/ratio",
         "actor/ratio_abs",
         "actor/clipped_ratio",
@@ -100,9 +113,12 @@ _DP_PADDING_SCALED_METRIC_KEYS: frozenset[str] = frozenset(
         "actor/clipped_proximal_ratio",
         "actor/proximal_approx_kl",
         "actor/behav_approx_kl",
-        "actor/entropy_loss",
-        "actor/kl_loss",
     }
+)
+
+# Backwards-compatible union for callers/tests inspecting the full scaled set.
+_DP_PADDING_SCALED_METRIC_KEYS: frozenset[str] = (
+    _DP_ROW_LOSS_SCALED_METRIC_KEYS | _DP_MB_METRIC_UNSCALED_KEYS
 )
 
 
@@ -376,10 +392,54 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         ),
                     }
 
+                # When enable_dynamic_batch_size packs K > 1 rows into one microbatch
+                # with use_valid_token_scale=False, taking a microbatch-level mean
+                # (over all tokens or over K rows) would distort per-row weights and
+                # shrink gradients by ~K once Megatron averages across M microbatches.
+                # Sum each valid row's reduction within the microbatch (matching
+                # slime's sum_of_sample_mean / sum_of_sample_sum) and let
+                # _dp_padding_loss_scale = (dp_size * M) / global_real restore exact
+                # global real-row normalization.
+                use_per_row_agg = (
+                    self._uses_dynamic_row_sum_agg()
+                    and mask.ndim == 2
+                    and mask.shape[0] > 1
+                )
+                effective_agg_func = self.loss_agg_func
+                if use_per_row_agg:
+                    if self.loss_agg_func is seq_mean_token_sum:
+
+                        def _packed_row_sum_agg(
+                            values: torch.Tensor,
+                            mask: torch.Tensor,
+                            loss_mask_ratio: Optional[torch.Tensor] = None,
+                        ) -> torch.Tensor:
+                            if loss_mask_ratio is not None:
+                                return masked_mean(values, mask)
+                            return (values * mask).sum()
+
+                    else:
+
+                        def _packed_row_sum_agg(
+                            values: torch.Tensor,
+                            mask: torch.Tensor,
+                            loss_mask_ratio: Optional[torch.Tensor] = None,
+                        ) -> torch.Tensor:
+                            if loss_mask_ratio is not None:
+                                return masked_mean(values, mask)
+                            row_tokens = mask.sum(dim=-1)
+                            valid_rows = row_tokens > 0
+                            if not valid_rows.any():
+                                return (values * 0.0).sum()
+                            per_row = (values * mask).sum(dim=-1) / row_tokens.clamp_min(1)
+                            return per_row[valid_rows].sum()
+
+                    effective_agg_func = _packed_row_sum_agg
+
                 loss, metrics_data = policy_loss(
                     task_type=self.cfg.runner.task_type,
                     loss_type=self.cfg.algorithm.loss_type,
-                    loss_agg_func=self.loss_agg_func,
+                    loss_agg_func=effective_agg_func,
                     logprobs=curr_logprobs,
                     old_logprobs=old_logprobs,
                     advantages=advantages,
@@ -399,14 +459,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = align_next_token_scores(output["entropy"])
-                    entropy_loss = self.loss_agg_func(entropy, mask=mask)
+                    entropy_loss = effective_agg_func(entropy, mask=mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
                 kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
-                    kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
+                    kl_loss = effective_agg_func(kld * batch["loss_scales"], mask)
                     loss = loss + kl_loss * self.kl_beta
 
                 # all gather
@@ -429,6 +489,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     loss = loss * 0.0
 
                 dp_padding_scale = getattr(self, "_dp_padding_loss_scale", 1.0)
+                dp_metric_unscale = getattr(
+                    self, "_dp_metric_unscale", dp_padding_scale
+                )
+                dp_real_row_ratio = getattr(
+                    self,
+                    "_dp_real_row_ratio",
+                    1.0 / dp_padding_scale if dp_padding_scale != 0 else 1.0,
+                )
                 if self.cfg.algorithm.use_valid_token_scale:
                     loss_scale = (
                         mask.sum()
@@ -451,13 +519,21 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         "actor/kl_loss": kl_loss.detach(),
                     }
                 )
-                if not self.cfg.algorithm.use_valid_token_scale and dp_padding_scale != 1.0:
-                    for metric_key in _DP_PADDING_SCALED_METRIC_KEYS:
-                        metric_val = metrics_data.get(metric_key)
-                        if metric_val is not None:
-                            metrics_data[metric_key] = metric_val * dp_padding_scale
+                if not self.cfg.algorithm.use_valid_token_scale:
+                    if dp_padding_scale != 1.0:
+                        for metric_key in _DP_ROW_LOSS_SCALED_METRIC_KEYS:
+                            metric_val = metrics_data.get(metric_key)
+                            if metric_val is not None:
+                                metrics_data[metric_key] = metric_val * dp_padding_scale
+                    if dp_metric_unscale != 1.0:
+                        for metric_key in _DP_MB_METRIC_UNSCALED_KEYS:
+                            metric_val = metrics_data.get(metric_key)
+                            if metric_val is not None:
+                                metrics_data[metric_key] = (
+                                    metric_val * dp_metric_unscale
+                                )
                 metrics_data["actor/dp_real_row_ratio"] = torch.tensor(
-                    1.0 / dp_padding_scale,
+                    dp_real_row_ratio,
                     device=loss.device,
                     dtype=torch.float32,
                 )
@@ -487,10 +563,18 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self, is_real_row: Optional[torch.Tensor], local_total_rows: int
     ) -> float:
         """Compensate Megatron's global average for DP dummy padding rows."""
-        if is_real_row is None or self.cfg.algorithm.use_valid_token_scale:
+        if self.cfg.algorithm.use_valid_token_scale:
             self._dp_padding_loss_scale = 1.0
+            self._dp_metric_unscale = 1.0
+            self._dp_real_row_ratio = 1.0
+            self._dp_is_real_row = None
+            self._dp_global_real_rows = None
             return 1.0
-        local_real = int(is_real_row.sum().item())
+        local_real = (
+            int(is_real_row.sum().item())
+            if is_real_row is not None
+            else int(local_total_rows)
+        )
         counts = torch.tensor(
             [local_real, local_total_rows],
             dtype=torch.float64,
@@ -508,8 +592,100 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         global_real = counts[0].item()
         global_total = counts[1].item()
         scale = (global_total / global_real) if global_real > 0 else 1.0
+        self._dp_is_real_row = is_real_row
+        self._dp_global_real_rows = global_real
+        self._dp_real_row_ratio = (
+            (global_real / global_total) if global_total > 0 else 1.0
+        )
         self._dp_padding_loss_scale = scale
+        self._dp_metric_unscale = scale
         return scale
+
+    def _uses_dynamic_row_sum_agg(self) -> bool:
+        """Return True when packed dynamic microbatches sum per-row losses."""
+        return (
+            getattr(self, "enable_dynamic_batch_size", False)
+            and not self.cfg.algorithm.use_valid_token_scale
+            and getattr(self, "loss_agg_func", None)
+            in (masked_mean, seq_mean_token_mean, seq_mean_token_sum)
+        )
+
+    def _finalize_dynamic_loss_scale(
+        self, batch: DynamicActorBatch, num_microbatches: int
+    ) -> None:
+        """Update row-loss and per-microbatch metric scales after dynamic packing.
+
+        When ``enable_dynamic_batch_size=True`` packs ``R`` rows into ``M <= R``
+        microbatches per DP rank, Megatron averages across ``M`` microbatches
+        and DDP averages across ``dp_size`` while ``_packed_row_sum_agg`` sums
+        per-row reductions within each microbatch. Scaling losses by
+        ``(dp_size * M) / global_real`` yields the exact same real-row mean
+        gradient as ``mbs=1``, while per-microbatch ``masked_mean`` metrics
+        (ratio, KL, clip fraction) only need unscaling for all-dummy microbatches.
+        """
+        if not self._uses_dynamic_row_sum_agg():
+            return
+        dp_group = parallel_state.get_data_parallel_group()
+        use_dist = (
+            dp_group is not None
+            and torch.distributed.is_initialized()
+            and parallel_state.get_data_parallel_world_size() > 1
+        )
+        dp_size = parallel_state.get_data_parallel_world_size() if use_dist else 1
+        is_real_row = getattr(self, "_dp_is_real_row", None)
+        global_real = getattr(self, "_dp_global_real_rows", None)
+        if global_real is None:
+            if is_real_row is not None:
+                local_real = int(is_real_row.sum().item())
+            else:
+                local_real = sum(
+                    1 for m in batch["response_mask"] if bool(m.any().item())
+                )
+            real_t = torch.tensor(
+                [local_real],
+                dtype=torch.float64,
+                device=self.torch_platform.current_device(),
+            )
+            if use_dist:
+                torch.distributed.all_reduce(
+                    real_t, op=torch.distributed.ReduceOp.SUM, group=dp_group
+                )
+            global_real = real_t.item()
+
+        dbs_indices = getattr(self, "dbs_indices", None) or []
+        if dbs_indices:
+            if is_real_row is not None:
+                local_active_mbs = sum(
+                    1
+                    for part in dbs_indices
+                    if any(bool(is_real_row[i].item()) for i in part)
+                )
+            else:
+                local_active_mbs = sum(
+                    1
+                    for part in dbs_indices
+                    if any(bool(batch["response_mask"][i].any().item()) for i in part)
+                )
+        else:
+            local_active_mbs = num_microbatches
+
+        active_t = torch.tensor(
+            [local_active_mbs],
+            dtype=torch.float64,
+            device=self.torch_platform.current_device(),
+        )
+        if use_dist:
+            torch.distributed.all_reduce(
+                active_t, op=torch.distributed.ReduceOp.SUM, group=dp_group
+            )
+        global_active_mbs = active_t.item()
+        total_mbs = float(dp_size * num_microbatches)
+        self._dp_padding_loss_scale = (
+            (total_mbs / global_real) if global_real > 0 else 1.0
+        )
+        self._dp_metric_unscale = (
+            (total_mbs / global_active_mbs) if global_active_mbs > 0 else 1.0
+        )
 
     def _setup_valid_token_scale(self, batch: Optional[DynamicActorBatch] = None):
         if batch is None:
@@ -704,6 +880,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     training_metrics = self.training_step(global_batch)
                 finally:
                     self._dp_padding_loss_scale = 1.0
+                    self._dp_metric_unscale = 1.0
+                    self._dp_real_row_ratio = 1.0
+                    self._dp_is_real_row = None
+                    self._dp_global_real_rows = None
                 training_metrics_list.append(training_metrics)
 
         # Gather weights if overlap_param_gather before the next weight sync

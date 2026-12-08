@@ -1314,3 +1314,34 @@ def test_npu_ray_pytest_teardown_preserves_status_and_summary(
     assert expected_marker in result.stdout, (
         f"Expected {expected_marker!r} in pytest stdout, got {result.stdout!r}"
     )
+
+
+def test_cluster_sigusr1_tolerates_unavailable_ray_state_api(monkeypatch):
+    """SIGUSR1 teardown must still shut down Ray when dashboard/state API is disabled."""
+    import rlinf.scheduler.cluster.cluster as cluster_mod
+
+    monkeypatch.setattr(
+        cluster_mod,
+        "list_actors",
+        lambda **_: (_ for _ in ()).throw(RuntimeError("ServerUnavailable")),
+    )
+    monkeypatch.setattr(cluster_mod.time, "sleep", lambda *_: None)
+
+    shutdown_called = {"count": 0}
+    monkeypatch.setattr(cluster_mod.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        cluster_mod.ray,
+        "shutdown",
+        lambda **_kw: shutdown_called.__setitem__(
+            "count", shutdown_called["count"] + 1
+        ),
+    )
+
+    dummy_cluster = Cluster.__new__(Cluster)
+    dummy_cluster._distributed_log_collector = None
+    dummy_cluster._logger = logging.getLogger("test_cluster_sigusr1")
+
+    with pytest.raises(SystemExit) as excinfo:
+        dummy_cluster._handle_worker_failure_signal(signal.SIGUSR1, None)
+    assert excinfo.value.code == -1
+    assert shutdown_called["count"] == 1

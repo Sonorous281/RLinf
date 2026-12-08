@@ -55,6 +55,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
 )
 from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
+    DEFAULT_FLOP_HIDDEN_COEFF,
     get_iterator_k_split,
     get_last_rank,
     get_reverse_idx,
@@ -1516,7 +1517,9 @@ class DynamicMegatronBatchMixin:
             if not channel.is_local and self.enable_dp_load_balance:
                 with self.worker_timer("ragged_dp_balance"):
                     results = balance_rollout_groups(
-                        results, parallel_state.get_data_parallel_group()
+                        results,
+                        parallel_state.get_data_parallel_group(),
+                        flop_hidden_coeff=self._flop_hidden_coeff(),
                     )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
@@ -1568,6 +1571,44 @@ class DynamicMegatronBatchMixin:
             1, (len(batch["input_ids"]) + micro_batch_size - 1) // micro_batch_size
         )
 
+    def _flop_hidden_coeff(self) -> int:
+        """Estimate linear-to-quadratic crossover ``a`` in ``a * S + S^2``.
+
+        For dense causal Transformers, per-layer dense FLOPs scale as
+        ``2 * h * (4 * h + 3 * ffn) * S`` while causal attention scales as
+        ``2 * q_dim * S^2``, giving ``a = h * (4 * h + 3 * ffn) / q_dim``.
+        Hybrid linear-attention models (e.g. Qwen3.5/3.8 3:1 GDN + FullAttn)
+        have sparser full-attention layers, scaling ``a`` proportionally so
+        quadratic cost is not over-weighted relative to linear MLP/GDN layers.
+        """
+        tc = getattr(self, "transformer_config", None)
+        if tc is None:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        h = int(getattr(tc, "hidden_size", 0) or 0)
+        ffn = int(getattr(tc, "ffn_hidden_size", 0) or 0)
+        n_heads = int(getattr(tc, "num_attention_heads", 0) or 0)
+        kv_ch = int(getattr(tc, "kv_channels", 0) or 0)
+        q_dim = (n_heads * kv_ch) if (n_heads > 0 and kv_ch > 0) else h
+        if h <= 0 or q_dim <= 0:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        if ffn <= 0:
+            ffn = 4 * h
+        base_a = (h * (4 * h + 3 * ffn)) / q_dim
+        is_hybrid = bool(
+            getattr(tc, "linear_num_value_heads", None)
+            or getattr(tc, "linear_attention_freq", None)
+            or getattr(tc, "is_hybrid_model", False)
+        )
+        if is_hybrid:
+            attn_interval = int(getattr(tc, "linear_attention_freq", None) or 4)
+            base_a *= max(attn_interval, 1)
+        return max(int(round(base_a)), 1)
+
+    def _finalize_dynamic_loss_scale(
+        self, batch: DynamicActorBatch, num_microbatches: int
+    ) -> None:
+        """Hook for subclasses to adjust loss/metric scaling after dynamic splitting."""
+
     def run_forward_backward(self, batch: DynamicActorBatch, forward_only=True):
         """Run the forward and backward pass on the model.
 
@@ -1613,6 +1654,8 @@ class DynamicMegatronBatchMixin:
                         // alignment
                         * alignment
                     ),
+                    balance_by_flops=True,
+                    flop_hidden_coeff=self._flop_hidden_coeff(),
                 )
             )
         else:
@@ -1625,6 +1668,8 @@ class DynamicMegatronBatchMixin:
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
         self.return_loss = not forward_only
+        if not forward_only:
+            self._finalize_dynamic_loss_scale(batch, num_microbatches)
 
         self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
 

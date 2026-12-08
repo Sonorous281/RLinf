@@ -2611,9 +2611,9 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
     for cfg_name, dp_size, instances in (
         ("train_qwen3.5_4b_rpent_async_session_ningxia", 2, 2),
         ("train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu", 2, 2),
-        ("train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu", 8, 16),
-        ("train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu", 8, 16),
-        ("train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu", 8, 16),
+        ("train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu", 16, 16),
+        ("train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu", 16, 16),
+        ("train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu", 16, 16),
     ):
         monkeypatch.setattr(
             rlinf_cfg,
@@ -2644,6 +2644,21 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
         )
         sims = mixed_simulators(validated)
         assert sims, f"Expected non-empty simulators for {cfg_name}"
+        if "stage" in cfg_name:
+            assert validated.runner.enable_dynamic_batch_size is True
+            assert int(validated.runner.max_tokens_per_mbs) == 65536
+            assert int(validated.actor.model.context_parallel_size) == 1
+            assert int(validated.algorithm.n_minibatches) == 1
+            assert validated.actor.model.persist_layer_norm is True
+            assert validated.actor.model.bias_activation_fusion is True
+            assert validated.actor.model.apply_rope_fusion is False
+            assert validated.actor.optim.overlap_grad_reduce is True
+            assert validated.actor.optim.overlap_param_gather is True
+            assert str(validated.actor.env_vars.CUDA_DEVICE_MAX_CONNECTIONS) == "1"
+        if cfg_name == "train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu":
+            assert int(validated.rollout_buffer.max_inflight_groups) == 138
+            assert int(validated.data.sampling_batch_size) == 138
+            assert validated.rollout_buffer.difficulty_sampler.enabled is True
 
 
 def test_rpent_run_one_query_rolls_back_session_turns_on_retry():
@@ -2839,7 +2854,7 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
     assert int(cfg.rollout_buffer.max_buffered_groups) == 100
     assert int(cfg.algorithm.sampling_params.max_new_tokens) == 16384
     assert bool(cfg.agentloop.get("mask_truncated_turn", False)) is False
-    assert int(cfg.actor.model.lm_head_chunk_size) == 256
+    assert int(cfg.actor.model.lm_head_chunk_size) == (1024 if mtp_enabled else 256)
     assert cfg.actor.model.load_mtp is False
     assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in (
         cfg.rollout.get("env_vars") or {}
@@ -2879,10 +2894,22 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
         is_rl_weight_sync=True,
     )
     assert server_args["enable_memory_saver"] is True
-    assert server_args["enable_weights_cpu_backup"] is True
+    assert server_args["enable_weights_cpu_backup"] is (not mtp_enabled)
     assert server_args["mamba_full_memory_ratio"] == 0.2
     if mtp_enabled:
         assert validated.rollout.sync_mtp is False
+        assert float(validated.rollout.gpu_memory_utilization) == pytest.approx(0.82)
+        assert int(validated.rollout.cuda_graph_max_bs) == 24
+        assert int(validated.rollout.sglang.max_mamba_cache_size) == 160
+        assert int(validated.runner.save_interval) == 5
+        assert validated.runner.enable_dynamic_batch_size is True
+        assert int(validated.runner.max_tokens_per_mbs) == 98304
+        assert validated.actor.model.persist_layer_norm is True
+        assert validated.actor.model.bias_activation_fusion is True
+        assert validated.actor.model.gradient_accumulation_fusion is True
+        assert validated.actor.optim.overlap_grad_reduce is True
+        assert validated.actor.optim.overlap_param_gather is True
+        assert str(validated.actor.env_vars.CUDA_DEVICE_MAX_CONNECTIONS) == "1"
         assert server_args["mamba_scheduler_strategy"] == "extra_buffer"
         assert server_args["speculative_algorithm"] == "NEXTN"
         assert server_args["speculative_draft_model_path"] == str(model_dir)

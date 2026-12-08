@@ -57,7 +57,11 @@ parallel_state = _LazyParallelState()
 
 
 def balance_rollout_groups(
-    results: list["DynamicRolloutResult"], dp_group: ProcessGroup
+    results: list["DynamicRolloutResult"],
+    dp_group: ProcessGroup,
+    *,
+    balance_by_flops: bool = True,
+    flop_hidden_coeff: int | None = None,
 ) -> list["DynamicRolloutResult"]:
     """Redistribute complete, real-length question groups before model broadcast.
 
@@ -69,17 +73,40 @@ def balance_rollout_groups(
             Counts may differ by rank; the global count must be divisible by
             the DP world size and provide at least one group per rank.
         dp_group: Process group connecting the DP data-I/O ranks.
+        balance_by_flops: When True (default), weight each sequence by linear +
+            quadratic attention FLOP proxy (``a * S + S^2``) so long-context
+            attention compute is balanced across DP ranks instead of token sum alone.
+        flop_hidden_coeff: Optional linear-to-quadratic crossover coefficient ``a``.
+            Defaults to ``DEFAULT_FLOP_HIDDEN_COEFF`` (24576, matching veRL).
 
     Returns:
         The complete groups assigned to this rank, in partition order.
     """
-    from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+    from rlinf.utils.data_iter_utils import (
+        DEFAULT_FLOP_HIDDEN_COEFF,
+        estimate_sequence_flop_cost,
+        get_seqlen_balanced_partitions,
+    )
 
     world_size = torch.distributed.get_world_size(dp_group)
     rank = torch.distributed.get_rank(dp_group)
     if world_size == 1:
         return results
-    local_costs = [sum(map(len, result.input_ids)) for result in results]
+    if balance_by_flops:
+        coeff = (
+            DEFAULT_FLOP_HIDDEN_COEFF
+            if flop_hidden_coeff is None
+            else int(flop_hidden_coeff)
+        )
+        local_costs = [
+            sum(
+                estimate_sequence_flop_cost(len(seq), hidden_coeff=coeff)
+                for seq in result.input_ids
+            )
+            for result in results
+        ]
+    else:
+        local_costs = [sum(map(len, result.input_ids)) for result in results]
     costs = [None] * world_size
     torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
     all_costs = sum(costs, [])
