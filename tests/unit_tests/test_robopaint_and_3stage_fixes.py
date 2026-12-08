@@ -652,6 +652,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert int(cfg_s2.runner.max_steps) == 145
     assert int(cfg_s2.runner.save_interval) == 10
     assert bool(cfg_s2.rollout_buffer.difficulty_sampler.enabled) is True
+    assert bool(cfg_s2.tools.rpent.store_images_on_disk) is False
     rp_s2 = [str(p) for p in cfg_s2.env.rpent.robopaint.train_data_paths]
     assert any("robopaint/stage1/train.jsonl" in p for p in rp_s2)
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s2)
@@ -663,6 +664,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert int(cfg_s3.runner.max_steps) == 225
     assert int(cfg_s3.runner.save_interval) == 10
     assert bool(cfg_s3.rollout_buffer.difficulty_sampler.enabled) is True
+    assert bool(cfg_s3.tools.rpent.store_images_on_disk) is False
     rp_s3 = [str(p) for p in cfg_s3.env.rpent.robopaint.train_data_paths]
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s3)
     assert any("robopaint/stage3/train.jsonl" in p for p in rp_s3)
@@ -694,5 +696,175 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     asyncio.run(buf_worker.load_checkpoint(str(handoff / "data"), start_step=65))
     assert len(warnings) == 1 and "starts from the beginning" in warnings[0]
     assert buf_worker.buffer.release_step == 0
+
+
+def test_in_memory_bf16_finish_capture_matches_disk_replay_bit_exact(tmp_path: Path) -> None:
+    """finish_capture(..., store_dir=None) stores compact BF16 pixels bit-identical to disk replay without mmap leaks."""
+    import gc
+
+    import torch
+    from safetensors.torch import save_file
+
+    from rlinf.hybrid_engines.sglang.multimodal.replay import finish_capture
+    from rlinf.utils.image_replay import replay_pixels
+    from rlinf.utils.multimodal import materialize_multimodal_inputs
+
+    for src_dtype in (torch.float32, torch.bfloat16):
+        cap_path = tmp_path / f"capture_{src_dtype}.safetensors"
+        torch.manual_seed(42)
+        raw_pixels = torch.randn(20, 64, dtype=src_dtype)
+        save_file(
+            {
+                "pixel_values": raw_pixels,
+                "image_grid_thw": torch.tensor([[1, 2, 4], [1, 3, 4]], dtype=torch.long),
+                "image_spans": torch.tensor([[2, 4], [6, 9]], dtype=torch.long),
+                "prompt_token_ids": torch.tensor([10, 11, 99, 99, 12, 13, 99, 99, 99, 14], dtype=torch.long),
+                "mrope_positions": torch.arange(30, dtype=torch.long).reshape(3, 10),
+                "mrope_position_delta": torch.tensor([0], dtype=torch.long),
+            },
+            str(cap_path),
+        )
+        output_ids = [21, 22, 23]
+        disk_dir = tmp_path / f"disk_store_{src_dtype}"
+
+        entry_mem, hist_mem = finish_capture(cap_path, output_ids, previous=None, store_dir=None)
+        entry_disk, hist_disk = finish_capture(cap_path, output_ids, previous=None, store_dir=str(disk_dir))
+
+        assert hist_mem == hist_disk
+        assert not (tmp_path / "nonexistent").exists()
+        assert "pixel_refs" not in entry_mem
+        assert entry_mem["pixel_values"].dtype == torch.bfloat16
+        assert entry_mem["pixel_values"].is_contiguous()
+        assert entry_mem["pixel_values_bytes"] == entry_disk["pixel_values_bytes"] == 20 * 64 * 2
+        assert torch.equal(replay_pixels(entry_mem), replay_pixels(entry_disk))
+
+        cap_path.unlink()
+        gc.collect()
+        maps_file = Path("/proc/self/maps")
+        if maps_file.exists():
+            assert cap_path.name not in maps_file.read_text()
+
+        full_ids = torch.tensor([entry_mem["prompt_token_ids"] + output_ids], dtype=torch.long)
+        attn = torch.ones_like(full_ids)
+        mat_mem = materialize_multimodal_inputs([entry_mem], "cpu", input_ids=full_ids, attention_mask=attn)
+        mat_disk = materialize_multimodal_inputs([entry_disk], "cpu", input_ids=full_ids, attention_mask=attn)
+        assert set(mat_mem.keys()) == set(mat_disk.keys())
+        for k in mat_mem:
+            assert torch.equal(mat_mem[k], mat_disk[k])
+
+
+def test_streaming_fold_prefix_turn_equivalence_and_eager_image_release() -> None:
+    """Streaming fold_prefix_turn matches batch merge_prefix_turns and eagerly frees superseded response_images."""
+    import gc
+    import weakref
+
+    import torch
+
+    from rlinf.agents.rpent.history import fold_prefix_turn, merge_prefix_turns
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput
+
+    class TrackedPixels(dict):
+        """Dict subclass supporting weakref so we can prove immediate refcount release."""
+
+    img_refs: list[weakref.ReferenceType] = []
+
+    def _make_turn(
+        turn_id: int,
+        prompt_ids: list[int],
+        response_ids: list[int],
+        *,
+        chain_id: int,
+        invalid: bool = False,
+    ) -> tuple[AgentLoopOutput, AgentLoopOutput]:
+        px_stream = TrackedPixels({"pixel_values": torch.ones((4, 8), dtype=torch.bfloat16) * (turn_id + 1)})
+        px_batch = {"pixel_values": px_stream["pixel_values"].clone()}
+        img_refs.append(weakref.ref(px_stream))
+
+        def _one(px):
+            return AgentLoopOutput(
+                prompt_ids=list(prompt_ids),
+                response_ids=list(response_ids),
+                response_mask=[1] * len(response_ids),
+                response_logprobs=[-0.1 * (turn_id + 1)] * len(response_ids),
+                response_weight_versions=[10 + turn_id] * len(response_ids),
+                response_images=px,
+                version_start=10 + turn_id,
+                version_end=10 + turn_id,
+                response_text=f"turn-{turn_id}",
+                is_end=(turn_id == 4),
+                extra_fields={
+                    "turn_id": turn_id,
+                    "chain_id": chain_id,
+                    "generate_calls": 1,
+                    "invalid_tool_call": invalid,
+                    "invalid_response_mask": [1 if invalid else 0] * len(response_ids),
+                    "invalid_tool_turns": 1 if invalid else 0,
+                },
+            )
+
+        return _one(px_stream), _one(px_batch)
+
+    max_scored = 7  # allows 3 turns of 2 tokens (=6 <= 7), splits when 4th turn of 2 tokens arrives (=8 > 7)
+    stream_merged: list[AgentLoopOutput] = []
+    batch_inputs: list[AgentLoopOutput] = []
+
+    # Turn 0 (chain 1): 2 response tokens
+    s0, b0 = _make_turn(0, [1, 2], [10, 11], chain_id=1)
+    fold_prefix_turn(stream_merged, s0, max_scored)
+    batch_inputs.append(b0)
+    del s0
+    assert img_refs[0]() is not None
+
+    # Turn 1 (chain 1, invalid retry): folds into row 0 -> Turn 0's response_images MUST be freed immediately!
+    s1, b1 = _make_turn(1, [1, 2, 10, 11, 90], [12, 13], chain_id=1, invalid=True)
+    fold_prefix_turn(stream_merged, s1, max_scored)
+    batch_inputs.append(b1)
+    del s1
+    gc.collect()
+    assert img_refs[0]() is None, "Turn 0 response_images must be freed as soon as Turn 1 folds in"
+    assert img_refs[1]() is not None
+
+    # Turn 2 (chain 1): folds into row 0 (6 scored tokens <= 7) -> Turn 1's response_images freed immediately!
+    s2, b2 = _make_turn(2, [1, 2, 10, 11, 90, 12, 13, 91], [14, 15], chain_id=1)
+    fold_prefix_turn(stream_merged, s2, max_scored)
+    batch_inputs.append(b2)
+    del s2
+    gc.collect()
+    assert img_refs[1]() is None, "Turn 1 response_images must be freed as soon as Turn 2 folds in"
+    assert img_refs[2]() is not None
+
+    # Turn 3 (chain 1, exceeds max_scored=7 -> starts row 1; Turn 2's response_images MUST remain alive on row 0!)
+    s3, b3 = _make_turn(3, [1, 2, 10, 11, 90, 12, 13, 91, 14, 15, 92], [16, 17], chain_id=1)
+    fold_prefix_turn(stream_merged, s3, max_scored)
+    batch_inputs.append(b3)
+    del s3
+    gc.collect()
+    assert img_refs[2]() is not None, "Row 0 final response_images must stay alive across max_scored split"
+    assert img_refs[3]() is not None
+
+    # Turn 4 (chain 2 after compaction -> starts row 2; Turn 3's response_images MUST remain alive on row 1!)
+    s4, b4 = _make_turn(4, [1, 2, 88, 89], [18, 19], chain_id=2)
+    fold_prefix_turn(stream_merged, s4, max_scored)
+    batch_inputs.append(b4)
+    del s4
+    gc.collect()
+    assert img_refs[2]() is not None
+    assert img_refs[3]() is not None
+    assert img_refs[4]() is not None
+
+    batch_merged = merge_prefix_turns(batch_inputs, max_scored)
+    assert len(stream_merged) == len(batch_merged) == 3
+    for s_row, b_row in zip(stream_merged, batch_merged, strict=True):
+        assert s_row.prompt_ids == b_row.prompt_ids
+        assert s_row.response_ids == b_row.response_ids
+        assert s_row.response_mask == b_row.response_mask
+        assert s_row.response_logprobs == b_row.response_logprobs
+        assert s_row.response_weight_versions == b_row.response_weight_versions
+        assert s_row.version_start == b_row.version_start
+        assert s_row.version_end == b_row.version_end
+        assert s_row.is_end == b_row.is_end
+        assert s_row.extra_fields == b_row.extra_fields
+        assert torch.equal(s_row.response_images["pixel_values"], b_row.response_images["pixel_values"])
+
 
 

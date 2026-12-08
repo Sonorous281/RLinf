@@ -172,6 +172,16 @@ def finish_capture(path, output_ids, previous, store_dir):
     }
     if store_dir is not None:
         store_pixels(entry, Path(store_dir))
+    else:
+        pixels = entry["pixel_values"]
+        bf16_pixels = pixels.to(torch.bfloat16).contiguous()
+        if (
+            bf16_pixels.untyped_storage().data_ptr()
+            == pixels.untyped_storage().data_ptr()
+        ):
+            bf16_pixels = bf16_pixels.clone()
+        entry["pixel_values"] = bf16_pixels
+        entry["pixel_values_bytes"] = bf16_pixels.numel() * 2
     return entry, history
 
 
@@ -212,8 +222,13 @@ def save_capture(path: Path, output) -> None:
 
 
 def load_capture(path: Path) -> dict:
-    entry = load_file(str(path))
-    entry["format"] = REPLAY_FORMAT
-    entry["prompt_token_ids"] = entry["prompt_token_ids"].tolist()
-    entry["image_spans"] = entry["image_spans"].tolist()
-    return entry
+    raw = load_file(str(path))
+    return {
+        "format": REPLAY_FORMAT,
+        "pixel_values": raw["pixel_values"],
+        "image_grid_thw": raw["image_grid_thw"].clone(),
+        "image_spans": raw["image_spans"].tolist(),
+        "prompt_token_ids": raw["prompt_token_ids"].tolist(),
+        "mrope_positions": raw["mrope_positions"].clone(),
+        "mrope_position_delta": raw["mrope_position_delta"].clone(),
+    }

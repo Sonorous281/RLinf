@@ -82,6 +82,7 @@ __all__ = [
     "_strip_message_images",
     "_strip_message_thinking",
     "find_safe_cutoff",
+    "fold_prefix_turn",
     "merge_prefix_turns",
     "message_images",
     "template_messages",
@@ -299,116 +300,130 @@ class AppendOnlyHistory:
         self._ids = [*prompt_ids, *response_ids]
 
 
+def fold_prefix_turn(
+    merged: list[AgentLoopOutput], turn: AgentLoopOutput, max_scored_tokens: int
+) -> None:
+    """Fold one turn into ``merged`` in-place if it extends the active token prefix.
+
+    When ``turn`` continues the active prefix chain within ``max_scored_tokens``,
+    ``merged[-1].response_images`` is immediately replaced by ``turn.response_images``
+    (which contains the full prefix image sequence plus the new turn's images),
+    allowing the previous turn's intermediate ``pixel_values`` tensor to be freed
+    on the fly during multi-turn rollout rather than accumulating ``O(T)`` copies.
+    """
+    resp_len = len(turn.response_ids)
+    mask = (
+        list(turn.response_mask)
+        if turn.response_mask is not None
+        else [1] * resp_len
+    )
+    inv_flag = bool(turn.extra_fields.get("invalid_tool_call", False))
+    raw_inv_mask = turn.extra_fields.get("invalid_response_mask")
+    inv_mask = (
+        [int(bool(x)) for x in raw_inv_mask]
+        if raw_inv_mask is not None
+        else [1 if inv_flag else 0] * resp_len
+    )
+    if len(inv_mask) != len(mask):
+        raise ValueError(
+            f"invalid_response_mask length {len(inv_mask)} != response_mask length {len(mask)}"
+        )
+    inv_turns = int(
+        turn.extra_fields.get("invalid_tool_turns", 1 if inv_flag else 0)
+    )
+    last = merged[-1] if merged else None
+    history = last.prompt_ids + last.response_ids if last else None
+    if (
+        last is not None
+        and turn.extra_fields.get("chain_id") == last.extra_fields.get("chain_id")
+        and turn.prompt_ids[: len(history)] == history
+        and sum(last.response_mask) + sum(mask) <= max_scored_tokens
+    ):
+        gap = len(turn.prompt_ids) - len(history)
+        last.response_ids = (turn.prompt_ids + turn.response_ids)[
+            len(last.prompt_ids) :
+        ]
+        last.response_mask += [0] * gap + mask
+        merged_inv_mask = (
+            list(last.extra_fields["invalid_response_mask"]) + [0] * gap + inv_mask
+        )
+        merged_inv_turns = (
+            int(last.extra_fields.get("invalid_tool_turns", 0)) + inv_turns
+        )
+        merged_inv_flag = (
+            bool(last.extra_fields.get("invalid_tool_call", False)) or inv_flag
+        )
+        if last.response_logprobs is not None:
+            last.response_logprobs += [0.0] * gap + list(turn.response_logprobs)
+        if last.response_weight_versions is not None:
+            if turn.response_weight_versions is None:
+                last.response_weight_versions = None
+            else:
+                carried = last.response_weight_versions[-1]
+                last.response_weight_versions += [carried] * gap + list(
+                    turn.response_weight_versions
+                )
+        last.response_images = turn.response_images
+        if last.version_start is not None and turn.version_start is not None:
+            last.version_start = min(last.version_start, turn.version_start)
+        elif turn.version_start is not None:
+            last.version_start = turn.version_start
+        if last.version_end is not None and turn.version_end is not None:
+            last.version_end = max(last.version_end, turn.version_end)
+        elif turn.version_end is not None:
+            last.version_end = turn.version_end
+        last.response_text, last.is_end = turn.response_text, turn.is_end
+        last.reward_score = turn.reward_score
+        merged_calls = int(last.extra_fields.get("generate_calls", 1)) + int(
+            turn.extra_fields.get("generate_calls", 1)
+        )
+        last.extra_fields = {
+            **turn.extra_fields,
+            "turn_ids": last.extra_fields["turn_ids"]
+            + [turn.extra_fields.get("turn_id")],
+            "generate_calls": merged_calls,
+            "invalid_tool_call": merged_inv_flag,
+            "invalid_response_mask": merged_inv_mask,
+            "invalid_tool_turns": merged_inv_turns,
+            **(
+                {"rollout_weight_versions": list(last.response_weight_versions)}
+                if last.response_weight_versions is not None
+                else {}
+            ),
+        }
+        return
+    merged.append(
+        replace(
+            turn,
+            response_mask=mask,
+            response_logprobs=None
+            if turn.response_logprobs is None
+            else list(turn.response_logprobs),
+            response_weight_versions=None
+            if turn.response_weight_versions is None
+            else list(turn.response_weight_versions),
+            extra_fields={
+                **turn.extra_fields,
+                "turn_ids": [turn.extra_fields.get("turn_id")],
+                "generate_calls": int(turn.extra_fields.get("generate_calls", 1)),
+                "invalid_tool_call": inv_flag,
+                "invalid_response_mask": inv_mask,
+                "invalid_tool_turns": inv_turns,
+                **(
+                    {"rollout_weight_versions": list(turn.response_weight_versions)}
+                    if turn.response_weight_versions is not None
+                    else {}
+                ),
+            },
+        )
+    )
+
+
 def merge_prefix_turns(
     turns: list[AgentLoopOutput], max_scored_tokens: int
 ) -> list[AgentLoopOutput]:
     """Fold consecutive prefix-compatible turns in the same chain into one training row."""
     merged: list[AgentLoopOutput] = []
     for turn in turns:
-        resp_len = len(turn.response_ids)
-        mask = (
-            list(turn.response_mask)
-            if turn.response_mask is not None
-            else [1] * resp_len
-        )
-        inv_flag = bool(turn.extra_fields.get("invalid_tool_call", False))
-        raw_inv_mask = turn.extra_fields.get("invalid_response_mask")
-        inv_mask = (
-            [int(bool(x)) for x in raw_inv_mask]
-            if raw_inv_mask is not None
-            else [1 if inv_flag else 0] * resp_len
-        )
-        if len(inv_mask) != len(mask):
-            raise ValueError(
-                f"invalid_response_mask length {len(inv_mask)} != response_mask length {len(mask)}"
-            )
-        inv_turns = int(
-            turn.extra_fields.get("invalid_tool_turns", 1 if inv_flag else 0)
-        )
-        last = merged[-1] if merged else None
-        history = last.prompt_ids + last.response_ids if last else None
-        if (
-            last is not None
-            and turn.extra_fields.get("chain_id") == last.extra_fields.get("chain_id")
-            and turn.prompt_ids[: len(history)] == history
-            and sum(last.response_mask) + sum(mask) <= max_scored_tokens
-        ):
-            gap = len(turn.prompt_ids) - len(history)
-            last.response_ids = (turn.prompt_ids + turn.response_ids)[
-                len(last.prompt_ids) :
-            ]
-            last.response_mask += [0] * gap + mask
-            merged_inv_mask = (
-                list(last.extra_fields["invalid_response_mask"]) + [0] * gap + inv_mask
-            )
-            merged_inv_turns = (
-                int(last.extra_fields.get("invalid_tool_turns", 0)) + inv_turns
-            )
-            merged_inv_flag = (
-                bool(last.extra_fields.get("invalid_tool_call", False)) or inv_flag
-            )
-            if last.response_logprobs is not None:
-                last.response_logprobs += [0.0] * gap + list(turn.response_logprobs)
-            if last.response_weight_versions is not None:
-                if turn.response_weight_versions is None:
-                    last.response_weight_versions = None
-                else:
-                    carried = last.response_weight_versions[-1]
-                    last.response_weight_versions += [carried] * gap + list(
-                        turn.response_weight_versions
-                    )
-            last.response_images = turn.response_images
-            if last.version_start is not None and turn.version_start is not None:
-                last.version_start = min(last.version_start, turn.version_start)
-            elif turn.version_start is not None:
-                last.version_start = turn.version_start
-            if last.version_end is not None and turn.version_end is not None:
-                last.version_end = max(last.version_end, turn.version_end)
-            elif turn.version_end is not None:
-                last.version_end = turn.version_end
-            last.response_text, last.is_end = turn.response_text, turn.is_end
-            last.reward_score = turn.reward_score
-            merged_calls = int(last.extra_fields.get("generate_calls", 1)) + int(
-                turn.extra_fields.get("generate_calls", 1)
-            )
-            last.extra_fields = {
-                **turn.extra_fields,
-                "turn_ids": last.extra_fields["turn_ids"]
-                + [turn.extra_fields.get("turn_id")],
-                "generate_calls": merged_calls,
-                "invalid_tool_call": merged_inv_flag,
-                "invalid_response_mask": merged_inv_mask,
-                "invalid_tool_turns": merged_inv_turns,
-                **(
-                    {"rollout_weight_versions": list(last.response_weight_versions)}
-                    if last.response_weight_versions is not None
-                    else {}
-                ),
-            }
-            continue
-        merged.append(
-            replace(
-                turn,
-                response_mask=mask,
-                response_logprobs=None
-                if turn.response_logprobs is None
-                else list(turn.response_logprobs),
-                response_weight_versions=None
-                if turn.response_weight_versions is None
-                else list(turn.response_weight_versions),
-                extra_fields={
-                    **turn.extra_fields,
-                    "turn_ids": [turn.extra_fields.get("turn_id")],
-                    "generate_calls": int(turn.extra_fields.get("generate_calls", 1)),
-                    "invalid_tool_call": inv_flag,
-                    "invalid_response_mask": inv_mask,
-                    "invalid_tool_turns": inv_turns,
-                    **(
-                        {"rollout_weight_versions": list(turn.response_weight_versions)}
-                        if turn.response_weight_versions is not None
-                        else {}
-                    ),
-                },
-            )
-        )
+        fold_prefix_turn(merged, turn, max_scored_tokens)
     return merged

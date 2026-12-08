@@ -44,7 +44,7 @@ from rlinf.agents.rpent.history import (
     AppendOnlyHistory,
     CompactionConfig,
     EpisodeConversation,
-    merge_prefix_turns,
+    fold_prefix_turn,
 )
 from rlinf.agents.rpent.simulators import episode_task, mixed_simulators
 from rlinf.agents.tokenization import get_agentic_tokenizer
@@ -890,7 +890,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             and rpent_cfg.get("output_dir")
             else None
         )
-        turns: list[AgentLoopOutput] = []
+        output_turns: list[AgentLoopOutput] = []
+        turn_response_lengths: list[int] = []
+        do_merge_prefix = bool(self.cfg.agentloop.get("merge_prefix_turns", True))
+        max_scored = int(
+            OmegaConf.select(self.cfg, "agentloop.max_scored_tokens", default=None)
+            or OmegaConf.select(
+                self.cfg, "algorithm.sampling_params.max_new_tokens", default=32768
+            )
+        )
+
+        def _record_turn(completed_turn: AgentLoopOutput) -> None:
+            turn_response_lengths.append(len(completed_turn.response_ids))
+            if do_merge_prefix:
+                fold_prefix_turn(output_turns, completed_turn, max_scored)
+            else:
+                output_turns.append(completed_turn)
+
         invalid_tool_turns = 0
         reward = 0.0
         success = truncated = False
@@ -959,7 +975,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     self, "_latest_rollout_version", None
                 )
 
-                while len(turns) < max_turns:
+                while len(turn_response_lengths) < max_turns:
                     if history.token_length > 0:
                         delta_est = max(0, conv.estimate_tokens() - est_at_last_record)
                         proactive_tokens: int | None = history.token_length + delta_est
@@ -985,7 +1001,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     sample_coro = self._sample_turn(
                         episode_id=episode_id,
-                        turn_idx=len(turns),
+                        turn_idx=len(turn_response_lengths),
                         conv=conv,
                         history=history,
                         weight_version=weight_version,
@@ -1050,7 +1066,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         [0] * len(turn_output.response_ids),
                     )
                     turn_output.extra_fields.setdefault("invalid_tool_turns", 0)
-                    turns.append(turn_output)
                     conv.append_assistant(
                         content=message.get("content"),
                         reasoning_content=message.get("reasoning_content"),
@@ -1062,9 +1077,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             turn_output.response_mask = [0] * len(
                                 turn_output.response_ids
                             )
+                        _record_turn(turn_output)
+                        turn_output = None
                         reason = "response_truncated"
                         break
                     if not calls:
+                        _record_turn(turn_output)
+                        turn_output = None
                         reason = "planner_completed"
                         break
 
@@ -1076,10 +1095,15 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             turn_output.response_ids
                         )
                         turn_output.extra_fields["invalid_tool_turns"] = 1
+                        _record_turn(turn_output)
+                        turn_output = None
                         if should_retry:
                             continue
                         reason = err_kind
                         break
+
+                    _record_turn(turn_output)
+                    turn_output = None
 
                     name = calls[0]["name"]
                     tool_started = time.monotonic()
@@ -1111,7 +1135,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     if images:
                         self._maybe_dump_sample_images(
                             environment=environment,
-                            phase=f"turn{len(turns)}",
+                            phase=f"turn{len(turn_response_lengths)}",
                             images=images,
                             cameras=executed.get("image_cameras") or (),
                         )
@@ -1142,15 +1166,13 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     await cleanup
                     raise
 
-        if not turns:
+        if not turn_response_lengths:
             cleanup_replay_dirs([store_dir])
             raise RPentEpisodeError(
                 f"Episode {episode_id} ended with 0 sampled turns ({reason})",
                 kind="env_setup",
             )
 
-        # Extract per-turn response lengths BEFORE merge_prefix_turns folds rows.
-        turn_response_lengths = [len(turn.response_ids) for turn in turns]
         response_truncated = (not success) and (reason == "response_truncated")
         reward_info = compute_rpent_episode_reward(
             native_success=success,
@@ -1184,19 +1206,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 )
         else:
             reward = reward_info["reward"]
-        for turn in turns:
+        for turn in output_turns:
             turn.reward_score = reward
-        max_scored = int(
-            OmegaConf.select(self.cfg, "agentloop.max_scored_tokens", default=None)
-            or OmegaConf.select(
-                self.cfg, "algorithm.sampling_params.max_new_tokens", default=32768
-            )
-        )
-        output_turns = (
-            merge_prefix_turns(turns, max_scored)
-            if self.cfg.agentloop.get("merge_prefix_turns", True)
-            else turns
-        )
         return MultiAgentLoopOutput(
             single_turn_outputs=output_turns,
             extra_fields={
@@ -1215,7 +1226,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 "open_s": open_s,
                 "tool_s": tool_s,
                 "gen_s": gen_s,
-                "turns": len(turns),
+                "turns": len(turn_response_lengths),
                 "task_reward": reward_info["task_reward"],
                 "progress_score": reward_info["progress_score"],
                 "response_truncated": response_truncated,
