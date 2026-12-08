@@ -11,6 +11,15 @@ runner:
   enable_dynamic_batch_size: true
   max_tokens_per_mbs: 98304
 
+rollout_buffer:
+  max_inflight_groups: 120
+  max_inflight_episodes: 480
+  max_buffered_groups: 160
+  max_inflight_per_task:
+    libero: 120
+  max_inflight_episodes_per_task:
+    libero: 480
+
 rollout:
   gpu_memory_utilization: 0.82
   cuda_graph_max_bs: 24

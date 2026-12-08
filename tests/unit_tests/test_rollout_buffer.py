@@ -32,7 +32,12 @@ from omegaconf import OmegaConf, open_dict
 from torch.utils.data import Dataset
 
 from rlinf.data.datasets.common.item import DatasetItem
-from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
+from rlinf.data.schema import (
+    DiscardedGroup,
+    GroupMetadata,
+    PayloadRef,
+    TrajectoryFinished,
+)
 from rlinf.scheduler import Worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
@@ -1930,3 +1935,150 @@ def test_difficulty_sampler_checkpoint_resume_2plus2_matches_4():
             w2.buffer.task_samplers["libero"].state_dict()["sample_cooldown_until"]
             == ref.buffer.task_samplers["libero"].state_dict()["sample_cooldown_until"]
         )
+
+
+class TestActiveEpisodeSlots:
+    """Active-episode slot accounting and leader-first priority helpers (P1-2)."""
+
+    def test_trajectory_finished_releases_slots_and_wakes_admission(self):
+        """Individual TrajectoryFinished events free active slots without waiting
+        for an entire group to finish, while respecting max_inflight_groups and
+        max_buffered_groups."""
+
+        async def run():
+            cfg = _cfg(
+                rollout_batch_size=2,
+                max_inflight_groups=4,
+                max_buffered_groups=4,
+            )
+            with open_dict(cfg):
+                cfg.algorithm.group_size = 4
+                cfg.rollout_buffer.max_inflight_episodes = 8
+            with mock.patch.object(RolloutBuffer, "_build_dataloader"):
+                buf = RolloutBuffer(cfg, None)
+            buf.dataloader = None
+
+            g0, _ = buf.issue_group(0, "libero")
+            g1, _ = buf.issue_group(1, "libero")
+            assert buf.active_episodes() == 8
+            assert buf._admission_block_reason() == "inflight_limit"
+
+            admitted = False
+
+            async def wait_admit():
+                nonlocal admitted
+                await buf.wait_for_admission_slot()
+                admitted = True
+
+            waiter = asyncio.create_task(wait_admit())
+            # Finish 3 trajectories across g0 & g1 -> active=5, 5+4=9 > 8 (still blocked).
+            assert buf.record_trajectory_finished(g0, 0) is True
+            assert buf.record_trajectory_finished(g0, 1) is True
+            assert buf.record_trajectory_finished(g1, 0) is True
+            # Duplicate notification is idempotent.
+            assert buf.record_trajectory_finished(g0, 0) is False
+            await asyncio.sleep(0.05)
+            assert buf.active_episodes() == 5
+            assert not admitted
+
+            # 4th finished trajectory -> active=4, 4+4=8 <= 8 -> wakes admission!
+            assert buf.record_trajectory_finished(g1, 1) is True
+            await asyncio.wait_for(waiter, timeout=5)
+            assert admitted
+            assert buf.active_episodes() == 4
+
+            g2, _ = buf.issue_group(2, "libero")
+            assert buf.active_episodes() == 8
+            assert buf.inflight_groups() == 3
+            assert buf._admission_block_reason() == "inflight_limit"
+
+            # Complete g0 (had 2 remaining) and drop g1 (had 2 remaining) and g2 (4 remaining).
+            buf.record_result(
+                _result(group_id=g0, task_name="libero"),
+                _result(group_id=g0, task_name="libero").group_metadata(),
+            )
+            assert buf.active_episodes() == 6
+            # Late TrajectoryFinished for completed group is safely ignored.
+            assert buf.record_trajectory_finished(g0, 2) is False
+            assert buf.active_episodes() == 6
+
+            buf.drop_group(g1, "equal_reward", 1000, already_buffered=False)
+            assert buf.active_episodes() == 4
+            buf.drop_group(g2, "rpent_timeout", 1000, already_buffered=False)
+            assert buf.active_episodes() == 0
+
+        asyncio.run(run())
+
+    def test_worker_receive_handles_trajectory_finished(self):
+        """RolloutBufferWorker._run_receive processes TrajectoryFinished messages."""
+
+        async def run():
+            w = _make_worker(
+                rollout_batch_size=2,
+                max_inflight_groups=4,
+                max_buffered_groups=4,
+                task_name="libero",
+            )
+            w.buffer.group_size = 4
+            w.buffer.max_inflight_episodes = 4
+            g0, _ = w.buffer.issue_group(0, "libero")
+            assert w.buffer.active_episodes() == 4
+
+            agent_out = _QueueChannel()
+            rollout_ch = _QueueChannel()
+            recv_task = asyncio.create_task(w._run_receive(agent_out, rollout_ch))
+            try:
+                agent_out.put(TrajectoryFinished(group_id=g0, traj_index=0))
+                agent_out.put(TrajectoryFinished(group_id=g0, traj_index=1))
+                await asyncio.sleep(0.05)
+                assert w.buffer.active_episodes() == 2
+                assert w.buffer.inflight_groups() == 1
+                assert w.buffer.get_step_metrics()["active_episodes"] == 2
+            finally:
+                recv_task.cancel()
+                await asyncio.gather(recv_task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_multitask_max_inflight_episodes_per_task(self):
+        """Per-task episode cap blocks that task without deadlocking sibling tasks."""
+        cfg = _cfg(rollout_batch_size=2, max_inflight_groups=8, max_buffered_groups=8)
+        with open_dict(cfg):
+            cfg.algorithm.group_size = 4
+            cfg.rollout_buffer.min_groups_per_task = {"a": 1, "b": 1}
+            cfg.rollout_buffer.max_inflight_per_task = {"a": 4, "b": 4}
+            cfg.rollout_buffer.max_inflight_episodes_per_task = {"a": 4, "b": 8}
+        with mock.patch.object(RolloutBuffer, "_build_dataloader"):
+            buf = RolloutBuffer(cfg, None)
+        buf.dataloader = None
+
+        t1, reason = buf.select_next_task()
+        assert t1 == "a" and reason is None
+        g0, _ = buf.issue_group(0, "a")
+        # Task 'a' now has 4 active episodes (cap=4), so 'b' must be selected next.
+        t2, reason = buf.select_next_task()
+        assert t2 == "b" and reason is None
+        g1, _ = buf.issue_group(1, "b")
+        # 'b' still has 4/8 active episodes -> can admit a second 'b' group while 'a' stays capped.
+        t3, reason = buf.select_next_task()
+        assert t3 == "b" and reason is None
+        # Once all 4 trajectories of g0 finish, 'a' becomes eligible again.
+        for ti in range(4):
+            buf.record_trajectory_finished(g0, ti)
+        assert buf._task_active_episodes("a") == 0
+        # Buffer still needs 'a' floor -> 'a' is eligible now.
+        t4, reason = buf.select_next_task()
+        assert t4 == "a" and reason is None
+        buf.drop_group(g0, "equal_reward", 1000, already_buffered=False)
+        buf.drop_group(g1, "equal_reward", 1000, already_buffered=False)
+        assert buf.active_episodes() == 0
+
+    def test_max_inflight_episodes_validation(self):
+        """max_inflight_episodes smaller than group_size raises ValueError."""
+        cfg = _cfg(rollout_batch_size=2, max_inflight_groups=4, max_buffered_groups=4)
+        with open_dict(cfg):
+            cfg.algorithm.group_size = 8
+            cfg.rollout_buffer.max_inflight_episodes = 4
+        with mock.patch.object(RolloutBuffer, "_build_dataloader"):
+            with pytest.raises(ValueError, match="max_inflight_episodes"):
+                RolloutBuffer(cfg, None)

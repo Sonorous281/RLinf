@@ -241,6 +241,55 @@ def test_validate_sim_pool_capacity(second):
         )
 
 
+def test_validate_sim_pool_capacity_respects_max_inflight_episodes() -> None:
+    from rlinf.agents.rpent.simulators import SimulatorSpec
+    from rlinf.runners.rpent_runner import validate_sim_pool_capacity
+
+    sims = {
+        "libero": SimulatorSpec(
+            name="libero",
+            endpoint="http://127.0.0.1:28561",
+            train_data_paths="/tmp/libero.jsonl",
+            rollout_groups=32,
+            sampling_groups=72,
+        ),
+    }
+    # Nominal demand is 72 * 8 = 576, but active-episode cap is 480.
+    statuses = validate_sim_pool_capacity(
+        simulators=sims,
+        default_endpoint=None,
+        sampling_groups=72,
+        group_size=8,
+        num_agent_workers=32,
+        episodes_per_worker=None,
+        max_inflight_episodes=480,
+        fetch_health=lambda ep: {
+            "ok": True,
+            "workers_total": 480,
+            "workers_idle": 480,
+        },
+    )
+    assert statuses["libero"]["required"] == 480
+
+    # Per-task cap tighter than global cap is honored too.
+    statuses2 = validate_sim_pool_capacity(
+        simulators=sims,
+        default_endpoint=None,
+        sampling_groups=72,
+        group_size=8,
+        num_agent_workers=32,
+        episodes_per_worker=None,
+        max_inflight_episodes=480,
+        max_inflight_episodes_per_task={"libero": 320},
+        fetch_health=lambda ep: {
+            "ok": True,
+            "workers_total": 320,
+            "workers_idle": 320,
+        },
+    )
+    assert statuses2["libero"]["required"] == 320
+
+
 def test_zero_base64_conversation_history_and_local_staging():
 
     from robots.rl.protocol.wire import (
@@ -2656,9 +2705,12 @@ def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path)
             assert validated.actor.optim.overlap_param_gather is True
             assert str(validated.actor.env_vars.CUDA_DEVICE_MAX_CONNECTIONS) == "1"
         if cfg_name == "train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu":
-            assert int(validated.rollout_buffer.max_inflight_groups) == 138
+            assert int(validated.rollout_buffer.max_inflight_groups) == 240
+            assert int(validated.rollout_buffer.max_inflight_episodes) == 1104
             assert int(validated.data.sampling_batch_size) == 138
             assert validated.rollout_buffer.difficulty_sampler.enabled is True
+            assert validated.session_server.early_close_trajectories is True
+            assert validated.session_server.notify_trajectory_finished is True
 
 
 def test_rpent_run_one_query_rolls_back_session_turns_on_retry():
@@ -2850,8 +2902,10 @@ def test_40gpu_4b_libero_async_configs_validate_cleanly(
     assert int(cfg.tools.rpent.image_size) == 1024
     assert int(cfg.data.rollout_batch_size) == 40
     assert int(cfg.data.sampling_batch_size) == 60
-    assert int(cfg.rollout_buffer.max_inflight_groups) == 60
-    assert int(cfg.rollout_buffer.max_buffered_groups) == 100
+    assert int(cfg.rollout_buffer.max_inflight_groups) == (120 if mtp_enabled else 60)
+    assert int(cfg.rollout_buffer.max_buffered_groups) == (160 if mtp_enabled else 100)
+    if mtp_enabled:
+        assert int(cfg.rollout_buffer.max_inflight_episodes) == 480
     assert int(cfg.algorithm.sampling_params.max_new_tokens) == 16384
     assert bool(cfg.agentloop.get("mask_truncated_turn", False)) is False
     assert int(cfg.actor.model.lm_head_chunk_size) == (1024 if mtp_enabled else 256)

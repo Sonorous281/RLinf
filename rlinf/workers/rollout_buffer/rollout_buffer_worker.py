@@ -34,6 +34,7 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupDelivery,
     GroupMetadata,
+    TrajectoryFinished,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
@@ -103,11 +104,25 @@ class RolloutBuffer:
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
         self.rollout_batch_size = cfg.data.rollout_batch_size
+        self.group_size = int(cfg.algorithm.group_size)
         self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
+        raw_max_ep = cfg.rollout_buffer.get("max_inflight_episodes", None)
+        self.max_inflight_episodes: Optional[int] = (
+            None if raw_max_ep is None else int(raw_max_ep)
+        )
+        if (
+            self.max_inflight_episodes is not None
+            and self.max_inflight_episodes < self.group_size
+        ):
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes ({self.max_inflight_episodes}) "
+                f"must be >= algorithm.group_size ({self.group_size})"
+            )
         self.min_groups_per_task: dict[str, int] = {}
         self.max_groups_per_task: dict[str, int] = {}
         self.max_inflight_per_task: dict[str, int] = {}
+        self.max_inflight_episodes_per_task: dict[str, int] = {}
         self.max_buffered_per_task: dict[str, int] = {}
         self.task_names_order: list[str] = []
         self._init_task_quotas(cfg)
@@ -178,6 +193,7 @@ class RolloutBuffer:
         raw_min = cfg.rollout_buffer.get("min_groups_per_task", None)
         raw_max_grp = cfg.rollout_buffer.get("max_groups_per_task", None)
         raw_max_inf = cfg.rollout_buffer.get("max_inflight_per_task", None)
+        raw_max_inf_ep = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
         raw_max_buf = cfg.rollout_buffer.get("max_buffered_per_task", None)
         if raw_min is not None:
             raw_min = OmegaConf.to_container(raw_min, resolve=True)
@@ -188,6 +204,17 @@ class RolloutBuffer:
         if raw_max_inf is not None:
             raw_max_inf = OmegaConf.to_container(raw_max_inf, resolve=True)
             self.max_inflight_per_task = {str(k): int(v) for k, v in raw_max_inf.items()}
+        if raw_max_inf_ep is not None:
+            raw_max_inf_ep = OmegaConf.to_container(raw_max_inf_ep, resolve=True)
+            self.max_inflight_episodes_per_task = {
+                str(k): int(v) for k, v in raw_max_inf_ep.items()
+            }
+            for task_k, ep_cap in self.max_inflight_episodes_per_task.items():
+                if ep_cap < self.group_size:
+                    raise ValueError(
+                        f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}]="
+                        f"{ep_cap} must be >= algorithm.group_size ({self.group_size})"
+                    )
         if raw_max_buf is not None:
             raw_max_buf = OmegaConf.to_container(raw_max_buf, resolve=True)
             self.max_buffered_per_task = {str(k): int(v) for k, v in raw_max_buf.items()}
@@ -224,6 +251,10 @@ class RolloutBuffer:
             for label, mapping in (
                 ("max_groups_per_task", self.max_groups_per_task),
                 ("max_buffered_per_task", self.max_buffered_per_task),
+                (
+                    "max_inflight_episodes_per_task",
+                    self.max_inflight_episodes_per_task,
+                ),
             ):
                 extra = sorted(set(mapping.keys()) - sim_names)
                 if extra:
@@ -315,6 +346,10 @@ class RolloutBuffer:
                 "sample_drop_counts": {},
                 # Drops since the last release, by reason.
                 "drops_since_release": {},
+                # Active (not-yet-finished) trajectories across in-flight groups.
+                "active_episodes": 0,
+                # Finished traj indexes per in-flight group_id for idempotent release.
+                "finished_trajs": {},
             },
         )
 
@@ -420,6 +455,13 @@ class RolloutBuffer:
             for task in self.tasks.values()
         )
 
+    def active_episodes(self) -> int:
+        """Unfinished trajectories across all currently in-flight groups."""
+        return sum(task["active_episodes"] for task in self.tasks.values())
+
+    def _task_active_episodes(self, task_name: Optional[str]) -> int:
+        return self._task(task_name)["active_episodes"]
+
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
 
@@ -434,6 +476,11 @@ class RolloutBuffer:
         group finishes.
         """
         if self.inflight_groups() >= self._inflight_group_limit():
+            return "inflight_limit"
+        if (
+            self.max_inflight_episodes is not None
+            and self.active_episodes() + self.group_size > self.max_inflight_episodes
+        ):
             return "inflight_limit"
         if self.inflight_groups() + self._buffered_groups() >= (
             self.max_buffered_groups
@@ -476,6 +523,8 @@ class RolloutBuffer:
         self.next_group_id += 1
         task = self._task(task_name)
         task["num_issued_groups"] += 1
+        task["active_episodes"] += self.group_size
+        task["finished_trajs"][group_id] = set()
         self.group_tasks[group_id] = task_name
         self._step_issued_groups += 1
         task["group_sample_indices"][group_id] = sample_idx
@@ -483,6 +532,36 @@ class RolloutBuffer:
         if issue_version is not None:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
+
+    def record_trajectory_finished(self, group_id: int, traj_index: int) -> bool:
+        """Release one active-episode slot for a finished trajectory.
+
+        Idempotent across duplicate notifications and safe if the group has
+        already completed or been discarded. Wakes admission when a slot frees.
+        """
+        if group_id not in self.group_tasks:
+            return False
+        task = self._task(self.group_tasks[group_id])
+        done_set = task["finished_trajs"].get(group_id)
+        if (
+            done_set is None
+            or traj_index in done_set
+            or len(done_set) >= self.group_size
+        ):
+            return False
+        done_set.add(traj_index)
+        task["active_episodes"] = max(0, task["active_episodes"] - 1)
+        self._admission_event.set()
+        return True
+
+    def _release_group_active_episodes(
+        self, task: dict[str, Any], group_id: int
+    ) -> None:
+        """Release all remaining active-episode slots owned by ``group_id``."""
+        done_set = task["finished_trajs"].pop(group_id, None)
+        remaining = self.group_size - (len(done_set) if done_set is not None else 0)
+        if remaining > 0:
+            task["active_episodes"] = max(0, task["active_episodes"] - remaining)
 
     def _task_inflight(self, task_name: str) -> int:
         task = self._task(task_name)
@@ -523,6 +602,12 @@ class RolloutBuffer:
             buf = self._task_buffered(task_name)
             cap = self.max_inflight_per_task.get(task_name)
             if cap is not None and inf >= cap:
+                continue
+            ep_cap = self.max_inflight_episodes_per_task.get(task_name)
+            if (
+                ep_cap is not None
+                and self._task_active_episodes(task_name) + self.group_size > ep_cap
+            ):
                 continue
 
             req = self.min_groups_per_task.get(task_name, 0)
@@ -639,6 +724,7 @@ class RolloutBuffer:
         task["buffer"][group_id] = (metadata, result)
         task["arrival_order"][group_id] = self._arrival_seq
         task["num_finished_groups"] += 1
+        self._release_group_active_episodes(task, group_id)
         sample_idx = task["group_sample_indices"].get(group_id)
         if sample_idx is not None:
             sampler = (
@@ -687,6 +773,7 @@ class RolloutBuffer:
             task["arrival_order"].pop(group_id, None)
         else:
             task["num_finished_groups"] += 1
+            self._release_group_active_episodes(task, group_id)
         num_dropped = task["num_dropped_groups"]
         num_dropped[reason] = num_dropped.get(reason, 0) + 1
         drops = task["drops_since_release"]
@@ -861,6 +948,7 @@ class RolloutBuffer:
             "dropped_groups": self._step_dropped_groups,
             "inflight_groups": self.inflight_groups(),
             "inflight_group_limit": self._inflight_group_limit(),
+            "active_episodes": self.active_episodes(),
             "batch_issue_versions": self._step_batch_issue_versions,
             "batch_oldest_issue_version_ratio": self._step_batch_oldest_issue_version_ratio,
             "admission_wait_buffer_full": (
@@ -875,6 +963,8 @@ class RolloutBuffer:
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
+        if self.max_inflight_episodes is not None:
+            metrics["max_inflight_episodes"] = self.max_inflight_episodes
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
         if self.task_names_order:
@@ -884,6 +974,9 @@ class RolloutBuffer:
                 )
                 metrics[f"size/{task_name}"] = self._task_buffered(task_name)
                 metrics[f"inflight/{task_name}"] = self._task_inflight(task_name)
+                metrics[f"active_episodes/{task_name}"] = self._task_active_episodes(
+                    task_name
+                )
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
@@ -1117,6 +1210,11 @@ class RolloutBufferWorker(Worker):
         # dropped group returns its admission capacity and gets replaced.
         while True:
             result = await agent_output_channel.get(async_op=True).async_wait()
+            if isinstance(result, TrajectoryFinished):
+                self.buffer.record_trajectory_finished(
+                    result.group_id, result.traj_index
+                )
+                continue
             if isinstance(result, DiscardedGroup):
                 # The session server already released (or never wrote) the
                 # payload of a group it discarded, so this path must not.

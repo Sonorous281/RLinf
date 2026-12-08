@@ -13,6 +13,32 @@ runner:
 algorithm:
   n_minibatches: 1
 
+rollout_buffer:
+  max_inflight_groups: 168
+  max_inflight_episodes: 672
+  max_buffered_groups: 296
+  max_inflight_per_task:
+    robolab: 28
+    robotwin: 32
+    robodojo: 24
+    maniskill: 28
+    libero: 32
+    metaworld: 24
+  max_inflight_episodes_per_task:
+    robolab: 112
+    robotwin: 128
+    robodojo: 96
+    maniskill: 112
+    libero: 128
+    metaworld: 96
+  max_buffered_per_task:
+    robolab: 60
+    robotwin: 60
+    robodojo: 48
+    maniskill: 52
+    libero: 56
+    metaworld: 40
+
 agentloop:
   mask_truncated_turn: false
   merge_prefix_turns: false

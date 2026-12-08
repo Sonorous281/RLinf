@@ -567,6 +567,10 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/inflight_group_limit"] = buffer_metrics[
                     "inflight_group_limit"
                 ]
+                if "active_episodes" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/active_episodes"] = buffer_metrics[
+                        "active_episodes"
+                    ]
                 rollout_metrics["rollout/buffer/issued_groups"] = buffer_metrics[
                     "issued_groups"
                 ]
@@ -593,7 +597,13 @@ class AsyncAgentRunner(AgentRunner):
                     # size/<env>, and inflight/<env>.
                     if (
                         key.startswith(
-                            ("dropped_", "batch_task_count/", "size/", "inflight/")
+                            (
+                                "dropped_",
+                                "batch_task_count/",
+                                "size/",
+                                "inflight/",
+                                "active_episodes/",
+                            )
                         )
                         and key != "dropped_groups"
                     ):

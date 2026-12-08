@@ -177,6 +177,183 @@ def balance_rollout_groups(
     return [owned[idx] for idx in partitions[rank]]
 
 
+def balance_dynamic_actor_batch(
+    batch: "DynamicActorBatch",
+    dp_group: ProcessGroup,
+    *,
+    balance_by_flops: bool = True,
+    flop_hidden_coeff: int | None = None,
+    equal_size: bool = False,
+    divisor: int = 1,
+    min_row_len: int = 1,
+) -> "DynamicActorBatch":
+    """Redistribute individual real sequence rows across DP ranks by FLOP load.
+
+    Intended to run on each actor minibatch *after* group-level advantages and
+    per-row loss scales have been computed (when individual rows no longer have
+    cross-row group dependencies). Only real rows (``_is_real_row != 0`` if
+    present, else all rows) participate in balancing; local rows remain in place
+    without serialization while remote rows travel once in variable-sized
+    all-to-all byte buffers. The balanced batches are then padded to a uniform
+    row count divisible by ``divisor`` with zero-loss dummy rows.
+    """
+    from rlinf.data.schema.actor_batch import pad_actor_batch_rows
+    from rlinf.utils.data_iter_utils import (
+        DEFAULT_FLOP_HIDDEN_COEFF,
+        estimate_sequence_flop_cost,
+        get_seqlen_balanced_partitions,
+    )
+
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    if world_size <= 1:
+        return batch
+
+    num_rows = len(batch["input_ids"])
+    is_real = batch.get("_is_real_row")
+    if is_real is not None:
+        real_indices = [i for i, flag in enumerate(is_real.tolist()) if int(flag) != 0]
+    else:
+        real_indices = list(range(num_rows))
+
+    if balance_by_flops:
+        coeff = (
+            DEFAULT_FLOP_HIDDEN_COEFF
+            if flop_hidden_coeff is None
+            else int(flop_hidden_coeff)
+        )
+        local_costs = [
+            estimate_sequence_flop_cost(
+                len(batch["input_ids"][i]), hidden_coeff=coeff
+            )
+            for i in real_indices
+        ]
+    else:
+        local_costs = [len(batch["input_ids"][i]) for i in real_indices]
+
+    costs: list[list[int] | None] = [None] * world_size
+    torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
+    all_costs = sum(costs, [])
+    total_real = len(all_costs)
+    if total_real < world_size:
+        return batch
+
+    if equal_size and total_real % world_size == 0:
+        partitions = get_seqlen_balanced_partitions(
+            all_costs, k_partitions=world_size, equal_size=True
+        )
+    elif equal_size:
+        # Keep per-rank row counts within +/- 1 while balancing FLOP cost.
+        base, rem = divmod(total_real, world_size)
+        caps = [base + (1 if r < rem else 0) for r in range(world_size)]
+        order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
+        partitions = [[] for _ in range(world_size)]
+        loads = [0] * world_size
+        for item_idx in order:
+            target = min(
+                (r for r in range(world_size) if len(partitions[r]) < caps[r]),
+                key=lambda r: (loads[r], len(partitions[r]), r),
+            )
+            partitions[target].append(item_idx)
+            loads[target] += all_costs[item_idx]
+        partitions = [sorted(part) for part in partitions]
+    else:
+        # Pure FLOP greedy LPT with guaranteed >= 1 real row per DP rank.
+        order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
+        partitions = [[] for _ in range(world_size)]
+        loads = [0] * world_size
+        for rank_idx, item_idx in enumerate(order[:world_size]):
+            partitions[rank_idx].append(item_idx)
+            loads[rank_idx] += all_costs[item_idx]
+        for item_idx in order[world_size:]:
+            target = min(
+                range(world_size), key=lambda r: (loads[r], len(partitions[r]), r)
+            )
+            partitions[target].append(item_idx)
+            loads[target] += all_costs[item_idx]
+        partitions = [sorted(part) for part in partitions]
+
+    start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
+    destination = {
+        idx: target for target, part in enumerate(partitions) for idx in part
+    }
+
+    list_keys = [
+        k for k, v in batch.items() if isinstance(v, list) and len(v) == num_rows
+    ]
+    tensor_keys = [
+        k
+        for k, v in batch.items()
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == num_rows
+    ]
+    static_keys = [
+        k for k in batch.keys() if k not in list_keys and k not in tensor_keys
+    ]
+
+    def _extract_row(row_idx: int) -> dict:
+        row = {k: batch[k][row_idx] for k in list_keys}
+        for k in tensor_keys:
+            row[k] = batch[k][row_idx]
+        return row
+
+    outgoing = [[] for _ in range(world_size)]
+    owned: dict[int, dict] = {}
+    for local_pos, orig_idx in enumerate(real_indices):
+        gidx = start_idx + local_pos
+        target = destination[gidx]
+        row = _extract_row(orig_idx)
+        if target == rank:
+            owned[gidx] = row
+        else:
+            outgoing[target].append((gidx, row))
+
+    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
+    send_sizes = torch.tensor(
+        [len(data) for data in payloads], dtype=torch.int64, device=device
+    )
+    recv_sizes = torch.empty_like(send_sizes)
+    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
+    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
+    data = bytearray(b"".join(payloads))
+    send = (
+        torch.frombuffer(data, dtype=torch.uint8).to(device)
+        if data
+        else torch.empty(0, dtype=torch.uint8, device=device)
+    )
+    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+    torch.distributed.all_to_all_single(
+        recv, send, recv_counts, send_counts, group=dp_group
+    )
+    received = recv.cpu().numpy().tobytes()
+    offset = 0
+    for size in recv_counts:
+        if size:
+            owned.update(pickle.loads(received[offset : offset + size]))
+        offset += size
+
+    ordered = [owned[idx] for idx in partitions[rank]]
+    balanced: DynamicActorBatch = {}
+    for k in list_keys:
+        balanced[k] = [row[k] for row in ordered]
+    for k in tensor_keys:
+        balanced[k] = torch.stack([row[k] for row in ordered], dim=0)
+    for k in static_keys:
+        balanced[k] = batch[k]
+
+    return pad_actor_batch_rows(
+        balanced,
+        max(1, int(divisor)),
+        dp_group,
+        device,
+        min_row_len=min_row_len,
+    )
+
+
 def compute_rollout_metrics_dynamic(
     rollout_batch: "DynamicActorBatch",
     max_prompt_len: int,

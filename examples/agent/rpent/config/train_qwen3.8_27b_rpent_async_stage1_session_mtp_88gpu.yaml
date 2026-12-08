@@ -27,13 +27,24 @@ stage1_4env_88gpu_pools:
     sampling_episodes: 256
 
 rollout_buffer:
-  max_inflight_groups: 138
-  max_buffered_groups: 266
+  max_inflight_groups: 240
+  max_inflight_episodes: 1104
+  max_buffered_groups: 368
   max_inflight_per_task:
-    robolab: 36
-    maniskill: 34
-    libero: 36
-    metaworld: 32
+    robolab: 64
+    maniskill: 60
+    libero: 64
+    metaworld: 56
+  max_inflight_episodes_per_task:
+    robolab: 288
+    maniskill: 272
+    libero: 288
+    metaworld: 256
+  max_buffered_per_task:
+    robolab: 104
+    maniskill: 96
+    libero: 100
+    metaworld: 84
   difficulty_sampler:
     enabled: true
 

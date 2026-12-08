@@ -45,6 +45,7 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupMetadata,
     PayloadRef,
+    TrajectoryFinished,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
@@ -213,6 +214,9 @@ class SessionServerWorker(Worker):
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._routing_granularity = str(
             session_server_cfg.get("routing_granularity", "group")
+        )
+        self._notify_trajectory_finished = bool(
+            session_server_cfg.get("notify_trajectory_finished", False)
         )
 
         self._groups: dict[int, _GroupState] = {}
@@ -1496,7 +1500,14 @@ class SessionServerWorker(Worker):
         session.rewritten_turns.update(raw_rewritten)
 
         group.closed.add(session.traj_index)
-        await self._maybe_finalize(group)
+        completed = await self._maybe_finalize(group)
+        if (
+            self._notify_trajectory_finished
+            and not completed
+            and not group.finalized
+            and group.discard_reason is None
+        ):
+            await self._report_trajectory_finished(group.group_id, session.traj_index)
         return JSONResponse(content={})
 
     async def _reward(self, sid: str, body: dict) -> JSONResponse:
@@ -1748,6 +1759,26 @@ class SessionServerWorker(Worker):
             # The admission slot this record would have released leaks, and
             # so will every later group's: the agent_output_channel is dead.
             self._fail_serving(f"DiscardedGroup put for group {group_id}", exc)
+
+    async def _report_trajectory_finished(
+        self, group_id: int, traj_index: int
+    ) -> None:
+        """Report one finished trajectory so the buffer can release its episode slot."""
+        if self._agent_output_channel is None:
+            return
+        try:
+            work = self._agent_output_channel.put(
+                TrajectoryFinished(group_id=group_id, traj_index=traj_index),
+                async_op=True,
+            )
+            await asyncio.wait_for(
+                work.async_wait(), timeout=self._payload_put_timeout_s
+            )
+        except BaseException as exc:
+            self._fail_serving(
+                f"TrajectoryFinished put for group {group_id} traj {traj_index}",
+                exc,
+            )
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the HTTP server.

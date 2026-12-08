@@ -971,6 +971,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     # Metrics and training metadata
     # ------------------------------------------------------------------
 
+    def get_session_trajectory_extra_fields(
+        self, output: MultiAgentLoopOutput, answer: Any
+    ) -> dict | None:
+        del answer
+        return {"idx_to_sub_traj": [0] * len(output.single_turn_outputs)}
+
     def gen_extra_fields(self, task_results, answer):
         idx_to_sub_traj = [
             0 for result in task_results for _ in result.single_turn_outputs

@@ -3972,3 +3972,239 @@ def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
         dyn_ratio, torch.stack(active_mb_ratios).mean(), rtol=1e-6, atol=1e-6
     )
     assert dyn_real_ratio.item() == pytest.approx(5.0 / 7.0)
+
+
+def _row_dp_balance_worker(
+    rank: int, world_size: int, port: int, equal_size: bool, out_queue
+):
+    import torch.distributed as dist
+
+    from rlinf.utils.data_iter_utils import estimate_sequence_flop_cost
+    from rlinf.utils.distributed import balance_dynamic_actor_batch
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Rank 0: 4 heavy multimodal rows + 2 dummy rows; Rank 1: 6 light rows.
+        if rank == 0:
+            lengths = [80, 76, 72, 68, 1, 1]
+            real_flags = [1, 1, 1, 1, 0, 0]
+            row_ids = [100, 101, 102, 103, -1, -2]
+        else:
+            lengths = [12, 10, 14, 16, 18, 20]
+            real_flags = [1, 1, 1, 1, 1, 1]
+            row_ids = [200, 201, 202, 203, 204, 205]
+
+        batch = {
+            "input_ids": [
+                torch.full((L,), rid if rf else 0, dtype=torch.long)
+                for L, rid, rf in zip(lengths, row_ids, real_flags)
+            ],
+            "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+            "response_mask": [
+                torch.ones(L, dtype=torch.bool) if rf else torch.zeros(L, dtype=torch.bool)
+                for L, rf in zip(lengths, real_flags)
+            ],
+            "advantages": [
+                torch.full((L,), float(rid) * 0.01, dtype=torch.float32)
+                for L, rid in zip(lengths, row_ids)
+            ],
+            "loss_scales": [
+                torch.full((L,), 0.5 if rf else 0.0, dtype=torch.float32)
+                for L, rf in zip(lengths, real_flags)
+            ],
+            "multi_modal_inputs": [
+                {"pixel_values": torch.full((2, 3), float(rid))} if rf else None
+                for rid, rf in zip(row_ids, real_flags)
+            ],
+            "prompt_lengths": torch.tensor([L // 2 for L in lengths], dtype=torch.long),
+            "response_lengths": torch.tensor([L - L // 2 for L in lengths], dtype=torch.long),
+            "rewards": torch.tensor([float(rid) for rid in row_ids], dtype=torch.float32),
+            "_is_real_row": torch.tensor(real_flags, dtype=torch.int64),
+        }
+
+        balanced = balance_dynamic_actor_batch(
+            batch,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=64,
+            equal_size=equal_size,
+            divisor=1,
+            min_row_len=2,
+        )
+
+        out_real = balanced["_is_real_row"].tolist()
+        real_summaries = []
+        flop_sum = 0
+        for i, flag in enumerate(out_real):
+            if flag:
+                seq = balanced["input_ids"][i]
+                rid = int(seq[0].item())
+                mm_val = float(balanced["multi_modal_inputs"][i]["pixel_values"][0, 0].item())
+                adv_val = float(balanced["advantages"][i][0].item())
+                rew_val = float(balanced["rewards"][i].item())
+                real_summaries.append((rid, len(seq), mm_val, round(adv_val, 4), rew_val))
+                flop_sum += estimate_sequence_flop_cost(len(seq), hidden_coeff=64)
+            else:
+                assert balanced["multi_modal_inputs"][i] is None
+                assert not bool(balanced["response_mask"][i].any().item())
+                assert len(balanced["input_ids"][i]) == 2
+
+        out_queue.put((rank, len(balanced["input_ids"]), flop_sum, real_summaries))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("equal_size", [False, True])
+def test_balance_dynamic_actor_batch_flop_and_multimodal_conservation(equal_size: bool):
+    """Row-level DP balancing equalizes FLOPs across DP ranks while conserving
+    every real row's tokens, advantages, rewards, and multimodal payloads."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(
+        _row_dp_balance_worker,
+        args=(2, port, equal_size, q),
+        nprocs=2,
+        join=True,
+    )
+    results = sorted([q.get(), q.get()], key=lambda x: x[0])
+    (_, len0, flop0, rows0), (_, len1, flop1, rows1) = results
+
+    # Uniform padded length across DP ranks.
+    assert len0 == len1
+    # Before balancing: rank0 flops vs rank1 flops > 8x skew; after balancing: < 1.15x.
+    ratio = max(flop0, flop1) / max(1, min(flop0, flop1))
+    assert ratio < 1.15, f"Expected balanced FLOPs, got flop0={flop0}, flop1={flop1}, ratio={ratio:.3f}"
+
+    # Exact 1-to-1 multiset conservation of all 10 real rows and their multimodal tensors.
+    all_rows = sorted(rows0 + rows1, key=lambda x: x[0])
+    expected = sorted(
+        [
+            (100, 80, 100.0, 1.00, 100.0),
+            (101, 76, 101.0, 1.01, 101.0),
+            (102, 72, 102.0, 1.02, 102.0),
+            (103, 68, 103.0, 1.03, 103.0),
+            (200, 12, 200.0, 2.00, 200.0),
+            (201, 10, 201.0, 2.01, 201.0),
+            (202, 14, 202.0, 2.02, 202.0),
+            (203, 16, 203.0, 2.03, 203.0),
+            (204, 18, 204.0, 2.04, 204.0),
+            (205, 20, 205.0, 2.05, 205.0),
+        ],
+        key=lambda x: x[0],
+    )
+    assert all_rows == expected
+    if equal_size:
+        assert len(rows0) == 5 and len(rows1) == 5
+
+
+def _row_dp_grad_parity_worker(rank: int, world_size: int, port: int, out_queue):
+    import torch.distributed as dist
+
+    from rlinf.utils.distributed import balance_dynamic_actor_batch
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(42)
+        vocab = 32
+        hidden = 16
+        # Build deterministic per-rank skewed real rows.
+        all_rows = []
+        for idx, L in enumerate([24, 22, 20, 18, 6, 8, 10, 12]):
+            g = torch.Generator().manual_seed(1000 + idx)
+            toks = torch.randint(1, vocab, (L,), generator=g)
+            rmask = torch.zeros(L, dtype=torch.bool)
+            rmask[L // 2 :] = True
+            adv = torch.randn(L, generator=g)
+            lscale = torch.full((L,), 0.25 + 0.1 * (idx % 3))
+            all_rows.append((toks, rmask, adv, lscale))
+
+        local_slice = all_rows[:3] if rank == 0 else all_rows[3:]
+        local_batch = {
+            "input_ids": [r[0] for r in local_slice],
+            "attention_mask": [torch.ones(len(r[0]), dtype=torch.bool) for r in local_slice],
+            "response_mask": [r[1] for r in local_slice],
+            "advantages": [r[2] for r in local_slice],
+            "loss_scales": [r[3] for r in local_slice],
+            "_is_real_row": torch.ones(len(local_slice), dtype=torch.int64),
+        }
+
+        def _compute_dp_grad(batch_dict):
+            torch.manual_seed(7)
+            emb = torch.nn.Embedding(vocab, hidden)
+            head = torch.nn.Linear(hidden, 1)
+            real_flags = batch_dict["_is_real_row"].tolist()
+            local_real = sum(real_flags)
+            t_real = torch.tensor([float(local_real)])
+            dist.all_reduce(t_real, op=dist.ReduceOp.SUM)
+            global_real = t_real.item()
+            total_loss = torch.zeros((), dtype=torch.float32)
+            for i, flag in enumerate(real_flags):
+                if not flag:
+                    continue
+                h = emb(batch_dict["input_ids"][i])
+                pred = head(h).squeeze(-1)
+                mask = batch_dict["response_mask"][i].float()
+                row_loss = (
+                    (pred * batch_dict["advantages"][i] * batch_dict["loss_scales"][i] * mask).sum()
+                    / mask.sum().clamp_min(1.0)
+                )
+                total_loss = total_loss + row_loss
+            # Matches Megatron DDP mean across dp_size scaled by dp_size / global_real.
+            scaled = total_loss * (world_size / global_real)
+            scaled.backward()
+            grad = torch.cat([p.grad.detach().reshape(-1) for p in (*emb.parameters(), *head.parameters())])
+            dist.all_reduce(grad, op=dist.ReduceOp.SUM)
+            grad /= world_size
+            return grad
+
+        ref_grad = _compute_dp_grad(local_batch)
+        balanced = balance_dynamic_actor_batch(
+            local_batch,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=32,
+            equal_size=False,
+            divisor=1,
+            min_row_len=1,
+        )
+        bal_grad = _compute_dp_grad(balanced)
+        if rank == 0:
+            rel_err = (bal_grad - ref_grad).abs().max() / ref_grad.abs().max().clamp_min(1e-12)
+            cos = torch.nn.functional.cosine_similarity(bal_grad, ref_grad, dim=0)
+            out_queue.put((rel_err.item(), cos.item()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_balance_dynamic_actor_batch_gradient_parity():
+    """Row-level DP rebalancing preserves exact global real-row gradients."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_row_dp_grad_parity_worker, args=(2, port, q), nprocs=2, join=True)
+    rel_err, cos = q.get()
+    assert rel_err < 1e-6, f"Row-level DP balance gradient mismatch: rel_err={rel_err}"
+    assert cos > 0.999999, f"Row-level DP balance cosine mismatch: cos={cos}"

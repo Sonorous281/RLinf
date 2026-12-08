@@ -49,6 +49,7 @@ from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
 from rlinf.utils.distributed import (
+    balance_dynamic_actor_batch,
     compute_rollout_metrics_dynamic,
     masked_normalization,
     vocab_parallel_entropy_and_log_probs,
@@ -854,6 +855,16 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         with self.worker_timer("run_training"):
             training_metrics_list = []
             for idx, global_batch in enumerate(global_batches):
+                if (
+                    self.enable_dp_load_balance
+                    and dp_world_size > 1
+                    and dp_group is not None
+                    and torch.distributed.is_initialized()
+                ):
+                    with self.worker_timer("row_dp_balance"):
+                        global_batch = self._balance_minibatch_across_dp(
+                            global_batch, dp_group
+                        )
                 is_real_row = global_batch.pop("_is_real_row", None)
                 if self.cfg.algorithm.use_valid_token_scale:
                     self._setup_valid_token_scale(global_batch)
@@ -893,6 +904,47 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             clear_memory()
 
         return rollout_metrics, training_metrics_list
+
+    def _balance_minibatch_across_dp(
+        self,
+        global_batch: DynamicActorBatch,
+        dp_group: torch.distributed.ProcessGroup,
+    ) -> DynamicActorBatch:
+        """Rebalance real sequence rows across DP ranks by FLOP cost within a minibatch."""
+        need_mp_bcast = (
+            parallel_state.get_tensor_model_parallel_world_size() > 1
+            or parallel_state.get_pipeline_model_parallel_world_size() > 1
+            or parallel_state.get_context_parallel_world_size() > 1
+        )
+        if not need_mp_bcast or self.is_data_io_rank:
+            global_batch = balance_dynamic_actor_batch(
+                global_batch,
+                dp_group,
+                balance_by_flops=True,
+                flop_hidden_coeff=self._flop_hidden_coeff(),
+                equal_size=not self.enable_dynamic_batch_size,
+                divisor=self.cfg.actor.micro_batch_size,
+                min_row_len=self._dummy_row_len(),
+            )
+        else:
+            global_batch = None
+        if need_mp_bcast:
+            global_batch = self.broadcast(
+                global_batch,
+                groups=[
+                    (self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)
+                ],
+            )
+            global_batch = self.broadcast(
+                global_batch,
+                groups=[
+                    (
+                        self._group_name,
+                        parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS,
+                    )
+                ],
+            )
+        return global_batch
 
     def _compute_rollout_metrics(self, batch, rollout_metrics_compute_data_group):
         if rollout_metrics_compute_data_group is None:

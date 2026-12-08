@@ -2646,6 +2646,31 @@ def _validate_async_agent_cfg(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
         )
+    group_size = int(cfg.algorithm.group_size)
+    max_inflight_episodes = cfg.rollout_buffer.get("max_inflight_episodes", None)
+    if max_inflight_episodes is not None:
+        if isinstance(max_inflight_episodes, bool) or not isinstance(
+            max_inflight_episodes, int
+        ):
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes must be an int or null, "
+                f"found {max_inflight_episodes!r}."
+            )
+        if max_inflight_episodes < group_size:
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes ({max_inflight_episodes}) "
+                f"must be >= algorithm.group_size ({group_size})."
+            )
+    raw_ep_per_task = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+    if raw_ep_per_task is not None:
+        for task_k, ep_cap in OmegaConf.to_container(
+            raw_ep_per_task, resolve=True
+        ).items():
+            if isinstance(ep_cap, bool) or not isinstance(ep_cap, int) or ep_cap < group_size:
+                raise ValueError(
+                    f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}]="
+                    f"{ep_cap!r} must be an int >= algorithm.group_size ({group_size})."
+                )
     rollout_batch_size = cfg.data.get("rollout_batch_size", None)
     if rollout_batch_size is not None and (
         cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
@@ -3001,6 +3026,32 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.minimum_output_tokens = int(
             session_cfg.get("minimum_output_tokens", 0)
         )
+        active_ep_slots_configured = (
+            OmegaConf.select(cfg, "rollout_buffer.max_inflight_episodes", default=None)
+            is not None
+            or bool(
+                OmegaConf.select(
+                    cfg, "rollout_buffer.max_inflight_episodes_per_task", default=None
+                )
+            )
+        )
+        default_early_close = bool(
+            session_cfg.enable
+            and active_ep_slots_configured
+            and not session_cfg.verify_assembly
+        )
+        if session_cfg.get("early_close_trajectories", None) is None:
+            session_cfg.early_close_trajectories = default_early_close
+        else:
+            session_cfg.early_close_trajectories = bool(
+                session_cfg.early_close_trajectories
+            )
+        if session_cfg.get("notify_trajectory_finished", None) is None:
+            session_cfg.notify_trajectory_finished = default_early_close
+        else:
+            session_cfg.notify_trajectory_finished = bool(
+                session_cfg.notify_trajectory_finished
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
