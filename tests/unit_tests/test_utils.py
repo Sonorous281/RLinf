@@ -4660,7 +4660,7 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         monkeypatch.setattr(
             MegatronActor,
             "__init__",
-            lambda self, cfg, placement: setattr(self, "cfg", cfg),
+            lambda self, cfg, placement, *args, **kwargs: setattr(self, "cfg", cfg),
         )
         monkeypatch.setattr(
             MAMegatronActor, "_init_auto_scheduler", lambda self, role: None

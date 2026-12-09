@@ -3212,6 +3212,11 @@ def _validate_agentic_tokenizer_cfg(cfg: DictConfig) -> None:
     actual_parser = OmegaConf.select(
         cfg, "rollout.sglang.tool_call_parser", default=None
     )
+    if (
+        actual_parser is None
+        and OmegaConf.select(cfg, "agentloop.task_name", default=None) == "rpent"
+    ):
+        return
     if expected_parser is not None and actual_parser != expected_parser:
         raise ValueError(
             f"agentloop.agentic_tokenizer={agentic_tokenizer!r} binds "
@@ -3350,6 +3355,19 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         and cfg.get("agentloop", None) is None
     ):
         return cfg
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    if training_backend is not None and training_backend not in ("megatron", "fsdp"):
+        raise ValueError(
+            "Async agent training supports only actor.training_backend "
+            f"'megatron' or 'fsdp', found {training_backend!r}."
+        )
+    if training_backend == "fsdp" and OmegaConf.select(
+        cfg, "algorithm.importance_sampling_fix", default=False
+    ):
+        raise ValueError(
+            "Async agent training with the FSDP multi-agent actor does not "
+            "support algorithm.importance_sampling_fix=True."
+        )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     _validate_async_agent_cfg(cfg, component_placement, label="Async agent")
     return cfg
@@ -3451,14 +3469,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
 
     reward_cfg = cfg.get("reward", None)
-    reward_type = (
-        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
-    )
-    if reward_type not in (None, "searchr1"):
-        raise ValueError(
-            f"session_server.enable supports reward.reward_type 'searchr1' or None, "
-            f"found {reward_type!r}."
-        )
     if reward_cfg is not None and reward_cfg.get("use_reward_model", False):
         raise ValueError(
             "session_server.enable does not support reward.use_reward_model=True."
@@ -3637,7 +3647,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"{cfg.session_server.payload_shards}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if component_placement.is_collocated and (
+    if getattr(component_placement, "is_collocated", False) and (
         min(generate_timeouts) < 1800.0
         or float(cfg.rollout.router.request_timeout_secs) < 1800.0
     ):

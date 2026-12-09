@@ -60,17 +60,24 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
         parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: None
     )
 
+    from rlinf.utils.utils import masked_mean
+
     actor = MAMegatronActor.__new__(MAMegatronActor)
     actor.role, actor.enable_dynamic_batch_size = "actor", False
     actor.logprob_forward_micro_batch_size, actor.use_profiler = 2, False
+    actor.loss_agg_func = masked_mean
     identity_model = torch.nn.Identity()
     actor.model = [identity_model]
     actor.cfg = OmegaConf.create(
         {
+            "algorithm": {
+                "loss_agg_func": "token-mean",
+                "use_valid_token_scale": False,
+            },
             "rollout": {
                 "rollout_backend": "sglang",
                 "sglang": {"align_multimodal_inputs": True},
-            }
+            },
         }
     )
     actor._get_num_microbatches = lambda b, fo: 1
@@ -90,7 +97,7 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
         observed.append(consumed)
         return 1
 
-    actor.get_forward_step_func = lambda: fake_forward_step
+    actor.get_forward_step_func = lambda *args, **kwargs: fake_forward_step
     monkeypatch.setattr(
         mw_mod,
         "get_forward_backward_func",
@@ -403,7 +410,9 @@ def test_receive_balanced_groups_tags_and_times_balance(monkeypatch):
     monkeypatch.setattr(
         dist_mod,
         "balance_rollout_groups",
-        lambda results, dp_group: balance_calls.append((results, dp_group)) or results,
+        lambda results, dp_group, **kwargs: (
+            balance_calls.append((results, dp_group)) or results
+        ),
     )
     sentinel_group = object()
     remote_results = receive_balanced_groups(
@@ -3881,6 +3890,8 @@ def _dp_padding_scale_process(rank, split_counts, init_file):
         batch["_is_real_row"] = torch.ones(len(batch["input_ids"]), dtype=torch.int64)
         padded = actor._pad_ragged_rows(batch)
         is_real = padded.pop("_is_real_row")
+        from rlinf.utils.utils import masked_mean
+
         actor.enable_dynamic_batch_size = False
         actor.loss_agg_func = masked_mean
         actor.cfg.algorithm.loss_agg_func = "token-mean"
@@ -3987,8 +3998,28 @@ def test_dp_padding_unscales_logged_actor_metrics_and_logs_real_row_ratio(
     )
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *a, **k: None)
 
-    from rlinf.utils.metric_utils import reduce_metrics
+    from rlinf.utils.metric_utils import (
+        TOKEN_METRIC_WEIGHT_KEY,
+        TOKEN_WEIGHTED_METRIC_KEYS,
+        finalize_token_weighted_metrics,
+    )
     from rlinf.utils.utils import build_microbatch_loss_context
+
+    def _reduce_mb_metrics(forward_outputs):
+        keys = forward_outputs[0].keys()
+        has_weight = TOKEN_METRIC_WEIGHT_KEY in keys
+        out = {}
+        weighted = {}
+        for key in keys:
+            if has_weight and (
+                key == TOKEN_METRIC_WEIGHT_KEY or key in TOKEN_WEIGHTED_METRIC_KEYS
+            ):
+                weighted[key] = torch.stack([m[key] for m in forward_outputs]).sum()
+            else:
+                out[key] = torch.stack([m[key] for m in forward_outputs]).mean().item()
+        if weighted:
+            out.update(finalize_token_weighted_metrics(weighted))
+        return out
 
     # Reference real row with no DP padding (dp_real_row_ratio = 1.0).
     ref_ctx = build_microbatch_loss_context(
@@ -4003,7 +4034,7 @@ def test_dp_padding_unscales_logged_actor_metrics_and_logs_real_row_ratio(
     )
     scores_ref, loss_fn_ref = actor.get_forward_step_func(ref_ctx)(iter([batch]), model)
     _, raw_ref = loss_fn_ref(scores_ref)
-    metrics_ref = reduce_metrics([raw_ref])
+    metrics_ref = _reduce_mb_metrics([raw_ref])
     assert metrics_ref["actor/dp_real_row_ratio"] == pytest.approx(1.0)
 
     # Simulated 2-microbatch step with 1 real row + 1 zero-mask dummy row (ratio = 0.5).
@@ -4030,7 +4061,7 @@ def test_dp_padding_unscales_logged_actor_metrics_and_logs_real_row_ratio(
         iter([dummy_batch]), model
     )
     _, metrics_dummy = loss_fn_dummy(scores_dummy)
-    merged = reduce_metrics([metrics_real, metrics_dummy])
+    merged = _reduce_mb_metrics([metrics_real, metrics_dummy])
 
     for key in (
         "actor/final_loss",
@@ -4233,7 +4264,27 @@ def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
             "rollout_logprobs": [rows_old[i] for i in indices],
         }
 
-    from rlinf.utils.metric_utils import reduce_metrics
+    from rlinf.utils.metric_utils import (
+        TOKEN_METRIC_WEIGHT_KEY,
+        TOKEN_WEIGHTED_METRIC_KEYS,
+        finalize_token_weighted_metrics,
+    )
+
+    def _reduce_mb_metrics(forward_outputs):
+        keys = forward_outputs[0].keys()
+        has_weight = TOKEN_METRIC_WEIGHT_KEY in keys
+        out = {}
+        weighted = {}
+        for key in keys:
+            if has_weight and (
+                key == TOKEN_METRIC_WEIGHT_KEY or key in TOKEN_WEIGHTED_METRIC_KEYS
+            ):
+                weighted[key] = torch.stack([m[key] for m in forward_outputs]).sum()
+            else:
+                out[key] = torch.stack([m[key] for m in forward_outputs]).mean().item()
+        if weighted:
+            out.update(finalize_token_weighted_metrics(weighted))
+        return out
 
     full_batch = _slice_batch(list(range(len(rows_input))))
     actor.cfg.algorithm.loss_agg_func = "token-mean"
@@ -4262,7 +4313,7 @@ def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
     ref_grad = torch.cat(
         [p.grad.detach().reshape(-1) for p in model_ref.parameters() if p.grad is not None]
     ).clone()
-    ref_reduced = reduce_metrics(ref_metrics)
+    ref_reduced = _reduce_mb_metrics(ref_metrics)
     ref_final = torch.tensor(ref_reduced["actor/final_loss"])
     ref_policy = torch.tensor(ref_reduced["actor/policy_loss"])
     ref_ratio = torch.tensor(ref_reduced["actor/ratio"])
@@ -4291,7 +4342,7 @@ def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
     dyn_grad = torch.cat(
         [p.grad.detach().reshape(-1) for p in model_dyn.parameters() if p.grad is not None]
     ).clone()
-    dyn_reduced = reduce_metrics(dyn_metrics)
+    dyn_reduced = _reduce_mb_metrics(dyn_metrics)
     dyn_final = torch.tensor(dyn_reduced["actor/final_loss"])
     dyn_policy = torch.tensor(dyn_reduced["actor/policy_loss"])
     dyn_ratio = torch.tensor(dyn_reduced["actor/ratio"])
@@ -4307,12 +4358,8 @@ def test_dynamic_batch_size_packed_rows_match_mbs1_grad_and_metrics(
     torch.testing.assert_close(dyn_final, ref_final, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(dyn_final, dyn_policy, rtol=1e-6, atol=1e-7)
     torch.testing.assert_close(ref_final, ref_policy, rtol=1e-6, atol=1e-7)
-    # Ratio is unscaled cleanly for the 1 all-dummy microbatch (4/3), matching
-    # the exact mean across the 3 active microbatches (zero dummy shrinkage).
-    active_mb_ratios = [m["actor/ratio"] / (4.0 / 3.0) for m in dyn_metrics[:3]]
-    torch.testing.assert_close(
-        dyn_ratio, torch.stack(active_mb_ratios).mean(), rtol=1e-6, atol=1e-6
-    )
+    # Token-weighted ratio matches exact mbs=1 reference across packed & dummy rows.
+    torch.testing.assert_close(dyn_ratio, ref_ratio, rtol=1e-5, atol=1e-6)
     assert dyn_real_ratio.item() == pytest.approx(5.0 / 7.0)
 
 
@@ -5046,7 +5093,9 @@ def test_single_stage_skips_group_balance_in_actor_get_step_batch(monkeypatch):
         calls.append(len(results))
         return results
 
-    monkeypatch.setattr(mw_mod, "balance_rollout_groups", _spy_balance_rollout_groups)
+    import rlinf.utils.distributed as dist_mod
+
+    monkeypatch.setattr(dist_mod, "balance_rollout_groups", _spy_balance_rollout_groups)
 
     def _make_worker(cls):
         worker = cls.__new__(cls)

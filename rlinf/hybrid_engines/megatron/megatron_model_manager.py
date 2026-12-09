@@ -408,6 +408,22 @@ class MegatronModelManager:
                 if name in _mbridge_user_override_fields:
                     # Runtime/training field: user override is legitimate.
                     setattr(provider, name, getattr(self.transformer_config, name))
+            for name in (
+                "recompute_modules",
+                "persist_layer_norm",
+                "bias_activation_fusion",
+                "masked_softmax_fusion",
+                "apply_rope_fusion",
+                "fp8",
+                "fp8_recipe",
+                "fp8_param",
+            ):
+                if (
+                    name in provider_field_names
+                    and self._cfg.model.get(name, None) is not None
+                    and hasattr(self.transformer_config, name)
+                ):
+                    setattr(provider, name, getattr(self.transformer_config, name))
         else:
             for name in provider_field_names:
                 if hasattr(self.transformer_config, name):

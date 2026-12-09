@@ -850,10 +850,9 @@ def test_versioned_trajectory_records_and_staleness_metrics():
     from rlinf.utils.metric_utils import (
         VersionedTrajectoryRecord,
         compute_staleness_metrics,
+        extract_versioned_trajectory_records,
     )
-    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
-    actor = MAMegatronActor.__new__(MAMegatronActor)
     result = SimpleNamespace(
         version_start=[0, 1],
         version_end=[1, 1],
@@ -865,7 +864,7 @@ def test_versioned_trajectory_records_and_staleness_metrics():
             "rollout_weight_versions": [[0, 0, 1, 1], [1, 1, 1]],
         },
     )
-    records = actor._extract_versioned_trajectory_records([result])
+    records = extract_versioned_trajectory_records([result])
     assert records is not None
     assert len(records) == 2
     assert isinstance(records[0], VersionedTrajectoryRecord)

@@ -92,7 +92,8 @@ def test_agent_loop_sends_multimodal_request_metadata():
     assert request["image_spans"] == spans
 
     worker.session_server_client = object()
-    with pytest.raises(ValueError, match="session server transport"):
+    worker._verify_assembly = True
+    with pytest.raises(ValueError, match="verify_assembly"):
         asyncio.run(worker.generate(ids, {}, image_spans=spans))
 
 

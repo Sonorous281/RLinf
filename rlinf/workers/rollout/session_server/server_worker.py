@@ -1502,7 +1502,7 @@ class SessionServerWorker(Worker):
         group.closed.add(session.traj_index)
         completed = await self._maybe_finalize(group)
         if (
-            self._notify_trajectory_finished
+            getattr(self, "_notify_trajectory_finished", False)
             and not completed
             and not group.finalized
             and group.discard_reason is None

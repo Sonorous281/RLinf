@@ -419,7 +419,7 @@ class AgentLoopWorker(Worker):
                 prompt_ids, sampling_params, rollout_name, **multimodal
             )
         if self.session_server_client is not None:
-            if multimodal and self._verify_assembly:
+            if multimodal and getattr(self, "_verify_assembly", False):
                 raise ValueError(
                     "Aligned image inputs are not supported with session_server.verify_assembly=True."
                 )
