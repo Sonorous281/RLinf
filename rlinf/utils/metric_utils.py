@@ -190,8 +190,35 @@ def extract_versioned_trajectory_records(
         turn_rewards = [0.0] * num_trajectories
         turn_counts = [0] * num_trajectories
         token_weighted_version_start_sums = [0] * num_trajectories
+        extra_turn = getattr(rollout_result, "extra_fields_turn", None) or {}
+        versions = extra_turn.get("rollout_weight_versions")
+        calls = extra_turn.get("generate_calls")
+        response_mask = getattr(rollout_result, "response_mask", None)
+        sampled_sums = [0] * num_trajectories if versions is not None else None
         for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
             turn_tokens = rollout_result.response_lengths[turn_index]
+            if response_mask is not None:
+                turn_tokens = sum(response_mask[turn_index])
+            if sampled_sums is not None:
+                sampled = versions[turn_index]
+                if (
+                    response_mask is not None
+                    and len(sampled) == rollout_result.response_lengths[turn_index]
+                ):
+                    sampled = [
+                        version
+                        for version, valid in zip(
+                            sampled,
+                            response_mask[turn_index],
+                            strict=True,
+                        )
+                        if valid
+                    ]
+                if len(sampled) != turn_tokens:
+                    raise ValueError(
+                        "One sampled policy version is required per response token"
+                    )
+                sampled_sums[traj_index] += sum(sampled)
             version_start = rollout_result.version_start[turn_index]
             version_end = rollout_result.version_end[turn_index]
             earliest_versions[traj_index] = (
@@ -205,7 +232,7 @@ def extract_versioned_trajectory_records(
                 else max(completion_versions[traj_index], version_end)
             )
             generated_tokens[traj_index] += turn_tokens
-            call_counts[traj_index] += 1
+            call_counts[traj_index] += calls[turn_index] if calls is not None else 1
             cross_version_calls[traj_index] += int(version_start != version_end)
             turn_rewards[traj_index] += rollout_result.rewards[turn_index]
             turn_counts[traj_index] += 1
@@ -220,6 +247,9 @@ def extract_versioned_trajectory_records(
                     call_count=call_counts[traj_index],
                     cross_version_calls=cross_version_calls[traj_index],
                     reward=turn_rewards[traj_index] / max(turn_counts[traj_index], 1),
+                    sampled_token_version_sum=(
+                        sampled_sums[traj_index] if sampled_sums is not None else None
+                    ),
                     token_weighted_version_start_sum=(
                         token_weighted_version_start_sums[traj_index]
                     ),

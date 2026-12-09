@@ -500,13 +500,22 @@ class MegatronModelManager:
         provider = self.bridge.to_megatron_provider(load_weights=True)
         self._configure_mbridge_provider(provider)
         self.provider = provider
-        ddp_config = DistributedDataParallelConfig(
+        ddp_kwargs = dict(
             use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
             overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
             overlap_param_gather=self._cfg.optim.get("overlap_param_gather", False),
             check_for_nan_in_grad=True,
             grad_reduce_in_fp32=True,
+            pad_buckets_for_high_nccl_busbw=bool(
+                self._cfg.megatron.get("ddp_pad_buckets_for_high_nccl_busbw", False)
+            ),
+            average_in_collective=bool(
+                self._cfg.megatron.get("ddp_average_in_collective", False)
+            ),
         )
+        if self._cfg.megatron.get("ddp_bucket_size", None) is not None:
+            ddp_kwargs["bucket_size"] = self._cfg.megatron.ddp_bucket_size
+        ddp_config = DistributedDataParallelConfig(**ddp_kwargs)
         ddp_config.finalize()
 
         # Get Megatron Model

@@ -70,6 +70,7 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     actor.model = [identity_model]
     actor.cfg = OmegaConf.create(
         {
+            "actor": {"pack_traj": False},
             "algorithm": {
                 "loss_agg_func": "token-mean",
                 "use_valid_token_scale": False,
