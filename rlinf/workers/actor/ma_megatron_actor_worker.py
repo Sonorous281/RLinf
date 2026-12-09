@@ -382,11 +382,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 payload refs instead of inline results; held for the
                 duration of fetching this step's batch.
         """
+        import time as _time
+
+        _t_start = _time.perf_counter()
         self._payload_channels = payload_channels
         try:
             batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
+        _t_got_batch = _time.perf_counter()
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -445,8 +449,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         # Must be called after batch is retrieved, which is when rollout has stopped
         # Otherwise, loading model might cause OOM
+        _t_pre_onload = _time.perf_counter()
         self._load_weight_and_optimizer()
         self._training_setup()
+        _t_post_onload = _time.perf_counter()
+
+        # Exact token & quadratic seqlen statistics for accurate MFU telemetry
+        _local_tok_sum = float(sum(len(s) for s in batch["input_ids"]))
+        _local_quad_sum = float(sum(len(s) * len(s) for s in batch["input_ids"]))
+        _local_resp_tok_sum = float(sum(int(m.sum().item()) for m in batch["response_mask"]))
 
         group_size = int(self.cfg.algorithm.get("group_size", 1))
         dp_rank = parallel_state.get_data_parallel_rank()
@@ -557,7 +568,58 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 training_metrics_list.append(training_metrics)
 
         # Gather weights if overlap_param_gather before the next weight sync
+        _t_pre_gather = _time.perf_counter()
         self._gather_weights_among_dp()
+        _t_post_gather = _time.perf_counter()
+
+        # Record DP-synchronized max phase timings + exact global token sums so
+        # all DP ranks agree and M4 MFU/TPM metrics are exact.
+        if training_metrics_list:
+            role = getattr(self, "role", "actor")
+            _phase_device = (
+                "cpu"
+                if dp_group is None
+                or not torch.distributed.is_initialized()
+                or torch.distributed.get_backend(dp_group) == "gloo"
+                else self.torch_platform.current_device()
+            )
+            _phase_max = torch.tensor(
+                [
+                    _t_got_batch - _t_start,
+                    _t_pre_onload - _t_got_batch,
+                    _t_post_onload - _t_pre_onload,
+                    _t_post_gather - _t_pre_gather,
+                ],
+                dtype=torch.float64,
+                device=_phase_device,
+            )
+            _tok_sums = torch.tensor(
+                [_local_tok_sum, _local_quad_sum, _local_resp_tok_sum],
+                dtype=torch.float64,
+                device=_phase_device,
+            )
+            if (
+                dp_group is not None
+                and torch.distributed.is_initialized()
+                and dp_world_size > 1
+            ):
+                torch.distributed.all_reduce(
+                    _phase_max, op=torch.distributed.ReduceOp.MAX, group=dp_group
+                )
+                torch.distributed.all_reduce(
+                    _tok_sums, op=torch.distributed.ReduceOp.SUM, group=dp_group
+                )
+            training_metrics_list[-1].update(
+                {
+                    f"{role}/phase/get_batch_s": _phase_max[0].item(),
+                    f"{role}/phase/prep_adv_s": _phase_max[1].item(),
+                    f"{role}/phase/onload_s": _phase_max[2].item(),
+                    f"{role}/phase/gather_weights_s": _phase_max[3].item(),
+                    f"{role}/train_total_tokens": _tok_sums[0].item(),
+                    f"{role}/train_quad_seqlen_sum": _tok_sums[1].item(),
+                    f"{role}/train_resp_tokens": _tok_sums[2].item(),
+                }
+            )
 
         if fixed_ppo_targets:
             clear_memory()

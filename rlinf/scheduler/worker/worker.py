@@ -1291,16 +1291,23 @@ class Worker(metaclass=WorkerMeta):
         """
         return self._worker_address.get_parent_rank()
 
-    def acquire_free_port(self, max_port_num: Optional[int] = None):
+    def acquire_free_port(
+        self,
+        max_port_num: Optional[int] = None,
+        min_port_num: Optional[int] = None,
+    ):
         """Safely acquire a free port on the current node without causing conflicts within the node.
 
         Args:
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
                 derive a second port from this one and would overflow past 65535.
+            min_port_num (Optional[int]): Smallest acceptable port when probing a non-ephemeral range.
         """
         max_tries = 10000  # Retry up to 10000 times to find a free port
         for _ in range(max_tries):
-            port = Cluster.find_free_port(max_port_num)
+            port = Cluster.find_free_port(
+                max_port_num=max_port_num, min_port_num=min_port_num
+            )
             success = self._port_lock.acquire(port)
             if success:
                 return port

@@ -228,10 +228,13 @@ def _wait_for_http_health(
     )
 
 
-# sglang derives its gRPC port as ``port + SGLANG_GRPC_PORT_OFFSET`` and rejects
-# the result above 65535, so the HTTP port has to leave room for it.
+# Keep SGLang HTTP and dist ports below the Linux ephemeral port range
+# (32768..60999) and below local SimPool/Ray ports (28500+) so outbound
+# connections opened during the ~90s CUDA-graph startup cannot steal them,
+# while port + SGLANG_GRPC_PORT_OFFSET stays well below 65535.
 SGLANG_GRPC_PORT_OFFSET = 10000
-MAX_SGLANG_HTTP_PORT = 65535 - SGLANG_GRPC_PORT_OFFSET
+MIN_SGLANG_PORT = 15000
+MAX_SGLANG_HTTP_PORT = 27999
 
 
 class SGLangServerProcess:
@@ -314,7 +317,7 @@ class SGLangServerProcess:
         # the negotiated dist_init_addr.
         http_port = self._acquire_free_port(max_port_num=MAX_SGLANG_HTTP_PORT)
         if self._dist_init_addr is None:
-            dist_port = self._acquire_free_port()
+            dist_port = self._acquire_free_port(max_port_num=MAX_SGLANG_HTTP_PORT)
         else:
             dist_port = 0
 

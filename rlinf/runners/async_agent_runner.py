@@ -654,6 +654,94 @@ class AsyncAgentRunner(AgentRunner):
                     }
                     self.metric_logger.log(training_metrics, logging_steps + i)
 
+                # M4 core infra KPI telemetry (real-time per step).
+                m4_metrics: dict[str, float] = {}
+                step_s = float(time_metrics.get("step", 0.0) or 0.0)
+                wait_s = float(time_metrics.get("wait_data", 0.0) or 0.0)
+                train_s = float(time_metrics.get("training", 0.0) or 0.0)
+                rollout_gpus = max(int(self.component_placement.rollout_world_size), 1)
+                actor_gpus = max(int(self.component_placement.actor_world_size), 1)
+                last_train = actor_training_metrics[-1] if actor_training_metrics else {}
+                total_train_toks = float(last_train.get("actor/train_total_tokens", 0.0) or 0.0)
+                quad_seqlen_sum = float(last_train.get("actor/train_quad_seqlen_sum", 0.0) or 0.0)
+                resp_toks = float(last_train.get("actor/train_resp_tokens", 0.0) or 0.0)
+                if step_s > 0:
+                    m4_metrics["m4/ettr"] = min(1.0, (wait_s + train_s) / step_s)
+                active_ep = buffer_metrics.get(
+                    "active_episodes",
+                    float(buffer_metrics.get("inflight_groups", 0))
+                    * float(self.cfg.algorithm.get("group_size", 1)),
+                )
+                m4_metrics["m4/concurrent_traj_per_chip"] = float(active_ep) / rollout_gpus
+                completed_eps = float(agent_metrics.get("rpent/episodes", 0.0) or 0.0)
+                if completed_eps <= 0:
+                    completed_eps = float(
+                        self.cfg.data.rollout_batch_size
+                        + buffer_metrics.get("dropped_groups", 0)
+                    ) * float(self.cfg.algorithm.get("group_size", 1))
+                if step_s > 0:
+                    m4_metrics["m4/traj_per_chip_per_min"] = (
+                        completed_eps / rollout_gpus / (step_s / 60.0)
+                    )
+                if wait_s > 0:
+                    m4_metrics["m4/traj_per_chip_per_min_rollout"] = (
+                        completed_eps / rollout_gpus / (wait_s / 60.0)
+                    )
+                # Scale trained-batch tokens by total/kept group ratio to reflect
+                # all rollout trajectories generated this step (incl. filtered groups).
+                kept_groups = max(float(self.cfg.data.rollout_batch_size), 1.0)
+                gen_groups = kept_groups + float(buffer_metrics.get("dropped_groups", 0.0) or 0.0)
+                gen_ratio = gen_groups / kept_groups
+                if total_train_toks > 0:
+                    est_rollout_new_toks = total_train_toks * gen_ratio
+                    if wait_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_new"] = (
+                            est_rollout_new_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                    if step_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_step"] = (
+                            est_rollout_new_toks / rollout_gpus / (step_s / 60.0)
+                        )
+                    # Accurate model FLOPs for MFU (H100 BF16 peak = 989 TFLOPS):
+                    # 6 * N_active * T_total + 12 * L_full_attn * H * sum(S^2) + 6 * H * V * T_resp
+                    model_cfg = self.cfg.actor.get("model", None)
+                    if model_cfg is not None:
+                        L = int(model_cfg.get("num_layers", 32) or 32)
+                        H = int(model_cfg.get("hidden_size", 2560) or 2560)
+                        I = int(model_cfg.get("ffn_hidden_size", 4 * H) or 4 * H)
+                        V = int(model_cfg.get("padded_vocab_size", 0) or 0)
+                        n_h = int(model_cfg.get("num_attention_heads", 16) or 16)
+                        n_kv = int(model_cfg.get("num_query_groups", n_h) or n_h)
+                        head_dim = int(model_cfg.get("head_dim", H // max(n_h, 1)) or (H // max(n_h, 1)))
+                        is_qwen35 = str(model_cfg.get("model_type", "")) == "qwen3_5"
+                        # Qwen3.5 uses 1 full-attention layer every 4 layers (L//4), 3/4 GDN linear layers.
+                        l_full_attn = (L // 4) if is_qwen35 else L
+                        # Active per-layer params (SwiGLU 3*H*I + attn/GDN projections ~ 4*H^2).
+                        proj_params_per_layer = (
+                            2 * H * (n_h * head_dim)
+                            + 2 * H * (n_kv * head_dim)
+                            if not is_qwen35
+                            else 4 * H * H
+                        )
+                        n_active = L * (3 * H * I + proj_params_per_layer)
+                        # Standard MFU excludes activation recompute (6*N per token);
+                        # lm_head runs only on active response tokens in our chunked LM head.
+                        flops_dense = 6.0 * n_active * total_train_toks
+                        flops_attn = 12.0 * l_full_attn * (n_h * head_dim) * quad_seqlen_sum
+                        flops_lm_head = 6.0 * H * V * (resp_toks if resp_toks > 0 else total_train_toks)
+                        total_train_flops = flops_dense + flops_attn + flops_lm_head
+                        peak_flops_per_s = actor_gpus * 989e12
+                        if train_s > 0:
+                            m4_metrics["m4/train_mfu_total"] = total_train_flops / (peak_flops_per_s * train_s)
+                        fwd_bwd_s = sum(
+                            float(m.get("actor/phase/fwd_bwd_s", 0.0) or 0.0)
+                            for m in actor_training_metrics
+                        )
+                        if fwd_bwd_s > 0:
+                            m4_metrics["m4/train_mfu_fwd_bwd"] = total_train_flops / (peak_flops_per_s * fwd_bwd_s)
+                if m4_metrics:
+                    self.metric_logger.log(m4_metrics, logging_steps)
+
                 logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
 
                 logging_metrics.update(agent_metrics)

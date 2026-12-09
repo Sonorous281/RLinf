@@ -149,14 +149,41 @@ class Cluster:
         """Raised when there is a namespace conflict in Ray initialization."""
 
     @classmethod
-    def find_free_port(cls, max_port_num: Optional[int] = None):
+    def find_free_port(
+        cls,
+        max_port_num: Optional[int] = None,
+        min_port_num: Optional[int] = None,
+    ):
         """Find a free port on the node.
 
         Args:
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
-                derive a second port from this one and would overflow past 65535.
+                derive a second port from this one and would overflow past 65535, or to
+                stay below the Linux ephemeral port range (32768..60999).
+            min_port_num (Optional[int]): Smallest acceptable port when probing an explicit
+                non-ephemeral range ``[min_port_num, max_port_num]``.
         """
+        import random
         import socket
+
+        if min_port_num is not None or (
+            max_port_num is not None and max_port_num < 32768
+        ):
+            lo = 15000 if min_port_num is None else int(min_port_num)
+            hi = 27999 if max_port_num is None else int(max_port_num)
+            if lo > hi:
+                raise ValueError(f"Invalid port range [{lo}, {hi}].")
+            span = hi - lo + 1
+            start = random.randrange(span)
+            for offset in range(min(span, 2000)):
+                port = lo + ((start + offset) % span)
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.bind(("", port))
+                        return port
+                except OSError:
+                    continue
+            raise RuntimeError(f"Failed to find a free port in [{lo}, {hi}].")
 
         for _ in range(1000):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
