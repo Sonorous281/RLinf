@@ -49,9 +49,11 @@ from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
 from rlinf.utils.distributed import (
+    DynamicDPBalancePlan,
     balance_dynamic_actor_batch,
     compute_rollout_metrics_dynamic,
     masked_normalization,
+    unbalance_dynamic_row_tensors,
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
@@ -125,6 +127,11 @@ _DP_PADDING_SCALED_METRIC_KEYS: frozenset[str] = (
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     """The class for running the actor training using Megatron."""
+
+    # Actor performs single-stage row-level FLOP balancing right before GPU
+    # execution (in run_inference and run_training), avoiding redundant
+    # group-level cross-DP image serialization inside get_step_batch.
+    _balance_groups_in_get_step_batch: bool = False
 
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement, role="actor"
@@ -855,16 +862,26 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         with self.worker_timer("run_training"):
             training_metrics_list = []
             for idx, global_batch in enumerate(global_batches):
+                dp_balance_metrics: dict[str, float] = {}
                 if (
-                    self.enable_dp_load_balance
+                    getattr(self, "enable_dp_load_balance", False)
                     and dp_world_size > 1
                     and dp_group is not None
                     and torch.distributed.is_initialized()
                 ):
                     with self.worker_timer("row_dp_balance"):
-                        global_batch = self._balance_minibatch_across_dp(
-                            global_batch, dp_group
+                        global_batch, balance_plan = self._balance_batch_across_dp(
+                            global_batch,
+                            dp_group,
+                            equal_size=not self.enable_dynamic_batch_size,
+                            divisor=self.cfg.actor.micro_batch_size,
+                            pad_rows=True,
                         )
+                    role = getattr(self, "role", "actor")
+                    dp_balance_metrics = {
+                        f"{role}/dp_balance/{k}": v
+                        for k, v in balance_plan.metrics.items()
+                    }
                 is_real_row = global_batch.pop("_is_real_row", None)
                 if self.cfg.algorithm.use_valid_token_scale:
                     self._setup_valid_token_scale(global_batch)
@@ -895,6 +912,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     self._dp_real_row_ratio = 1.0
                     self._dp_is_real_row = None
                     self._dp_global_real_rows = None
+                if dp_balance_metrics:
+                    training_metrics.update(dp_balance_metrics)
                 training_metrics_list.append(training_metrics)
 
         # Gather weights if overlap_param_gather before the next weight sync
@@ -905,46 +924,70 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         return rollout_metrics, training_metrics_list
 
-    def _balance_minibatch_across_dp(
-        self,
-        global_batch: DynamicActorBatch,
-        dp_group: torch.distributed.ProcessGroup,
-    ) -> DynamicActorBatch:
-        """Rebalance real sequence rows across DP ranks by FLOP cost within a minibatch."""
-        need_mp_bcast = (
+    @staticmethod
+    def _need_mp_broadcast() -> bool:
+        return (
             parallel_state.get_tensor_model_parallel_world_size() > 1
             or parallel_state.get_pipeline_model_parallel_world_size() > 1
             or parallel_state.get_context_parallel_world_size() > 1
         )
+
+    def _broadcast_from_data_io(self, payload):
+        """Broadcast an object from each DP's data-I/O rank to its MP/CP peers."""
+        payload = self.broadcast(
+            payload,
+            groups=[(self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)],
+        )
+        payload = self.broadcast(
+            payload,
+            groups=[(self._group_name, parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS)],
+        )
+        return payload
+
+    def _balance_batch_across_dp(
+        self,
+        batch: DynamicActorBatch,
+        dp_group: torch.distributed.ProcessGroup,
+        *,
+        equal_size: bool,
+        divisor: int,
+        pad_rows: bool,
+    ) -> tuple[DynamicActorBatch, DynamicDPBalancePlan]:
+        """Rebalance real sequence rows across DP ranks by FLOP cost."""
+        need_mp_bcast = self._need_mp_broadcast()
         if not need_mp_bcast or self.is_data_io_rank:
-            global_batch = balance_dynamic_actor_batch(
-                global_batch,
+            result = balance_dynamic_actor_batch(
+                batch,
                 dp_group,
                 balance_by_flops=True,
                 flop_hidden_coeff=self._flop_hidden_coeff(),
-                equal_size=not self.enable_dynamic_batch_size,
-                divisor=self.cfg.actor.micro_batch_size,
+                equal_size=equal_size,
+                divisor=divisor,
                 min_row_len=self._dummy_row_len(),
+                pad_rows=pad_rows,
+                return_plan=True,
             )
         else:
-            global_batch = None
+            result = None
         if need_mp_bcast:
-            global_batch = self.broadcast(
-                global_batch,
-                groups=[
-                    (self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)
-                ],
-            )
-            global_batch = self.broadcast(
-                global_batch,
-                groups=[
-                    (
-                        self._group_name,
-                        parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS,
-                    )
-                ],
-            )
-        return global_batch
+            result = self._broadcast_from_data_io(result)
+        return result
+
+    def _unbalance_row_outputs_across_dp(
+        self,
+        rows: list[torch.Tensor],
+        plan: DynamicDPBalancePlan,
+        dp_group: torch.distributed.ProcessGroup,
+    ) -> list[torch.Tensor]:
+        """Restore balanced forward-only per-row outputs back to their owner DP ranks."""
+        need_mp_bcast = self._need_mp_broadcast()
+        if not need_mp_bcast or self.is_data_io_rank:
+            restored = unbalance_dynamic_row_tensors(rows, plan, dp_group)
+        else:
+            restored = None
+        if need_mp_bcast:
+            restored = self._broadcast_from_data_io(restored)
+        return restored
 
     def _compute_rollout_metrics(self, batch, rollout_metrics_compute_data_group):
         if rollout_metrics_compute_data_group is None:
@@ -1139,14 +1182,53 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         with self.worker_timer():
-            probabilities = self.inference_step(batch)
+            balance_plan: Optional[DynamicDPBalancePlan] = None
+            dp_group = None
+            infer_batch = batch
+            if (
+                getattr(self, "enable_dp_load_balance", False)
+                and torch.distributed.is_initialized()
+            ):
+                dp_group = parallel_state.get_data_parallel_group()
+                dp_world_size = parallel_state.get_data_parallel_world_size()
+                if dp_group is not None and dp_world_size > 1:
+                    infer_batch = {
+                        k: batch[k]
+                        for k in (
+                            "input_ids",
+                            "attention_mask",
+                            "position_ids",
+                            "multi_modal_inputs",
+                        )
+                        if k in batch
+                    }
+                    with self.worker_timer("row_dp_balance"):
+                        infer_batch, balance_plan = self._balance_batch_across_dp(
+                            infer_batch,
+                            dp_group,
+                            equal_size=not getattr(
+                                self, "enable_dynamic_batch_size", False
+                            ),
+                            divisor=1,
+                            pad_rows=False,
+                        )
+            probabilities = self.inference_step(infer_batch)
             reference = None
             if compute_ref_logprobs:
                 assert self.ref_policy_state_dict is not None, (
                     "ref_policy_state_dict must be set to compute ref_logprobs"
                 )
                 with cpu_weight_swap(self.model[0], self.ref_policy_state_dict):
-                    reference = self.inference_step(batch)
+                    reference = self.inference_step(infer_batch)
+            if balance_plan is not None and balance_plan.did_rebalance:
+                with self.worker_timer("row_dp_unbalance"):
+                    probabilities = self._unbalance_row_outputs_across_dp(
+                        probabilities, balance_plan, dp_group
+                    )
+                    if reference is not None:
+                        reference = self._unbalance_row_outputs_across_dp(
+                            reference, balance_plan, dp_group
+                        )
         offset = 0
         for result in results:
             end = offset + result.num_sequence

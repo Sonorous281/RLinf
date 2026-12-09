@@ -4208,3 +4208,781 @@ def test_balance_dynamic_actor_batch_gradient_parity():
     rel_err, cos = q.get()
     assert rel_err < 1e-6, f"Row-level DP balance gradient mismatch: rel_err={rel_err}"
     assert cos > 0.999999, f"Row-level DP balance cosine mismatch: cos={cos}"
+
+
+def test_compute_dp_balance_metrics_values():
+    """Verify before/after DP balance metrics including zero-row source ranks."""
+    from rlinf.utils.distributed import compute_dp_balance_metrics
+
+    costs_by_rank = [[1000, 1000], []]
+    seqlens_by_rank = [[100, 100], []]
+    partitions = [[0], [1]]
+
+    metrics = compute_dp_balance_metrics(costs_by_rank, seqlens_by_rank, partitions)
+    assert metrics["flop_max_over_mean_before"] == pytest.approx(2.0)
+    assert metrics["flop_max_over_mean_after"] == pytest.approx(1.0)
+    assert metrics["seqlen_max_over_mean_before"] == pytest.approx(2.0)
+    assert metrics["seqlen_max_over_mean_after"] == pytest.approx(1.0)
+    assert metrics["seqlen_minmax_diff_before"] == pytest.approx(200.0)
+    assert metrics["seqlen_minmax_diff_after"] == pytest.approx(0.0)
+    assert metrics["migrated_row_ratio"] == pytest.approx(0.5)
+
+
+def _row_dp_unbalance_roundtrip_worker(
+    rank: int, world_size: int, port: int, equal_size: bool, out_queue
+):
+    import torch.distributed as dist
+
+    from rlinf.utils.distributed import (
+        balance_dynamic_actor_batch,
+        unbalance_dynamic_row_tensors,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Rank 0 has 4 long VLM rows with multi_modal_inputs; rank 1 has 6 short
+        # text-only rows without the multi_modal_inputs key at all.
+        if rank == 0:
+            lengths = [96, 88, 80, 72]
+            ids = [torch.arange(100 + i, 100 + i + L, dtype=torch.long) for i, L in enumerate(lengths)]
+            local_batch = {
+                "input_ids": ids,
+                "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+                "multi_modal_inputs": [
+                    {"pixel_values": torch.full((2, 3), float(10 + i))}
+                    for i in range(len(lengths))
+                ],
+            }
+        else:
+            lengths = [10, 12, 14, 16, 18, 20]
+            ids = [torch.arange(500 + i, 500 + i + L, dtype=torch.long) for i, L in enumerate(lengths)]
+            local_batch = {
+                "input_ids": ids,
+                "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+            }
+
+        def _fake_forward(batch_dict) -> list[torch.Tensor]:
+            mm_list = batch_dict.get("multi_modal_inputs")
+            outputs = []
+            for idx, row_ids in enumerate(batch_dict["input_ids"]):
+                mm = mm_list[idx] if mm_list is not None else None
+                mm_bias = float(mm["pixel_values"][0, 0].item()) if mm is not None else 0.0
+                outputs.append(row_ids.to(torch.float32) * 0.1 + mm_bias)
+            return outputs
+
+        expected_outputs = _fake_forward(local_batch)
+
+        balanced, plan = balance_dynamic_actor_batch(
+            local_batch,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=64,
+            equal_size=equal_size,
+            divisor=1,
+            min_row_len=1,
+            pad_rows=False,
+            return_plan=True,
+        )
+        assert plan.did_rebalance is True
+        assert len(balanced["input_ids"]) == len(plan.partitions[rank])
+
+        balanced_outputs = _fake_forward(balanced)
+        restored_outputs = unbalance_dynamic_row_tensors(
+            balanced_outputs, plan, dist.group.WORLD
+        )
+
+        assert len(restored_outputs) == len(expected_outputs)
+        for got, want in zip(restored_outputs, expected_outputs, strict=True):
+            assert torch.equal(got, want)
+
+        out_queue.put((rank, plan.metrics))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("equal_size", [False, True])
+def test_balance_and_unbalance_dynamic_row_tensors_roundtrip(equal_size: bool):
+    """Balance + unbalance round-trip is bitwise exact across mixed VLM/text DP ranks."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(
+        _row_dp_unbalance_roundtrip_worker,
+        args=(2, port, equal_size, q),
+        nprocs=2,
+        join=True,
+    )
+    results = sorted([q.get(), q.get()], key=lambda x: x[0])
+    metrics0, metrics1 = results[0][1], results[1][1]
+    assert metrics0 == metrics1
+    assert metrics0["flop_max_over_mean_before"] > 1.7
+    assert metrics0["flop_max_over_mean_after"] < 1.15
+    assert metrics0["seqlen_minmax_diff_after"] < metrics0["seqlen_minmax_diff_before"]
+    assert 0.0 < metrics0["migrated_row_ratio"] <= 1.0
+
+
+def _row_dp_noop_small_batch_worker(rank: int, world_size: int, port: int, out_queue):
+    import torch.distributed as dist
+
+    from rlinf.utils.distributed import (
+        balance_dynamic_actor_batch,
+        unbalance_dynamic_row_tensors,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        if rank == 0:
+            local_batch = {
+                "input_ids": [torch.tensor([1, 2, 3, 4], dtype=torch.long)],
+                "attention_mask": [torch.ones(4, dtype=torch.bool)],
+            }
+            outputs = [torch.tensor([0.1, 0.2, 0.3, 0.4])]
+        else:
+            local_batch = {
+                "input_ids": [],
+                "attention_mask": [],
+            }
+            outputs = []
+
+        balanced, plan = balance_dynamic_actor_batch(
+            local_batch,
+            dist.group.WORLD,
+            pad_rows=False,
+            return_plan=True,
+        )
+        restored = unbalance_dynamic_row_tensors(outputs, plan, dist.group.WORLD)
+        assert plan.did_rebalance is False
+        assert balanced is local_batch
+        assert restored is outputs
+        out_queue.put((rank, plan.metrics))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_balance_dynamic_actor_batch_noop_when_fewer_rows_than_dp():
+    """When total real rows < dp_size, balance/unbalance cleanly no-op with valid metrics."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_row_dp_noop_small_batch_worker, args=(2, port, q), nprocs=2, join=True)
+    results = sorted([q.get(), q.get()], key=lambda x: x[0])
+    metrics = results[0][1]
+    assert metrics["migrated_row_ratio"] == pytest.approx(0.0)
+    assert metrics["flop_max_over_mean_before"] == pytest.approx(
+        metrics["flop_max_over_mean_after"]
+    )
+
+
+def _run_inference_dp_balance_worker(rank: int, world_size: int, port: int, out_queue):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from rlinf.workers import megatron_worker as mw_mod
+    from rlinf.workers.actor import ma_megatron_actor_worker as worker_mod
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        if rank == 0:
+            group_specs = [
+                ([100, 92, 84], 1000),
+                ([76, 68], 2000),
+            ]
+        else:
+            group_specs = [
+                ([12, 14, 16], 3000),
+                ([18, 20], 4000),
+            ]
+
+        results = []
+        all_ids = []
+        all_masks = []
+        all_rewards = []
+        for lengths, base in group_specs:
+            results.append(SimpleNamespace(num_sequence=len(lengths)))
+            for i, L in enumerate(lengths):
+                all_ids.append(torch.arange(base + i * 100, base + i * 100 + L, dtype=torch.long))
+                all_masks.append(torch.ones(L, dtype=torch.bool))
+                all_rewards.append(float(base + i))
+
+        batch = {
+            "input_ids": all_ids,
+            "attention_mask": all_masks,
+            "rewards": torch.tensor(all_rewards, dtype=torch.float32),
+            "idx_to_traj": list(range(len(all_ids))),
+        }
+
+        actor = MAMegatronActor.__new__(MAMegatronActor)
+        actor.enable_dp_load_balance = True
+        actor.enable_dynamic_batch_size = True
+        actor.is_data_io_rank = True
+        actor.model = [SimpleNamespace(scale=1.0)]
+        actor.ref_policy_state_dict = {"scale": 2.0}
+        actor.transformer_config = SimpleNamespace(
+            hidden_size=128, ffn_hidden_size=256, num_attention_heads=4, kv_channels=32
+        )
+        actor.worker_timer = lambda *args, **kwargs: nullcontext()
+        actor._load_weight_and_optimizer = lambda: None
+        actor.scheduler_offload_sync = lambda: None
+        actor.get_step_batch = lambda ch: (batch, results)
+
+        seen_batches = []
+
+        def _fake_inference_step(infer_batch):
+            seen_batches.append(infer_batch)
+            scale = actor.model[0].scale
+            return [row.to(torch.float32) * scale for row in infer_batch["input_ids"]]
+
+        actor.inference_step = _fake_inference_step
+        emitted = []
+        actor.put_result = lambda res, ch: emitted.append(res)
+
+        def _fake_weight_swap(model, ref_state):
+            class _Ctx:
+                def __enter__(self):
+                    self._prev = model.scale
+                    model.scale = ref_state["scale"]
+
+                def __exit__(self, exc_type, exc, tb):
+                    model.scale = self._prev
+
+            return _Ctx()
+
+        fake_ps = SimpleNamespace(
+            get_data_parallel_group=lambda: dist.group.WORLD,
+            get_data_parallel_world_size=lambda: world_size,
+            get_tensor_model_parallel_world_size=lambda: 1,
+            get_pipeline_model_parallel_world_size=lambda: 1,
+            get_context_parallel_world_size=lambda: 1,
+        )
+
+        with (
+            patch.object(worker_mod, "parallel_state", fake_ps),
+            patch.object(mw_mod, "parallel_state", fake_ps),
+            patch.object(worker_mod, "cpu_weight_swap", _fake_weight_swap),
+        ):
+            actor.run_inference(
+                input_channel=None, output_channel=None, compute_ref_logprobs=True
+            )
+
+        # Both policy and ref passes share the same balanced inference-only batch.
+        assert len(seen_batches) == 2
+        assert seen_batches[0] is seen_batches[1]
+        assert "rewards" not in seen_batches[0]
+        assert "idx_to_traj" not in seen_batches[0]
+
+        # Reconstructed results must match original per-rank rows exactly.
+        assert len(emitted) == len(results)
+        offset = 0
+        for res in emitted:
+            end = offset + res.num_sequence
+            for got_p, got_r, orig_ids in zip(
+                res.recomputed_logprobs,
+                res.ref_logprobs,
+                all_ids[offset:end],
+                strict=True,
+            ):
+                assert torch.equal(got_p, orig_ids.to(torch.float32) * 1.0)
+                assert torch.equal(got_r, orig_ids.to(torch.float32) * 2.0)
+            offset = end
+
+        local_tokens = sum(len(x) for x in seen_batches[0]["input_ids"])
+        out_queue.put((rank, local_tokens))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_run_inference_dp_load_balance_restores_recomputed_and_ref_logprobs():
+    """run_inference balances both policy and ref forward passes and restores exact rows."""
+    pytest.importorskip("megatron.core")
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_run_inference_dp_balance_worker, args=(2, port, q), nprocs=2, join=True)
+    results = sorted([q.get(), q.get()], key=lambda x: x[0])
+    tok0, tok1 = results[0][1], results[1][1]
+    # Before balancing: 420 vs 80 (5.25x skew); after balancing: close to 250 vs 250.
+    assert max(tok0, tok1) / max(1, min(tok0, tok1)) < 1.25
+
+
+def _run_training_dp_metrics_worker(rank: int, world_size: int, port: int, out_queue):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from rlinf.workers import megatron_worker as mw_mod
+    from rlinf.workers.actor import ma_megatron_actor_worker as worker_mod
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        lengths = [80, 72, 64] if rank == 0 else [12, 14, 16]
+        local_batch = {
+            "input_ids": [torch.ones(L, dtype=torch.long) for L in lengths],
+            "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+            "response_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+            "rollout_logprobs": [torch.zeros(L, dtype=torch.float32) for L in lengths],
+            "advantages": [torch.ones(L, dtype=torch.float32) for L in lengths],
+            "rewards": torch.ones(len(lengths), dtype=torch.float32),
+            "idx_to_traj": list(range(len(lengths))),
+        }
+
+        actor = MAMegatronActor.__new__(MAMegatronActor)
+        actor.role = "actor"
+        actor.enable_dp_load_balance = True
+        actor.enable_dynamic_batch_size = True
+        actor.is_data_io_rank = True
+        actor.num_train_steps = 1
+        actor.pack_traj = False
+        actor.use_profiler = False
+        actor.loss_scale_fns = []
+        actor.transformer_config = SimpleNamespace(
+            hidden_size=128, ffn_hidden_size=256, num_attention_heads=4, kv_channels=32
+        )
+        actor.cfg = SimpleNamespace(
+            critic={"use_critic_model": False},
+            algorithm=SimpleNamespace(
+                normalize_advantages=False,
+                group_size=1,
+                n_minibatches=1,
+                use_valid_token_scale=False,
+                get=lambda k, default=None: default,
+            ),
+            data=SimpleNamespace(rollout_batch_size=2),
+            actor=SimpleNamespace(seed=0, micro_batch_size=1),
+        )
+        actor.role_cfg = actor.cfg.actor
+        actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+        actor.worker_timer = lambda *args, **kwargs: nullcontext()
+        actor.get_step_batch = lambda ch: (local_batch, [])
+        actor.compute_advantages_and_returns = lambda b: b
+        actor.get_rollout_metrics_group = lambda b: None
+        actor._compute_rollout_metrics = lambda b, g: None
+        actor._compute_staleness_metrics = lambda r, v, g: None
+        actor._restore_source_normalization = lambda b, ctx: None
+        actor._load_weight_and_optimizer = lambda: None
+        actor._training_setup = lambda: None
+        actor._gather_weights_among_dp = lambda: None
+        actor.training_step = lambda b: {"actor/final_loss": 0.5}
+
+        fake_ps = SimpleNamespace(
+            get_data_parallel_group=lambda: dist.group.WORLD,
+            get_data_parallel_world_size=lambda: world_size,
+            get_data_parallel_rank=lambda: rank,
+            get_tensor_model_parallel_world_size=lambda: 1,
+            get_pipeline_model_parallel_world_size=lambda: 1,
+            get_context_parallel_world_size=lambda: 1,
+        )
+
+        with (
+            patch.object(worker_mod, "parallel_state", fake_ps),
+            patch.object(mw_mod, "parallel_state", fake_ps),
+            patch.object(worker_mod, "configure_batch_sizes", lambda **kwargs: None),
+            patch.object(
+                worker_mod,
+                "get_num_microbatches",
+                lambda: len(local_batch["input_ids"]),
+            ),
+        ):
+            # Capture actual minibatch length dynamically for get_num_microbatches.
+            seen_mb_len = [0]
+            orig_setup = actor._setup_dp_padding_loss_scale
+
+            def _capture_setup(is_real_row, local_total_rows):
+                seen_mb_len[0] = local_total_rows
+                return orig_setup(is_real_row, local_total_rows)
+
+            actor._setup_dp_padding_loss_scale = _capture_setup
+            with patch.object(
+                worker_mod, "get_num_microbatches", lambda: seen_mb_len[0]
+            ):
+                _, train_metrics_list = actor.run_training(input_channel=None)
+
+        out_queue.put((rank, train_metrics_list))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_run_training_emits_dp_balance_metrics():
+    """run_training attaches before/after DP balance metrics to each minibatch."""
+    pytest.importorskip("megatron.core")
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_run_training_dp_metrics_worker, args=(2, port, q), nprocs=2, join=True)
+    results = sorted([q.get(), q.get()], key=lambda x: x[0])
+    m0 = results[0][1][0]
+    m1 = results[1][1][0]
+    assert m0 == m1
+    expected_keys = {
+        "actor/dp_balance/flop_max_over_mean_before",
+        "actor/dp_balance/flop_max_over_mean_after",
+        "actor/dp_balance/seqlen_max_over_mean_before",
+        "actor/dp_balance/seqlen_max_over_mean_after",
+        "actor/dp_balance/seqlen_minmax_diff_before",
+        "actor/dp_balance/seqlen_minmax_diff_after",
+        "actor/dp_balance/migrated_row_ratio",
+        "actor/dp_balance/migrated_mb",
+        "actor/dp_balance/balance_time_s",
+    }
+    assert expected_keys.issubset(m0.keys())
+    assert m0["actor/dp_balance/flop_max_over_mean_before"] > m0[
+        "actor/dp_balance/flop_max_over_mean_after"
+    ]
+    assert m0["actor/dp_balance/seqlen_minmax_diff_after"] < m0[
+        "actor/dp_balance/seqlen_minmax_diff_before"
+    ]
+    assert 0.0 < m0["actor/dp_balance/migrated_row_ratio"] <= 1.0
+    assert m0["actor/dp_balance/migrated_mb"] > 0.0
+    assert m0["actor/dp_balance/balance_time_s"] >= 0.0
+
+
+def test_single_stage_skips_group_balance_in_actor_get_step_batch(monkeypatch):
+    """MAMegatronActor skips group-level DP balance in get_step_batch while mixin default keeps it."""
+    pytest.importorskip("megatron.core")
+    from contextlib import nullcontext
+
+    from rlinf.workers import megatron_worker as mw_mod
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
+
+    assert MAMegatronActor._balance_groups_in_get_step_batch is False
+    assert DynamicMegatronBatchMixin._balance_groups_in_get_step_batch is True
+
+    fake_ps = SimpleNamespace(
+        get_data_parallel_world_size=lambda: 2,
+        get_data_parallel_rank=lambda: 0,
+        get_data_parallel_group=lambda: "dp_group",
+        _MODEL_PARALLEL_GLOBAL_RANKS=[0],
+        _CONTEXT_PARALLEL_GLOBAL_RANKS=[0],
+    )
+    monkeypatch.setattr(mw_mod, "parallel_state", fake_ps)
+
+    calls = []
+
+    def _spy_balance_rollout_groups(results, dp_group, **kwargs):
+        calls.append(len(results))
+        return results
+
+    monkeypatch.setattr(mw_mod, "balance_rollout_groups", _spy_balance_rollout_groups)
+
+    def _make_worker(cls):
+        worker = cls.__new__(cls)
+        worker.enable_dp_load_balance = True
+        worker.is_data_io_rank = True
+        worker._group_name = "actor"
+        worker.cfg = OmegaConf.create(
+            {"data": {"rollout_batch_size": 2}, "algorithm": {"group_size": 1}}
+        )
+        worker.worker_timer = lambda *args, **kwargs: nullcontext()
+        worker.broadcast = lambda obj, groups=None: obj
+        worker._flop_hidden_coeff = lambda: 24576
+        worker._receive_rollout_result = lambda ch: DynamicRolloutResult(
+            num_sequence=1,
+            group_size=1,
+            idx_to_traj=[0],
+            input_ids=[[1, 2, 3]],
+            prompt_lengths=[1],
+            response_lengths=[2],
+            is_end=[True],
+            rewards=[1.0],
+        )
+        return worker
+
+    fake_channel = SimpleNamespace(is_local=False)
+
+    actor = _make_worker(MAMegatronActor)
+    actor_batch, _ = actor.get_step_batch(fake_channel)
+    assert calls == []
+    assert actor_batch["extra:source_dp"].tolist() == [0]
+
+    class _CriticLikeWorker(DynamicMegatronBatchMixin):
+        pass
+
+    critic_like = _make_worker(_CriticLikeWorker)
+    critic_batch, _ = critic_like.get_step_batch(fake_channel)
+    assert calls == [1]
+    assert critic_batch["extra:source_dp"].tolist() == [0]
+
+
+def _dp3_edge_cases_worker(
+    rank: int, world_size: int, port: int, equal_size: bool, out_queue
+):
+    import torch.distributed as dist
+
+    from rlinf.utils.distributed import (
+        balance_dynamic_actor_batch,
+        unbalance_dynamic_row_tensors,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Sub-case A: 7 real rows across 3 DP ranks (non-divisible) with rank 2 empty (0 rows).
+        if rank == 0:
+            lengths = [90, 82, 74, 66, 58]
+            ids = [torch.arange(100 + i * 100, 100 + i * 100 + L, dtype=torch.long) for i, L in enumerate(lengths)]
+        elif rank == 1:
+            lengths = [16, 20]
+            ids = [torch.arange(1000 + i * 100, 1000 + i * 100 + L, dtype=torch.long) for i, L in enumerate(lengths)]
+        else:
+            lengths = []
+            ids = []
+
+        batch_empty = {
+            "input_ids": ids,
+            "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lengths],
+        }
+        expected = [row.to(torch.float32) * 0.5 for row in ids]
+
+        balanced_a, plan_a = balance_dynamic_actor_batch(
+            batch_empty,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=64,
+            equal_size=equal_size,
+            pad_rows=False,
+            return_plan=True,
+        )
+        assert plan_a.did_rebalance is True
+        assert plan_a.all_rows_real is True
+        assert len(balanced_a["input_ids"]) >= 1
+        assert plan_a.metrics["migrated_mb"] > 0.0
+        assert plan_a.metrics["balance_time_s"] >= 0.0
+
+        bal_out = [row.to(torch.float32) * 0.5 for row in balanced_a["input_ids"]]
+        restored = unbalance_dynamic_row_tensors(bal_out, plan_a, dist.group.WORLD)
+        assert len(restored) == len(expected)
+        for got, want in zip(restored, expected, strict=True):
+            assert torch.equal(got, want)
+
+        # Sub-case B: all-dummy rank (rank 2 has 2 dummy rows, 0 real rows).
+        if rank == 0:
+            lens_b, flags_b = [60, 56, 52, 48], [1, 1, 1, 1]
+        elif rank == 1:
+            lens_b, flags_b = [14, 18, 22, 1], [1, 1, 1, 0]
+        else:
+            lens_b, flags_b = [1, 1], [0, 0]
+
+        batch_dummy = {
+            "input_ids": [torch.full((L,), rank * 10 + i + 1, dtype=torch.long) for i, L in enumerate(lens_b)],
+            "attention_mask": [torch.ones(L, dtype=torch.bool) for L in lens_b],
+            "_is_real_row": torch.tensor(flags_b, dtype=torch.int64),
+        }
+        balanced_b, plan_b = balance_dynamic_actor_batch(
+            batch_dummy,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=64,
+            equal_size=equal_size,
+            divisor=1,
+            pad_rows=True,
+            return_plan=True,
+        )
+        assert plan_b.did_rebalance is True
+        assert plan_b.all_rows_real is False
+        assert int(balanced_b["_is_real_row"].sum().item()) >= 1
+
+        # Calling unbalance_dynamic_row_tensors on a dummy-row plan must fail fast symmetrically.
+        raised = False
+        try:
+            unbalance_dynamic_row_tensors(
+                [torch.zeros(1)] * len(balanced_b["input_ids"]),
+                plan_b,
+                dist.group.WORLD,
+            )
+        except ValueError:
+            raised = True
+        assert raised is True
+
+        out_queue.put(
+            (
+                rank,
+                len(balanced_b["input_ids"]),
+                int(balanced_b["_is_real_row"].sum().item()),
+                plan_a.metrics,
+            )
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("equal_size", [False, True])
+def test_balance_and_unbalance_edge_cases_non_divisible_empty_and_all_dummy(
+    equal_size: bool,
+):
+    """DP=3 handles non-divisible real counts, empty ranks, all-dummy ranks, and fail-fast unbalance."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_dp3_edge_cases_worker, args=(3, port, equal_size, q), nprocs=3, join=True)
+    results = sorted([q.get() for _ in range(3)], key=lambda x: x[0])
+    padded_lens = [r[1] for r in results]
+    real_counts = [r[2] for r in results]
+    assert len(set(padded_lens)) == 1
+    assert sum(real_counts) == 7
+    assert all(c >= 1 for c in real_counts)
+    if equal_size:
+        assert sorted(real_counts) == [2, 2, 3]
+    assert results[0][3] == results[1][3] == results[2][3]
+
+
+def _row_dp_valid_token_scale_grad_worker(rank: int, world_size: int, port: int, out_queue):
+    import torch.distributed as dist
+
+    from rlinf.utils.distributed import balance_dynamic_actor_batch
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        vocab, hidden = 32, 16
+        all_rows = []
+        for idx, L in enumerate([28, 24, 20, 16, 6, 8, 10, 12]):
+            g = torch.Generator().manual_seed(2000 + idx)
+            toks = torch.randint(1, vocab, (L,), generator=g)
+            rmask = torch.zeros(L, dtype=torch.bool)
+            rmask[L // 3 :] = True
+            adv = torch.randn(L, generator=g)
+            all_rows.append((toks, rmask, adv))
+
+        local_slice = all_rows[:3] if rank == 0 else all_rows[3:]
+        local_batch = {
+            "input_ids": [r[0] for r in local_slice],
+            "attention_mask": [torch.ones(len(r[0]), dtype=torch.bool) for r in local_slice],
+            "response_mask": [r[1] for r in local_slice],
+            "advantages": [r[2] for r in local_slice],
+            "_is_real_row": torch.ones(len(local_slice), dtype=torch.int64),
+        }
+
+        def _compute_valid_token_scaled_grad(batch_dict):
+            torch.manual_seed(11)
+            emb = torch.nn.Embedding(vocab, hidden)
+            head = torch.nn.Linear(hidden, 1)
+            local_tokens = sum(
+                float(m.sum().item())
+                for m, flag in zip(
+                    batch_dict["response_mask"],
+                    batch_dict["_is_real_row"].tolist(),
+                    strict=True,
+                )
+                if flag
+            )
+            global_tokens_t = torch.tensor([local_tokens], dtype=torch.float64)
+            dist.all_reduce(global_tokens_t, op=dist.ReduceOp.SUM)
+            global_tokens = global_tokens_t.item()
+
+            # Mirrors use_valid_token_scale=True: token-mean per row scaled by
+            # (row_valid_tokens / global_valid_tokens) * dp_size * num_microbatches.
+            num_rows_local = len(batch_dict["input_ids"])
+            total_loss = torch.zeros((), dtype=torch.float32)
+            for i in range(num_rows_local):
+                if not int(batch_dict["_is_real_row"][i].item()):
+                    continue
+                h = emb(batch_dict["input_ids"][i])
+                pred = head(h).squeeze(-1)
+                mask = batch_dict["response_mask"][i].float()
+                row_valid = mask.sum()
+                row_mean = (pred * batch_dict["advantages"][i] * mask).sum() / row_valid.clamp_min(1.0)
+                total_loss = total_loss + row_mean * (row_valid / global_tokens) * world_size
+            (total_loss / world_size).backward()
+            grad = torch.cat([p.grad.detach().reshape(-1) for p in (*emb.parameters(), *head.parameters())])
+            dist.all_reduce(grad, op=dist.ReduceOp.SUM)
+            return grad
+
+        ref_grad = _compute_valid_token_scaled_grad(local_batch)
+        balanced = balance_dynamic_actor_batch(
+            local_batch,
+            dist.group.WORLD,
+            balance_by_flops=True,
+            flop_hidden_coeff=32,
+            equal_size=False,
+            divisor=1,
+            min_row_len=1,
+        )
+        bal_grad = _compute_valid_token_scaled_grad(balanced)
+        if rank == 0:
+            rel_err = (bal_grad - ref_grad).abs().max() / ref_grad.abs().max().clamp_min(1e-12)
+            cos = torch.nn.functional.cosine_similarity(bal_grad, ref_grad, dim=0)
+            out_queue.put((rel_err.item(), cos.item()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_balance_dynamic_actor_batch_valid_token_scale_gradient_parity():
+    """Row-level DP balancing preserves exact gradients under use_valid_token_scale=True."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_row_dp_valid_token_scale_grad_worker, args=(2, port, q), nprocs=2, join=True)
+    rel_err, cos = q.get()
+    assert rel_err < 1e-6, f"valid_token_scale DP balance gradient mismatch: rel_err={rel_err}"
+    assert cos > 0.999999, f"valid_token_scale DP balance cosine mismatch: cos={cos}"

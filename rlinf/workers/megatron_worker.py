@@ -1451,6 +1451,11 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
+    # Subclasses that perform single-stage row-level DP balancing before each
+    # GPU forward/backward pass (e.g. MAMegatronActor) override this to False so
+    # multimodal rollout groups are not serialized across DP ranks twice.
+    _balance_groups_in_get_step_batch: bool = True
+
     def ragged_model_inputs(
         self, batch: DynamicActorBatch, model: torch.nn.Module, rows: list[torch.Tensor]
     ) -> dict:
@@ -1514,7 +1519,11 @@ class DynamicMegatronBatchMixin:
                     result.extra_fields_train["source_dp"] = [
                         parallel_state.get_data_parallel_rank()
                     ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
+            if (
+                not channel.is_local
+                and self.enable_dp_load_balance
+                and self._balance_groups_in_get_step_batch
+            ):
                 with self.worker_timer("ragged_dp_balance"):
                     results = balance_rollout_groups(
                         results,

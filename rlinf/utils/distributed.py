@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import pickle
+import time
 from collections import UserDict
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
 
 import numpy as np
@@ -54,6 +56,112 @@ class _LazyParallelState:
 
 
 parallel_state = _LazyParallelState()
+
+
+def _all_to_all_pickled(
+    outgoing: list[list],
+    dp_group: ProcessGroup,
+) -> tuple[list, int]:
+    """Exchange variable-sized Python payloads across ``dp_group`` via byte all-to-all.
+
+    Returns:
+        ``(incoming_items, local_sent_bytes)`` where ``local_sent_bytes`` is the
+        total serialized payload size sent by this rank to remote DP peers.
+    """
+    payloads = [pickle.dumps(items, protocol=5) if items else b"" for items in outgoing]
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
+    send_sizes = torch.tensor(
+        [len(data) for data in payloads], dtype=torch.int64, device=device
+    )
+    recv_sizes = torch.empty_like(send_sizes)
+    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
+    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
+    local_sent_bytes = sum(send_counts)
+    data = bytearray(b"".join(payloads))
+    send = (
+        torch.frombuffer(data, dtype=torch.uint8).to(device)
+        if data
+        else torch.empty(0, dtype=torch.uint8, device=device)
+    )
+    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+    torch.distributed.all_to_all_single(
+        recv, send, recv_counts, send_counts, group=dp_group
+    )
+    received = recv.cpu().numpy().tobytes()
+    incoming: list = []
+    offset = 0
+    for size in recv_counts:
+        if size:
+            incoming.extend(pickle.loads(received[offset : offset + size]))
+        offset += size
+    return incoming, local_sent_bytes
+
+
+@dataclass(frozen=True)
+class DynamicDPBalancePlan:
+    """Routing plan and imbalance statistics for row-level DP balancing."""
+
+    did_rebalance: bool
+    orig_num_rows: int
+    orig_real_indices: list[int]
+    partitions: list[list[int]]
+    origin_rank: list[int]
+    origin_local_idx: list[int]
+    all_rows_real: bool = True
+    metrics: dict[str, float] = field(default_factory=dict)
+
+
+def compute_dp_balance_metrics(
+    costs_by_rank: Sequence[Sequence[int]],
+    seqlens_by_rank: Sequence[Sequence[int]],
+    partitions: Sequence[Sequence[int]],
+) -> dict[str, float]:
+    """Compute before/after DP FLOP and sequence-length balance statistics."""
+    world_size = len(costs_by_rank)
+    if world_size == 0:
+        return {}
+    all_costs = [c for rank_costs in costs_by_rank for c in rank_costs]
+    all_seqlens = [s for rank_lens in seqlens_by_rank for s in rank_lens]
+    total_real = len(all_costs)
+    if total_real == 0:
+        return {}
+
+    flops_before = [sum(c) for c in costs_by_rank]
+    flops_after = [sum(all_costs[i] for i in part) for part in partitions]
+    tokens_before = [sum(s) for s in seqlens_by_rank]
+    tokens_after = [sum(all_seqlens[i] for i in part) for part in partitions]
+
+    mean_flops = sum(flops_before) / world_size
+    mean_tokens = sum(tokens_before) / world_size
+
+    stayed = 0
+    start = 0
+    for rank_idx, rank_costs in enumerate(costs_by_rank):
+        end = start + len(rank_costs)
+        stayed += sum(1 for gidx in partitions[rank_idx] if start <= gidx < end)
+        start = end
+
+    return {
+        "flop_max_over_mean_before": (
+            max(flops_before) / mean_flops if mean_flops > 0 else 1.0
+        ),
+        "flop_max_over_mean_after": (
+            max(flops_after) / mean_flops if mean_flops > 0 else 1.0
+        ),
+        "seqlen_max_over_mean_before": (
+            max(tokens_before) / mean_tokens if mean_tokens > 0 else 1.0
+        ),
+        "seqlen_max_over_mean_after": (
+            max(tokens_after) / mean_tokens if mean_tokens > 0 else 1.0
+        ),
+        "seqlen_minmax_diff_before": float(max(tokens_before) - min(tokens_before)),
+        "seqlen_minmax_diff_after": float(max(tokens_after) - min(tokens_after)),
+        "migrated_row_ratio": 1.0 - (stayed / total_real),
+    }
 
 
 def balance_rollout_groups(
@@ -146,34 +254,8 @@ def balance_rollout_groups(
             owned[idx] = result
         else:
             outgoing[target].append((idx, result))
-    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
-    device = (
-        "cpu"
-        if torch.distributed.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
-    )
-    send_sizes = torch.tensor(
-        [len(data) for data in payloads], dtype=torch.int64, device=device
-    )
-    recv_sizes = torch.empty_like(send_sizes)
-    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
-    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
-    data = bytearray(b"".join(payloads))
-    send = (
-        torch.frombuffer(data, dtype=torch.uint8).to(device)
-        if data
-        else torch.empty(0, dtype=torch.uint8, device=device)
-    )
-    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
-    torch.distributed.all_to_all_single(
-        recv, send, recv_counts, send_counts, group=dp_group
-    )
-    received = recv.cpu().numpy().tobytes()
-    offset = 0
-    for size in recv_counts:
-        if size:
-            owned.update(pickle.loads(received[offset : offset + size]))
-        offset += size
+    incoming, _ = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
     return [owned[idx] for idx in partitions[rank]]
 
 
@@ -186,16 +268,19 @@ def balance_dynamic_actor_batch(
     equal_size: bool = False,
     divisor: int = 1,
     min_row_len: int = 1,
-) -> "DynamicActorBatch":
+    pad_rows: bool = True,
+    return_plan: bool = False,
+) -> "DynamicActorBatch | tuple[DynamicActorBatch, DynamicDPBalancePlan]":
     """Redistribute individual real sequence rows across DP ranks by FLOP load.
 
-    Intended to run on each actor minibatch *after* group-level advantages and
-    per-row loss scales have been computed (when individual rows no longer have
-    cross-row group dependencies). Only real rows (``_is_real_row != 0`` if
-    present, else all rows) participate in balancing; local rows remain in place
-    without serialization while remote rows travel once in variable-sized
-    all-to-all byte buffers. The balanced batches are then padded to a uniform
-    row count divisible by ``divisor`` with zero-loss dummy rows.
+    Used both after group-level advantage computation (in ``run_training``) and
+    around forward-only logprob passes (in ``run_inference``, paired with
+    :func:`unbalance_dynamic_row_tensors`). Only real rows (``_is_real_row != 0``
+    if present, else all rows) participate in balancing; local rows remain in
+    place without serialization while remote rows travel once in variable-sized
+    all-to-all byte buffers. When ``pad_rows`` is True, the balanced batches are
+    padded to a uniform row count divisible by ``divisor`` with zero-loss dummy
+    rows.
     """
     from rlinf.data.schema.actor_batch import pad_actor_batch_rows
     from rlinf.utils.data_iter_utils import (
@@ -206,16 +291,31 @@ def balance_dynamic_actor_batch(
 
     world_size = torch.distributed.get_world_size(dp_group)
     rank = torch.distributed.get_rank(dp_group)
-    if world_size <= 1:
-        return batch
-
+    start_time = time.perf_counter()
     num_rows = len(batch["input_ids"])
     is_real = batch.get("_is_real_row")
     if is_real is not None:
         real_indices = [i for i, flag in enumerate(is_real.tolist()) if int(flag) != 0]
     else:
         real_indices = list(range(num_rows))
+    local_all_real = len(real_indices) == num_rows
 
+    if world_size <= 1:
+        if return_plan:
+            noop_plan = DynamicDPBalancePlan(
+                did_rebalance=False,
+                orig_num_rows=num_rows,
+                orig_real_indices=real_indices,
+                partitions=[list(range(len(real_indices)))],
+                origin_rank=[0] * len(real_indices),
+                origin_local_idx=list(range(len(real_indices))),
+                all_rows_real=local_all_real,
+                metrics={},
+            )
+            return batch, noop_plan
+        return batch
+
+    local_seqlens = [len(batch["input_ids"][i]) for i in real_indices]
     if balance_by_flops:
         coeff = (
             DEFAULT_FLOP_HIDDEN_COEFF
@@ -223,19 +323,48 @@ def balance_dynamic_actor_batch(
             else int(flop_hidden_coeff)
         )
         local_costs = [
-            estimate_sequence_flop_cost(
-                len(batch["input_ids"][i]), hidden_coeff=coeff
-            )
-            for i in real_indices
+            estimate_sequence_flop_cost(seqlen, hidden_coeff=coeff)
+            for seqlen in local_seqlens
         ]
     else:
-        local_costs = [len(batch["input_ids"][i]) for i in real_indices]
+        local_costs = list(local_seqlens)
 
-    costs: list[list[int] | None] = [None] * world_size
-    torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
+    gathered: list[tuple[list[int], list[int], bool] | None] = [None] * world_size
+    torch.distributed.all_gather_object(
+        gathered, (local_costs, local_seqlens, local_all_real), group=dp_group
+    )
+    costs = [item[0] for item in gathered]
+    seqlens = [item[1] for item in gathered]
+    all_rows_real = all(item[2] for item in gathered)
     all_costs = sum(costs, [])
     total_real = len(all_costs)
+    origin_rank = [r for r, rank_costs in enumerate(costs) for _ in range(len(rank_costs))]
+    origin_local_idx = [
+        pos for rank_costs in costs for pos in range(len(rank_costs))
+    ]
     if total_real < world_size:
+        if return_plan:
+            identity_partitions: list[list[int]] = []
+            offset = 0
+            for rank_costs in costs:
+                identity_partitions.append(list(range(offset, offset + len(rank_costs))))
+                offset += len(rank_costs)
+            noop_metrics = compute_dp_balance_metrics(
+                costs, seqlens, identity_partitions
+            )
+            noop_metrics["migrated_mb"] = 0.0
+            noop_metrics["balance_time_s"] = 0.0
+            noop_plan = DynamicDPBalancePlan(
+                did_rebalance=False,
+                orig_num_rows=num_rows,
+                orig_real_indices=real_indices,
+                partitions=identity_partitions,
+                origin_rank=origin_rank,
+                origin_local_idx=origin_local_idx,
+                all_rows_real=all_rows_real,
+                metrics=noop_metrics,
+            )
+            return batch, noop_plan
         return batch
 
     if equal_size and total_real % world_size == 0:
@@ -307,51 +436,119 @@ def balance_dynamic_actor_batch(
         else:
             outgoing[target].append((gidx, row))
 
-    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
-    device = (
-        "cpu"
-        if torch.distributed.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
-    )
-    send_sizes = torch.tensor(
-        [len(data) for data in payloads], dtype=torch.int64, device=device
-    )
-    recv_sizes = torch.empty_like(send_sizes)
-    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
-    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
-    data = bytearray(b"".join(payloads))
-    send = (
-        torch.frombuffer(data, dtype=torch.uint8).to(device)
-        if data
-        else torch.empty(0, dtype=torch.uint8, device=device)
-    )
-    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
-    torch.distributed.all_to_all_single(
-        recv, send, recv_counts, send_counts, group=dp_group
-    )
-    received = recv.cpu().numpy().tobytes()
-    offset = 0
-    for size in recv_counts:
-        if size:
-            owned.update(pickle.loads(received[offset : offset + size]))
-        offset += size
+    incoming, local_sent_bytes = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
 
     ordered = [owned[idx] for idx in partitions[rank]]
     balanced: DynamicActorBatch = {}
-    for k in list_keys:
-        balanced[k] = [row[k] for row in ordered]
+    # Preserve optional list keys (e.g. multi_modal_inputs) when only a subset
+    # of DP ranks carry images.
+    all_list_keys = list(list_keys)
+    for row in ordered:
+        for k in row.keys():
+            if k not in all_list_keys and k not in tensor_keys:
+                all_list_keys.append(k)
+    for k in all_list_keys:
+        vals = [row.get(k) for row in ordered]
+        if k == "multi_modal_inputs" and all(v is None for v in vals):
+            continue
+        balanced[k] = vals
     for k in tensor_keys:
         balanced[k] = torch.stack([row[k] for row in ordered], dim=0)
     for k in static_keys:
         balanced[k] = batch[k]
 
-    return pad_actor_batch_rows(
-        balanced,
-        max(1, int(divisor)),
-        dp_group,
-        device,
-        min_row_len=min_row_len,
-    )
+    if pad_rows:
+        device = (
+            "cpu"
+            if torch.distributed.get_backend(dp_group) == "gloo"
+            else Worker.torch_platform.current_device()
+        )
+        balanced = pad_actor_batch_rows(
+            balanced,
+            max(1, int(divisor)),
+            dp_group,
+            device,
+            min_row_len=min_row_len,
+        )
+
+    if return_plan:
+        local_elapsed_s = time.perf_counter() - start_time
+        comm_stats: list[tuple[int, float] | None] = [None] * world_size
+        torch.distributed.all_gather_object(
+            comm_stats, (local_sent_bytes, local_elapsed_s), group=dp_group
+        )
+        metrics = compute_dp_balance_metrics(costs, seqlens, partitions)
+        metrics["migrated_mb"] = sum(item[0] for item in comm_stats) / (1024.0 * 1024.0)
+        metrics["balance_time_s"] = max(item[1] for item in comm_stats)
+        plan = DynamicDPBalancePlan(
+            did_rebalance=True,
+            orig_num_rows=num_rows,
+            orig_real_indices=real_indices,
+            partitions=partitions,
+            origin_rank=origin_rank,
+            origin_local_idx=origin_local_idx,
+            all_rows_real=all_rows_real,
+            metrics=metrics,
+        )
+        return balanced, plan
+    return balanced
+
+
+def unbalance_dynamic_row_tensors(
+    rows: list[torch.Tensor],
+    plan: DynamicDPBalancePlan,
+    dp_group: ProcessGroup,
+) -> list[torch.Tensor]:
+    """Restore per-row forward outputs back to their pre-balance DP rank and order.
+
+    Inverse of :func:`balance_dynamic_actor_batch` for lightweight 1D outputs
+    such as ``recomputed_logprobs`` or ``ref_logprobs``: only migrated output
+    tensors cross DP ranks; rows that stayed local are returned without copying.
+    Requires all pre-balance input rows to be real (no dummy rows), which is
+    validated symmetrically across DP ranks before any collective.
+    """
+    if not plan.all_rows_real:
+        raise ValueError(
+            "unbalance_dynamic_row_tensors requires all pre-balance rows to be "
+            "real (no dummy padding rows in the original batch)."
+        )
+    if not plan.did_rebalance:
+        return rows
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    if world_size <= 1:
+        return rows
+
+    assigned = plan.partitions[rank]
+    if len(rows) < len(assigned):
+        raise ValueError(
+            f"Expected at least {len(assigned)} balanced row outputs on DP rank {rank}, "
+            f"got {len(rows)}"
+        )
+
+    outgoing: list[list[tuple[int, torch.Tensor]]] = [[] for _ in range(world_size)]
+    owned: dict[int, torch.Tensor] = {}
+    for local_pos, gidx in enumerate(assigned):
+        row = rows[local_pos]
+        dst = plan.origin_rank[gidx]
+        dst_pos = plan.origin_local_idx[gidx]
+        if dst == rank:
+            owned[dst_pos] = row
+        else:
+            payload = row.detach().cpu() if torch.is_tensor(row) else row
+            outgoing[dst].append((dst_pos, payload))
+
+    incoming, _ = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
+
+    expected_real = len(plan.orig_real_indices)
+    if len(owned) != expected_real:
+        raise RuntimeError(
+            f"DP unbalance on rank {rank} recovered {len(owned)} rows, "
+            f"expected {expected_real}"
+        )
+    return [owned[pos] for pos in range(expected_real)]
 
 
 def compute_rollout_metrics_dynamic(
