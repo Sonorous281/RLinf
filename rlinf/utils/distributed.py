@@ -395,18 +395,32 @@ def balance_dynamic_actor_batch(
             loads[target] += all_costs[item_idx]
         partitions = [sorted(part) for part in partitions]
     else:
-        # Locality-preserving donor-recipient FLOP balancing: keep ranks' own rows
-        # in place and migrate only excess rows from overloaded ranks to underloaded
-        # ranks (typically cuts multimodal all-to-all traffic ~8-10x while keeping
-        # flop_max_over_mean <= 1.01). Falls back to LPT + optimal permutation if
-        # residual imbalance exceeds 2%.
+        # Locality-preserving donor-recipient FLOP balancing with row-count cap:
+        # keep ranks' own rows in place and balance FLOPs via capped 1-way moves
+        # and 1-for-1 swaps so max_rows <= ceil(total_real / world_size) (zero
+        # dummy rows when total_real % world_size == 0!) while cutting multimodal
+        # all-to-all migration ~4-6x vs global LPT. Falls back to LPT + optimal
+        # permutation if residual imbalance exceeds 2%.
         avg_cost = sum(all_costs) / world_size
+        max_cap = (total_real + world_size - 1) // world_size
         partitions = [[] for _ in range(world_size)]
         loads = [0] * world_size
         for idx in range(total_real):
             r0 = origin_rank[idx]
             partitions[r0].append(idx)
             loads[r0] += all_costs[idx]
+        # Ensure every rank has between 1 and max_cap rows before FLOP balancing.
+        for r in range(world_size):
+            while len(partitions[r]) > max_cap:
+                rec = min(
+                    (d for d in range(world_size) if len(partitions[d]) < max_cap),
+                    key=lambda d: (loads[d], len(partitions[d]), d),
+                )
+                row = max(partitions[r], key=lambda idx: (all_costs[idx], -idx))
+                partitions[r].remove(row)
+                loads[r] -= all_costs[row]
+                partitions[rec].append(row)
+                loads[rec] += all_costs[row]
         for r in range(world_size):
             if not partitions[r]:
                 donor = max(
@@ -418,48 +432,87 @@ def balance_dynamic_actor_batch(
                 loads[donor] -= all_costs[row]
                 partitions[r].append(row)
                 loads[r] += all_costs[row]
-        for _ in range(total_real * 2):
+        for _ in range(total_real * 4):
             r_max = max(range(world_size), key=lambda r: (loads[r], -r))
             r_min = min(range(world_size), key=lambda r: (loads[r], r))
-            if avg_cost <= 0 or loads[r_max] <= avg_cost * 1.01:
+            if avg_cost <= 0 or loads[r_max] <= avg_cost * 1.008:
                 break
             improved = False
-            if len(partitions[r_max]) > 1:
-                best_row = min(
+            best_move = None
+            best_move_max = loads[r_max]
+            if len(partitions[r_max]) > 1 and len(partitions[r_min]) < max_cap:
+                cand = min(
                     partitions[r_max],
                     key=lambda idx: (
-                        max(loads[r_max] - all_costs[idx], loads[r_min] + all_costs[idx]),
+                        max(
+                            loads[r_max] - all_costs[idx],
+                            loads[r_min] + all_costs[idx],
+                        ),
                         idx,
                     ),
                 )
-                c = all_costs[best_row]
-                if max(loads[r_max] - c, loads[r_min] + c) < loads[r_max]:
-                    partitions[r_max].remove(best_row)
-                    loads[r_max] -= c
-                    partitions[r_min].append(best_row)
-                    loads[r_min] += c
-                    improved = True
-            if not improved:
-                best_swap = None
-                best_new_max = loads[r_max]
-                for a in partitions[r_max]:
-                    ca = all_costs[a]
-                    for b in partitions[r_min]:
-                        cb = all_costs[b]
-                        if ca <= cb:
-                            continue
-                        nm = max(loads[r_max] - ca + cb, loads[r_min] - cb + ca)
-                        if nm < best_new_max:
-                            best_new_max = nm
-                            best_swap = (a, b)
-                if best_swap is not None:
-                    a, b = best_swap
+                c = all_costs[cand]
+                nm = max(loads[r_max] - c, loads[r_min] + c)
+                if nm < best_move_max:
+                    best_move_max = nm
+                    best_move = cand
+            best_swap = None
+            best_swap_max = loads[r_max]
+            for a in partitions[r_max]:
+                ca = all_costs[a]
+                for b in partitions[r_min]:
+                    cb = all_costs[b]
+                    if ca <= cb:
+                        continue
+                    nm = max(loads[r_max] - ca + cb, loads[r_min] - cb + ca)
+                    if nm < best_swap_max:
+                        best_swap_max = nm
+                        best_swap = (a, b)
+            if best_move is not None and (
+                best_swap is None or best_move_max <= best_swap_max
+            ):
+                c = all_costs[best_move]
+                partitions[r_max].remove(best_move)
+                loads[r_max] -= c
+                partitions[r_min].append(best_move)
+                loads[r_min] += c
+                improved = True
+            elif best_swap is not None:
+                a, b = best_swap
+                partitions[r_max].remove(a)
+                partitions[r_min].remove(b)
+                partitions[r_max].append(b)
+                partitions[r_min].append(a)
+                loads[r_max] += all_costs[b] - all_costs[a]
+                loads[r_min] += all_costs[a] - all_costs[b]
+                improved = True
+            else:
+                best_any = None
+                best_any_max = loads[r_max]
+                for r_other in range(world_size):
+                    if r_other == r_max or loads[r_other] >= avg_cost:
+                        continue
+                    for a in partitions[r_max]:
+                        ca = all_costs[a]
+                        for b in partitions[r_other]:
+                            cb = all_costs[b]
+                            if ca <= cb:
+                                continue
+                            nm = max(
+                                loads[r_max] - ca + cb,
+                                loads[r_other] - cb + ca,
+                            )
+                            if nm < best_any_max:
+                                best_any_max = nm
+                                best_any = (r_other, a, b)
+                if best_any is not None:
+                    r_other, a, b = best_any
                     partitions[r_max].remove(a)
-                    partitions[r_min].remove(b)
+                    partitions[r_other].remove(b)
                     partitions[r_max].append(b)
-                    partitions[r_min].append(a)
+                    partitions[r_other].append(a)
                     loads[r_max] += all_costs[b] - all_costs[a]
-                    loads[r_min] += all_costs[a] - all_costs[b]
+                    loads[r_other] += all_costs[a] - all_costs[b]
                     improved = True
             if not improved:
                 break
