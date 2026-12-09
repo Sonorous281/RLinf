@@ -267,6 +267,9 @@ class SessionServerWorker(Worker):
             "session_server/prefix_rewritten": 0,
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
+            "session_server/prompt_tokens_total": 0,
+            "session_server/cached_tokens_total": 0,
+            "session_server/output_tokens_total": 0,
             "session_server/payload_write_failed": 0,
         }
         self._setup_http_routes()
@@ -1078,6 +1081,17 @@ class SessionServerWorker(Worker):
         elapsed = asyncio.get_running_loop().time() - started
         self._metrics["session_server/forward_count"] += 1
         self._metrics["session_server/forward_time_total_s"] += elapsed
+        prompt_ids = body.get("input_ids")
+        if isinstance(prompt_ids, list):
+            self._metrics["session_server/prompt_tokens_total"] += len(prompt_ids)
+        if isinstance(result, dict):
+            out_ids = result.get("output_ids")
+            if isinstance(out_ids, list):
+                self._metrics["session_server/output_tokens_total"] += len(out_ids)
+            meta = result.get("meta_info") or {}
+            cached = meta.get("cached_tokens")
+            if isinstance(cached, (int, float)) and cached > 0:
+                self._metrics["session_server/cached_tokens_total"] += int(cached)
         return result
 
     # ------------------------------------------------------------------

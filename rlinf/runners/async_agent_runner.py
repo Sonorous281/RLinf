@@ -687,6 +687,33 @@ class AsyncAgentRunner(AgentRunner):
                     m4_metrics["m4/traj_per_chip_per_min_rollout"] = (
                         completed_eps / rollout_gpus / (wait_s / 60.0)
                     )
+                ss_prompt_toks = float(
+                    session_server_metrics.get("session_server/prompt_tokens_total", 0.0) or 0.0
+                )
+                ss_cached_toks = float(
+                    session_server_metrics.get("session_server/cached_tokens_total", 0.0) or 0.0
+                )
+                ss_output_toks = float(
+                    session_server_metrics.get("session_server/output_tokens_total", 0.0) or 0.0
+                )
+                if ss_prompt_toks > 0 or ss_output_toks > 0:
+                    io_toks = ss_prompt_toks + ss_output_toks
+                    uncached_toks = max(0.0, ss_prompt_toks - ss_cached_toks) + ss_output_toks
+                    if wait_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_io"] = (
+                            io_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                        m4_metrics["m4/rollout_tpm_per_chip_uncached"] = (
+                            uncached_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                    if step_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_io_step"] = (
+                            io_toks / rollout_gpus / (step_s / 60.0)
+                        )
+                    if ss_prompt_toks > 0:
+                        m4_metrics["m4/rollout_prefix_cache_hit_ratio"] = (
+                            ss_cached_toks / ss_prompt_toks
+                        )
                 # Scale trained-batch tokens by total/kept group ratio to reflect
                 # all rollout trajectories generated this step (incl. filtered groups).
                 kept_groups = max(float(self.cfg.data.rollout_batch_size), 1.0)
