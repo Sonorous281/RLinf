@@ -55,7 +55,7 @@ _CONFIG_DIR = str(
             {
                 "robolab",
                 "robotwin",
-                "robodojo",
+                "robouniverse",
                 "robopaint",
                 "maniskill",
                 "libero",
@@ -68,7 +68,7 @@ _CONFIG_DIR = str(
             {
                 "robolab",
                 "robotwin",
-                "robodojo",
+                "robouniverse",
                 "robopaint",
                 "maniskill",
                 "libero",
@@ -354,14 +354,14 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             6,
             24,
             6,
-            {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
+            {"robolab": 88, "robopaint": 168, "maniskill": 200, "libero": 240, "metaworld": 136},
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu",
             8,
             32,
             8,
-            {"robolab": 84, "robopaint": 168, "maniskill": 264, "libero": 396, "metaworld": 200},
+            {"robolab": 88, "robopaint": 168, "maniskill": 200, "libero": 240, "metaworld": 136},
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu",
@@ -369,13 +369,13 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             32,
             8,
             {
-                "robolab": 48,
-                "robotwin": 104,
-                "robodojo": 32,
-                "robopaint": 104,
+                "robolab": 64,
+                "robouniverse": 64,
+                "robotwin": 120,
+                "robopaint": 120,
                 "maniskill": 104,
-                "libero": 360,
-                "metaworld": 136,
+                "libero": 192,
+                "metaworld": 88,
             },
         ),
         (
@@ -384,50 +384,50 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             32,
             8,
             {
-                "robolab": 48,
-                "robotwin": 104,
-                "robodojo": 32,
-                "robopaint": 104,
+                "robolab": 72,
+                "robouniverse": 72,
+                "robotwin": 120,
+                "robopaint": 120,
                 "maniskill": 104,
-                "libero": 360,
-                "metaworld": 136,
+                "libero": 176,
+                "metaworld": 72,
             },
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu",
-            6,
-            24,
-            6,
-            {"robolab": 105, "robopaint": 180, "maniskill": 270, "libero": 396, "metaworld": 207},
+            8,
+            32,
+            8,
+            {"robolab": 44, "robopaint": 84, "maniskill": 100, "libero": 120, "metaworld": 68},
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_72gpu",
-            6,
-            24,
-            6,
+            8,
+            32,
+            8,
             {
-                "robolab": 72,
-                "robotwin": 144,
-                "robodojo": 32,
-                "robopaint": 144,
-                "maniskill": 144,
-                "libero": 356,
-                "metaworld": 136,
+                "robolab": 32,
+                "robouniverse": 32,
+                "robotwin": 60,
+                "robopaint": 60,
+                "maniskill": 52,
+                "libero": 96,
+                "metaworld": 44,
             },
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_72gpu",
-            6,
-            24,
-            6,
+            8,
+            32,
+            8,
             {
-                "robolab": 72,
-                "robotwin": 144,
-                "robodojo": 32,
-                "robopaint": 144,
-                "maniskill": 144,
-                "libero": 356,
-                "metaworld": 136,
+                "robolab": 36,
+                "robouniverse": 36,
+                "robotwin": 60,
+                "robopaint": 60,
+                "maniskill": 52,
+                "libero": 88,
+                "metaworld": 36,
             },
         ),
         (
@@ -435,7 +435,7 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             8,
             32,
             8,
-            {"robolab": 126, "robopaint": 180, "maniskill": 270, "libero": 396, "metaworld": 207},
+            {"robolab": 132, "robopaint": 252, "maniskill": 300, "libero": 360, "metaworld": 204},
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_88gpu",
@@ -443,13 +443,13 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             32,
             8,
             {
-                "robolab": 84,
-                "robotwin": 144,
-                "robodojo": 48,
-                "robopaint": 144,
-                "maniskill": 144,
-                "libero": 360,
-                "metaworld": 144,
+                "robolab": 96,
+                "robouniverse": 96,
+                "robotwin": 180,
+                "robopaint": 180,
+                "maniskill": 156,
+                "libero": 288,
+                "metaworld": 132,
             },
         ),
         (
@@ -458,13 +458,13 @@ def test_rpent_episode_error_pickle_and_scorer_5xx_retry_and_sample_dump(
             32,
             8,
             {
-                "robolab": 84,
-                "robotwin": 144,
-                "robodojo": 48,
-                "robopaint": 144,
-                "maniskill": 144,
-                "libero": 360,
-                "metaworld": 144,
+                "robolab": 108,
+                "robouniverse": 108,
+                "robotwin": 180,
+                "robopaint": 180,
+                "maniskill": 156,
+                "libero": 264,
+                "metaworld": 108,
             },
         ),
     ],
@@ -494,10 +494,11 @@ def test_pear_72gpu_and_88gpu_3stage_configs_validate_and_fit_physical_pools(
     non_isaac_max = sum(
         v
         for k, v in cfg.rollout_buffer.max_groups_per_task.items()
-        if k not in {"robolab", "robodojo"}
+        if k not in {"robolab", "robouniverse", "robodojo"}
     )
     assert non_isaac_max >= 128 - sum(
-        cfg.rollout_buffer.min_groups_per_task.get(k, 0) for k in ("robolab", "robodojo")
+        cfg.rollout_buffer.min_groups_per_task.get(k, 0)
+        for k in ("robolab", "robouniverse", "robodojo")
     )
 
     sims = mixed_simulators(cfg)
@@ -649,19 +650,20 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
             config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu"
         )
 
-    assert int(cfg_s2.runner.max_steps) == 145
+    assert int(cfg_s2.runner.max_steps) == 180
     assert int(cfg_s2.runner.save_interval) == 10
     assert bool(cfg_s2.rollout_buffer.difficulty_sampler.enabled) is True
     assert bool(cfg_s2.tools.rpent.store_images_on_disk) is True
     rp_s2 = [str(p) for p in cfg_s2.env.rpent.robopaint.train_data_paths]
     assert any("robopaint/stage1/train.jsonl" in p for p in rp_s2)
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s2)
-    lib_s2 = [str(p) for p in cfg_s2.env.rpent.libero.train_data_paths]
-    assert any("libero/libero_10.jsonl" in p for p in lib_s2)
-    _, save_145, end_145 = check_progress(145, 145, 0, int(cfg_s2.runner.save_interval), 0)
-    assert save_145 is True and end_145 is True
+    lib_s2 = cfg_s2.env.rpent.libero.train_data_paths
+    lib_s2_list = [str(lib_s2)] if isinstance(lib_s2, str) else [str(p) for p in lib_s2]
+    assert any("libero/stage23_train.jsonl" in p for p in lib_s2_list)
+    _, save_180, end_180 = check_progress(180, 180, 0, int(cfg_s2.runner.save_interval), 0)
+    assert save_180 is True and end_180 is True
 
-    assert int(cfg_s3.runner.max_steps) == 225
+    assert int(cfg_s3.runner.max_steps) == 260
     assert int(cfg_s3.runner.save_interval) == 10
     assert bool(cfg_s3.rollout_buffer.difficulty_sampler.enabled) is True
     assert bool(cfg_s3.tools.rpent.store_images_on_disk) is True
@@ -669,8 +671,8 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s3)
     assert any("robopaint/stage3/train.jsonl" in p for p in rp_s3)
     assert not any("robopaint/stage1/train.jsonl" in p for p in rp_s3)
-    _, save_225, end_225 = check_progress(225, 225, 0, int(cfg_s3.runner.save_interval), 0)
-    assert save_225 is True and end_225 is True
+    _, save_260, end_260 = check_progress(260, 260, 0, int(cfg_s3.runner.save_interval), 0)
+    assert save_260 is True and end_260 is True
 
     # Actor-only handoff dir (symlink actor/, omit data/data.pt) preserves global_step & isolates buffer state.
     src_ckpt = tmp_path / "stage1" / "checkpoints" / "global_step_65"

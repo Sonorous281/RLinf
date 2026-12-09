@@ -1,19 +1,17 @@
-# Stage 3 (Steps 201-280): Sim2Real Hardening & Annealing — 6-Env 88-GPU Async RL
+# Stage 3 (Steps 181-260): Sim2Real Hardening & Annealing — 6-Env 88-GPU Async RL
 # Total: 64x H100 (8 training nodes) + 24x H100 (3 simulator nodes, shared CuRobo) = 88x H100 GPUs
 #
 # Launch simulator pools with Stage 3 Sim2Real flags enabled:
-#   - RPENT_SIM2REAL_CONFIG=stage3             (all 6 simulator pools: RealSense depth noise,
-#                                               edge/specular holes, wrist <12cm cutoff, extrinsics jitter,
-#                                               pre-SAM3 photometric/JPEG jitter, TCP residual, MAD filter)
-#   - RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1       (robolab pool: 50/50 left/right shoulder camera)
+#   - RPENT_SIM2REAL_CONFIG=stage3
+#   - RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1
 #
-# Active environments & 128-group Sim2Real annealing mix:
-# - robolab   (Franka + Robotiq 2F-85, 50/50 L/R shoulder): min 40 / max 48 | inflight 36g (288s, 12w/n) | buf 72
-# - robotwin  (dual-arm Large_D435 512x384):                min 20 / max 28 | inflight 30g (240s, 80w/n) | buf 48
-# - robodojo  (dual-arm ARX-X5 512x384):                    min 16 / max 24 | inflight 24g (192s, 8w/n)  | buf 40
-# - maniskill (incl. TwoRobot + so100 + drawing):           min 12 / max 20 | inflight 26g (208s, 72w/n) | buf 36
-# - libero    (standard + libero_10):                       min 12 / max 20 | inflight 26g (208s, 72w/n) | buf 36
-# - metaworld (contact-primitive retention, strict cap 8):  min  6 / max  8 | inflight 18g (144s, 48w/n) | buf 24
+# Spec v2.0 Section 5.2.4: RoboUniverse (:28568) replaces RoboDojo; LIBERO-PRO full 20 suites:
+# - robolab      (Franka + Robotiq 2F-85, 50/50 L/R shoulder): min 40 / max 48 | inflight 36g (288s) | buf 72
+# - robotwin     (dual-arm Large_D435 512x384):                min 20 / max 28 | inflight 30g (240s) | buf 52
+# - robouniverse (~10,307 cases, Sim2Real Stage 3):            min 16 / max 24 | inflight 24g (192s) | buf 44
+# - maniskill    (incl. TwoRobot + so100):                     min 12 / max 20 | inflight 26g (208s) | buf 44
+# - libero       (LIBERO-PRO all 20 suites):                   min 12 / max 20 | inflight 26g (208s) | buf 44
+# - metaworld    (contact-primitive retention, strict cap 8):  min  6 / max  8 | inflight 18g (144s) | buf 28
 defaults:
   - train_qwen3.8_27b_rpent_async_base
   - _self_
@@ -28,7 +26,7 @@ cluster:
 
 runner:
   experiment_name: rpent-qwen3.8-27b-async-grpo-stage3-sim2real-88gpu
-  max_steps: 280
+  max_steps: 260
 
 data:
   sampling_batch_size: 160
@@ -41,34 +39,32 @@ stage3_sim2real_88gpu_pools:
     endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
     rollout_episodes: 320     # min floor: 40 groups
-    sampling_episodes: 288    # max inflight: 36 groups (12 Cohort-8 workers/node x 3 nodes)
+    sampling_episodes: 288    # max inflight: 36 groups
   robotwin:
     endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
     rollout_episodes: 160     # min floor: 20 groups
-    sampling_episodes: 240    # max inflight: 30 groups (80w/node x 3 nodes)
-  robodojo:
-    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563}
-    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/train.jsonl
+    sampling_episodes: 240    # max inflight: 30 groups
+  robouniverse:
+    endpoint: ${oc.env:ROBOUNIVERSE_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28568}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robouniverse/train.jsonl
     rollout_episodes: 128     # min floor: 16 groups
-    sampling_episodes: 192    # max inflight: 24 groups (8 Cohort-8 workers/node x 3 nodes)
+    sampling_episodes: 192    # max inflight: 24 groups
   maniskill:
     endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
     rollout_episodes: 96      # min floor: 12 groups
-    sampling_episodes: 208    # max inflight: 26 groups (72w/node x 3 nodes = 216)
+    sampling_episodes: 208    # max inflight: 26 groups
   libero:
     endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
-    train_data_paths:
-      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
-      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/libero_10.jsonl
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/stage23_train.jsonl
     rollout_episodes: 96      # min floor: 12 groups
-    sampling_episodes: 208    # max inflight: 26 groups (72w/node x 3 nodes = 216)
+    sampling_episodes: 208    # max inflight: 26 groups
   metaworld:
     endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
     rollout_episodes: 48      # min floor: 6 groups
-    sampling_episodes: 144    # max inflight: 18 groups (48w/node x 3 nodes = 144)
+    sampling_episodes: 144    # max inflight: 18 groups
 
 rollout_buffer:
   max_inflight_groups: 160
@@ -76,30 +72,31 @@ rollout_buffer:
   min_groups_per_task:
     robolab: 40
     robotwin: 20
-    robodojo: 16
+    robouniverse: 16
     maniskill: 12
     libero: 12
     metaworld: 6
   max_groups_per_task:
     robolab: 48
     robotwin: 28
-    robodojo: 24
+    robouniverse: 24
     maniskill: 20
     libero: 20
     metaworld: 8
   max_inflight_per_task:
     robolab: 36
     robotwin: 30
-    robodojo: 24
+    robouniverse: 24
     maniskill: 26
     libero: 26
     metaworld: 18
   max_buffered_per_task:
-    robolab: 84
-    robotwin: 58
-    robodojo: 48
-    maniskill: 46
-    libero: 46
-    metaworld: 26
+    robolab: 72
+    robotwin: 52
+    robouniverse: 44
+    maniskill: 44
+    libero: 44
+    metaworld: 28
   difficulty_sampler:
     enabled: true
+    mastered_weight: 0.30

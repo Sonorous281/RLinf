@@ -583,6 +583,9 @@ class AsyncAgentRunner(AgentRunner):
                                 "size/",
                                 "inflight/",
                                 "sampler/",
+                                "ipw_unbiased_",
+                                "equal_positive_drop_rate",
+                                "equal_zero_drop_rate",
                             )
                         )
                         and key != "dropped_groups"

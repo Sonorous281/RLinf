@@ -110,6 +110,7 @@ class _SessionState:
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
+    replay_dirs: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -1181,6 +1182,12 @@ class SessionServerWorker(Worker):
                 return self._error(
                     400, f"is_end[{turn_index}] must be a bool, got {value!r}"
                 )
+        replay_dirs_raw = body.get("replay_dirs")
+        if replay_dirs_raw is not None:
+            if not isinstance(replay_dirs_raw, list) or any(
+                not isinstance(p, str) for p in replay_dirs_raw
+            ):
+                return self._error(400, "replay_dirs must be a list of strings")
         verify_result = body.get("verify_result")
         if verify_result is not None:
             if not isinstance(verify_result, dict) or not isinstance(
@@ -1222,6 +1229,8 @@ class SessionServerWorker(Worker):
             # does; a turn the agent declares nothing about did not end.
             turn.is_end = is_end.get(turn_index, is_end.get(str(turn_index), False))
         session.extra_fields_train = extra_fields_train
+        if replay_dirs_raw:
+            session.replay_dirs.update(replay_dirs_raw)
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
@@ -1352,6 +1361,16 @@ class SessionServerWorker(Worker):
             }
             for traj_index, session in group.sessions.items()
         }
+        from rlinf.utils.image_replay import collect_result_replay_dirs
+
+        group_replay_dirs: set[str] = set()
+        for session in group.sessions.values():
+            group_replay_dirs.update(session.replay_dirs)
+        if verify is not None:
+            group_replay_dirs.update(
+                str(p) for p in collect_result_replay_dirs(verify)
+            )
+        replay_dirs_tuple = tuple(sorted(group_replay_dirs))
         finalize_part = PayloadPart(
             group_id=group_id,
             traj_index=-1,
@@ -1366,6 +1385,7 @@ class SessionServerWorker(Worker):
             rewards=list(group.rewards),
             verdicts=verdicts,
             verify=verify,
+            replay_dirs=replay_dirs_tuple,
         )
         if not await self._payload_writer.put(
             group.payload_shard,
@@ -1390,6 +1410,7 @@ class SessionServerWorker(Worker):
                 locator=payload_locator_for(payload_channel),
                 key=payload_key_for(group_id),
             ),
+            replay_dirs=replay_dirs_tuple,
         )
         try:
             work = self._agent_output_channel.put(metadata, async_op=True)
@@ -1434,14 +1455,27 @@ class SessionServerWorker(Worker):
         group.closed.clear()
         group.rewarded.clear()
         group.rewards = []
+        voided_replay_dirs: set[str] = set()
         for session in group.sessions.values():
+            voided_replay_dirs.update(session.replay_dirs)
+            session.replay_dirs.clear()
             session.turns.clear()
             session.last_input = None
             session.last_output = None
             session.chat = None
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+        if group.verify_result is not None:
+            from rlinf.utils.image_replay import collect_result_replay_dirs
+
+            voided_replay_dirs.update(
+                str(p) for p in collect_result_replay_dirs(group.verify_result)
+            )
         group.verify_result = None
+        if voided_replay_dirs:
+            from rlinf.utils.image_replay import cleanup_replay_dirs
+
+            cleanup_replay_dirs(voided_replay_dirs)
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1
         await self._report_discard(group_id, reason)

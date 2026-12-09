@@ -3719,10 +3719,16 @@ def release_image_replay_enabled(rollout: DictConfig | dict | None) -> bool:
 
 
 def sampling_batch_size(cfg: DictConfig) -> int:
-    """Return the candidate batch size (oversampling >= rollout_batch_size)."""
+    """Return the candidate batch size (oversampling >= rollout_batch_size in sync mode)."""
     effective = cfg.data.rollout_batch_size
     candidates = cfg.data.get("sampling_batch_size", effective)
-    if type(candidates) is not int or candidates < effective:
+    async_mode = bool(OmegaConf.select(cfg, "runner.async_mode", default=False))
+    min_candidates = 1 if async_mode else effective
+    if type(candidates) is not int or candidates < min_candidates:
+        if async_mode:
+            raise ValueError(
+                f"data.sampling_batch_size must be an int >= 1 in async_mode, got {candidates!r}"
+            )
         raise ValueError(
             f"data.sampling_batch_size must be an int >= rollout_batch_size={effective}, got {candidates!r}"
         )

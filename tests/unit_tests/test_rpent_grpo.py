@@ -1741,7 +1741,8 @@ def test_rpent_painting_uneven_rows_keep_trajectory_advantage_and_reward(
 
 
 @pytest.mark.parametrize("policy_outcome", ["bad_final_call", "policy_timeout"])
-def test_rpent_painting_strategy_failure_keeps_zero_reward(policy_outcome):
+@pytest.mark.parametrize("max_retries", [0, 1])
+def test_rpent_painting_strategy_failure_keeps_zero_reward(policy_outcome, max_retries):
     import asyncio
 
     import httpx
@@ -1785,6 +1786,7 @@ def test_rpent_painting_strategy_failure_keeps_zero_reward(policy_outcome):
     async def scenario():
         worker = _painting_worker()
         worker.cfg.agentloop.episode_timeout_s = 0.2
+        worker.cfg.agentloop.max_output_retries = max_retries
 
         async def policy(*, turn_idx, **_):
             if turn_idx == 0:
@@ -1798,9 +1800,12 @@ def test_rpent_painting_strategy_failure_keeps_zero_reward(policy_outcome):
         async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
             worker._http = http
             output = await worker.run_one_query([], [json.dumps(_PAINT_TASK)])
-        assert output.extra_fields["termination_reason"] == (
-            "episode_timeout" if policy_outcome == "policy_timeout" else "request_limit"
+        expected_reason = (
+            "episode_timeout"
+            if policy_outcome == "policy_timeout"
+            else ("tool_arguments" if max_retries == 0 else "request_limit")
         )
+        assert output.extra_fields["termination_reason"] == expected_reason
         assert output.extra_fields["reward"] == 0.0
         assert all(turn.reward_score == 0.0 for turn in output.single_turn_outputs)
         assert executed == ["execute_actions"]
@@ -3252,11 +3257,13 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
             "agentloop": {
                 "merge_prefix_turns": merge_turns,
                 "max_scored_tokens": 64,
-                "max_turns": 6,
+                "max_turns": 3,
+                "max_output_retries": 1,
                 "mask_truncated_turn": True,
                 "process_reward_envs": ["robolab"],
                 "process_reward_cap": 0.5,
                 "truncation_penalty": -0.1,
+                "protocol_penalty": -0.1,
             },
             "tools": {
                 "rpent": {
@@ -3368,7 +3375,7 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
             )
         if request.url.path.endswith("/execute"):
             sid = request.url.path.split("/")[2]
-            prog = 0.5 if sid == "sid-0" else 0.1
+            prog = 0.7 if sid == "sid-0" else 0.1
             return httpx.Response(
                 200,
                 json={
@@ -3382,16 +3389,17 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
             )
         return httpx.Response(200, json={"closed": True})
 
-    # Scripts for 4 trajectories in the same group:
-    # - seed 0: valid execute_actions (progress=0.5 -> R_0=0.25, success=False!) ->
-    #           invalid NaN arg (should_retry=True) -> invalid unknown tool (should_retry=False, exits).
-    # - seed 1: invalid unknown tool (should_retry=True) -> finish=="length" truncated (R_1=-0.10).
-    # - seed 2: invalid bad schema (should_retry=True) -> multi-tool call (should_retry=False, R_2=0.0).
-    # - seed 3: valid execute_actions (progress=0.1 -> R_3=0.05 == mean_r!) ->
-    #           invalid unknown tool (should_retry=True) -> invalid unknown tool (should_retry=False, exits).
-    # Group rewards: [0.25, -0.10, 0.0, 0.05] -> mean_r = 0.05.
-    # - Traj 0 (R=0.25 >= 0.05, success=False) & Traj 3 (R=0.05 >= 0.05): invalid turns MUST be 0-masked!
-    # - Traj 1 (R=-0.10 < 0.05) & Traj 2 (R=0.0 < 0.05): invalid turns MUST stay 1-masked for negative gradient!
+    # Scripts for 4 trajectories in the same group (max_turns=3, max_output_retries=1):
+    # - seed 0: valid execute_actions (progress=0.7) -> invalid NaN arg (retry 1/1) ->
+    #           valid execute_actions -> request_limit (R_0=0.35, success=False, 1 invalid turn).
+    # - seed 1: invalid unknown tool (retry 1/1) -> finish=="length" truncated (R_1=-0.10, 1 invalid turn).
+    # - seed 2: valid execute_actions (progress=0.1) -> invalid bad schema (retry 1/1) ->
+    #           parallel execute_actions (retry exhausted -> protocol_failed=True, progress zeroed, R_2=-0.10, 2 invalid turns).
+    # - seed 3: valid execute_actions (progress=0.1) -> invalid unknown tool (retry 1/1) ->
+    #           valid execute_actions -> request_limit (R_3=0.05 == mean_r!, 1 invalid turn).
+    # Group rewards: [0.35, -0.10, -0.10, 0.05] -> mean_r = 0.05.
+    # - Traj 0 (R=0.35 > 0.05) & Traj 3 (R=0.05 == 0.05): invalid turns MUST be 0-masked!
+    # - Traj 1 (R=-0.10 < 0.05) & Traj 2 (R=-0.10 < 0.05): invalid turns MUST stay 1-masked for negative gradient!
     scripts: dict[int, list[tuple[list[int], list[dict], str]]] = {
         0: [
             (
@@ -3412,7 +3420,7 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
             ),
             (
                 [31, 32],
-                [{"id": "c2", "name": "nonexistent_tool", "arguments": {}}],
+                [{"id": "c2", "name": "execute_actions", "arguments": {"step": 2.0}}],
                 "stop",
             ),
         ],
@@ -3426,7 +3434,12 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
         ],
         2: [
             (
-                [61, 62],
+                [60, 61],
+                [{"id": "c4a", "name": "execute_actions", "arguments": {"step": 1.0}}],
+                "stop",
+            ),
+            (
+                [62, 63],
                 [{"id": "c4", "name": "execute_actions", "arguments": {"bad": 1}}],
                 "stop",
             ),
@@ -3452,7 +3465,7 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
             ),
             (
                 [93, 94],
-                [{"id": "c9", "name": "nonexistent_tool", "arguments": {}}],
+                [{"id": "c9", "name": "execute_actions", "arguments": {"step": 2.0}}],
                 "stop",
             ),
         ],
@@ -3502,22 +3515,23 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
 
     task_results = asyncio.run(run_group())
     assert [r.extra_fields["reward"] for r in task_results] == pytest.approx(
-        [0.25, -0.10, 0.0, 0.05]
+        [0.35, -0.10, -0.10, 0.05]
     )
+    assert task_results[2].extra_fields["progress_score"] == 0.0
     assert [r.extra_fields["success"] for r in task_results] == [
         False,
         False,
         False,
         False,
     ]
-    assert [r.extra_fields["invalid_tool_turns"] for r in task_results] == [2, 1, 2, 2]
+    assert [r.extra_fields["invalid_tool_turns"] for r in task_results] == [1, 1, 2, 1]
 
     # Before group packing, invalid turns still carry response_mask == 1 on single episodes.
     if not merge_turns:
         assert task_results[0].single_turn_outputs[1].response_mask == [1, 1, 1]
         assert task_results[0].single_turn_outputs[2].response_mask == [1, 1]
-        assert task_results[2].single_turn_outputs[0].response_mask == [1, 1]
-        assert task_results[2].single_turn_outputs[1].response_mask == [1, 1, 1]
+        assert task_results[2].single_turn_outputs[1].response_mask == [1, 1]
+        assert task_results[2].single_turn_outputs[2].response_mask == [1, 1, 1]
 
     group_ans = json.dumps({"environment": "robolab", "task_name": "Stack", "seed": 0})
     extra = worker.gen_extra_fields(task_results, group_ans)
@@ -3525,30 +3539,30 @@ def test_invalid_tool_call_asymmetric_group_advantage_gating_continuous_rewards(
 
     if merge_turns:
         assert rollout_res.idx_to_traj == [0, 1, 2, 3]
-        # Traj 0 (R=0.25 > mean_r): valid [1,1], gap [0], inv [0,0,0], gap [0], inv [0,0]
-        assert rollout_res.response_mask[0] == [1, 1, 0, 0, 0, 0, 0, 0, 0]
+        # Traj 0 (R=0.35 > mean_r): valid [1,1], gap [0], inv [0,0,0], gap [0], valid [1,1]
+        assert rollout_res.response_mask[0] == [1, 1, 0, 0, 0, 0, 0, 1, 1]
         # Traj 1 (R=-0.10 < mean_r): inv [1,1,1] KEPT!, gap [0], length-truncated [0,0]
         assert rollout_res.response_mask[1] == [1, 1, 1, 0, 0, 0]
-        # Traj 2 (R=0.0 < mean_r): inv [1,1] KEPT!, gap [0], inv [1,1,1] KEPT!
-        assert rollout_res.response_mask[2] == [1, 1, 0, 1, 1, 1]
-        # Traj 3 (R=0.05 == mean_r): valid [1,1], gap [0], inv [0,0], gap [0], inv [0,0]
-        assert rollout_res.response_mask[3] == [1, 1, 0, 0, 0, 0, 0, 0]
+        # Traj 2 (R=-0.10 < mean_r): valid [1,1], gap [0], inv [1,1] KEPT!, gap [0], inv [1,1,1] KEPT!
+        assert rollout_res.response_mask[2] == [1, 1, 0, 1, 1, 0, 1, 1, 1]
+        # Traj 3 (R=0.05 == mean_r): valid [1,1], gap [0], inv [0,0], gap [0], valid [1,1]
+        assert rollout_res.response_mask[3] == [1, 1, 0, 0, 0, 0, 1, 1]
     else:
         traj_masks: dict[int, list[list[int]]] = {0: [], 1: [], 2: [], 3: []}
         for seq_idx, tid in enumerate(rollout_res.idx_to_traj):
             traj_masks[tid].append(rollout_res.response_mask[seq_idx])
-        assert traj_masks[0] == [[1, 1], [0, 0, 0], [0, 0]]
+        assert traj_masks[0] == [[1, 1], [0, 0, 0], [1, 1]]
         assert traj_masks[1] == [[1, 1, 1], [0, 0]]
-        assert traj_masks[2] == [[1, 1], [1, 1, 1]]
-        assert traj_masks[3] == [[1, 1], [0, 0], [0, 0]]
+        assert traj_masks[2] == [[1, 1], [1, 1], [1, 1, 1]]
+        assert traj_masks[3] == [[1, 1], [0, 0], [1, 1]]
 
     raw_metrics = worker.get_rollout_metrics(rollout_res)
     agg = _aggregate_metrics([raw_metrics])
-    assert agg["rpent/invalid_tool_turns"] == pytest.approx(7.0)
-    assert agg["rpent/invalid_tool_turns_per_episode"] == pytest.approx(7.0 / 4.0)
+    assert agg["rpent/invalid_tool_turns"] == pytest.approx(5.0)
+    assert agg["rpent/invalid_tool_turns_per_episode"] == pytest.approx(5.0 / 4.0)
     assert agg["rpent/invalid_tool_episode_rate"] == pytest.approx(1.0)
     assert agg["rpent/robolab/invalid_tool_episode_rate"] == pytest.approx(1.0)
-    assert agg["rpent/invalid_tool_turns_masked_pos"] == pytest.approx(4.0)
+    assert agg["rpent/invalid_tool_turns_masked_pos"] == pytest.approx(2.0)
     assert agg["rpent/invalid_tool_turns_kept_neg"] == pytest.approx(3.0)
 
 

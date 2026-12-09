@@ -104,10 +104,24 @@ def collect_result_replay_dirs(result: Any) -> set[Path]:
     if result is None:
         return set()
     dirs: set[Path] = set()
+    if isinstance(result, (str, Path)):
+        p = Path(result)
+        if p.name == REPLAY_DIR_NAME:
+            dirs.add(p)
+        return dirs
+    if isinstance(result, (list, tuple, set)):
+        for item in result:
+            dirs.update(collect_result_replay_dirs(item))
+        return dirs
     if isinstance(result, dict):
         dirs.update(collect_replay_dirs(result.get("multi_modal_inputs")))
         dirs.update(collect_replay_dirs(result.get("response_images")))
+        dirs.update(collect_result_replay_dirs(result.get("replay_dirs")))
+        dirs.update(collect_result_replay_dirs(result.get("result")))
         return dirs
+    raw_replay_dirs = getattr(result, "replay_dirs", None)
+    if raw_replay_dirs:
+        dirs.update(collect_result_replay_dirs(raw_replay_dirs))
     for attr in ("multi_modal_inputs", "response_images"):
         val = getattr(result, attr, None)
         if val is not None:
@@ -116,6 +130,18 @@ def collect_result_replay_dirs(result: Any) -> set[Path]:
     if turns:
         for turn in turns:
             dirs.update(collect_replay_dirs(getattr(turn, "response_images", None)))
+    parts = getattr(result, "parts", None)
+    if parts:
+        for part in parts:
+            dirs.update(collect_result_replay_dirs(part))
+    verdicts = getattr(result, "verdicts", None)
+    if isinstance(verdicts, dict):
+        for v in verdicts.values():
+            if isinstance(v, dict):
+                dirs.update(collect_result_replay_dirs(v))
+    verify = getattr(result, "verify", None)
+    if isinstance(verify, dict):
+        dirs.update(collect_result_replay_dirs(verify))
     return dirs
 
 

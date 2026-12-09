@@ -887,6 +887,19 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
             await output_channel.put(rollout_result, async_op=True).async_wait()
         except GroupDiscarded as e:
+            # Clean up any on-disk replay images already written by sibling
+            # trajectories that completed before this group was discarded.
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            sibling_dirs = set()
+            for task in rollout_tasks:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    sibling_dirs.update(collect_result_replay_dirs(task.result()))
+            if sibling_dirs:
+                cleanup_replay_dirs(sibling_dirs)
             # Only this failure mode is per-group: record the discard and
             # let the group end normally. The remaining trajectories of
             # this group are pointless now; cancel them instead of
@@ -937,6 +950,19 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             for task in rollout_tasks:
                 task.cancel()
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            sibling_dirs = set()
+            for task in rollout_tasks:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    res_tuple = task.result()
+                    if isinstance(res_tuple, tuple) and len(res_tuple) >= 2:
+                        sibling_dirs.update(collect_result_replay_dirs(res_tuple[1]))
+            if sibling_dirs:
+                cleanup_replay_dirs(sibling_dirs)
             await self.session_server_client.abort(group_id, exc.reason)
             return {}
         outputs = [output for _, output, _, _ in trajectories]

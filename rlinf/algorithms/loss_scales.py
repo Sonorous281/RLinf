@@ -53,6 +53,7 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
     # Convert the local dynamic-turn count back to the effective global batch
     # normalization used by the actor update.
     group_scale = num_sequence * dp_world_size / context["actor_global_batch_size"]
+    context["applied_adv_scale"] = context.get("applied_adv_scale", 1.0) * group_scale
     batch["advantages"] = [row * group_scale for row in batch["advantages"]]
     return batch
 
@@ -201,8 +202,63 @@ def restore_source_dp_normalization(
     sources = batch["extra:source_dp"].long()
     counts = torch.bincount(sources, minlength=world_size).to(device)
     torch.distributed.all_reduce(counts, group=dp_group)
+    if len(sources) == 0:
+        return
     # Normalize uniformly by global sequence count per DP rank so all groups
     # carry identical weight regardless of which source DP rank originally
     # generated them (both even and uneven DP group layouts).
     ratio = counts.sum().float().item() / (world_size * len(sources))
+    context["applied_adv_scale"] = context.get("applied_adv_scale", 1.0) * ratio
     batch["advantages"] = [row * ratio for row in batch["advantages"]]
+
+
+def align_finalized_minibatch_scale(
+    mb_batch: DynamicActorBatch,
+    *,
+    real_local_trajs: int | float,
+    scale_context: dict,
+    dp_group: torch.distributed.ProcessGroup | None,
+    device: torch.device | str,
+) -> DynamicActorBatch:
+    """Align finalized minibatch loss_scales to exact logical trajectory count ``G_k``.
+
+    After ``partition_group_minibatches`` pads each DP rank to ``M_k`` rows,
+    Megatron divides the minibatch gradient by ``D * M_k``. Setting outer scale
+    ``gamma_k = (D * M_k) / G_k`` cancels ``M_k`` identically and makes every
+    logical trajectory in minibatch ``k`` carry exact weight ``1 / G_k``,
+    completely invariant to multi-row compaction splits and cross-DP dummy rows.
+    """
+    folding_scale = scale_context.get("folding_scale", [])
+    if "group_level" not in folding_scale:
+        return mb_batch
+
+    if dp_group is not None and torch.distributed.is_initialized():
+        traj_t = torch.tensor(
+            float(real_local_trajs), dtype=torch.float64, device=device
+        )
+        torch.distributed.all_reduce(
+            traj_t, op=torch.distributed.ReduceOp.SUM, group=dp_group
+        )
+        global_trajs = float(traj_t.item())
+    else:
+        global_trajs = float(real_local_trajs)
+
+    g_k = max(1.0, global_trajs)
+    m_k = len(mb_batch["input_ids"])
+    dp_world_size = float(scale_context.get("data_parallel_world_size", 1))
+    gamma_k = (dp_world_size * m_k) / g_k
+
+    # Guard empty DP shard (`real_local_trajs <= 0`, `applied_adv_scale == 0.0`)
+    # against `0.0 / 0.0 = NaN` contaminating all-reduced gradients.
+    if real_local_trajs <= 0:
+        return mb_batch
+
+    applied_adv = float(scale_context.get("applied_adv_scale", 1.0))
+    applied_ls = float(scale_context.get("applied_loss_scale", 1.0))
+    if abs(applied_adv) > 0.0 and "advantages" in mb_batch:
+        inv_adv = 1.0 / applied_adv
+        mb_batch["advantages"] = [row * inv_adv for row in mb_batch["advantages"]]
+    if "loss_scales" in mb_batch:
+        ls_factor = gamma_k / (applied_ls if abs(applied_ls) > 0.0 else 1.0)
+        mb_batch["loss_scales"] = [row * ls_factor for row in mb_batch["loss_scales"]]
+    return mb_batch

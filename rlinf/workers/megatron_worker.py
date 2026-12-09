@@ -67,6 +67,7 @@ from rlinf.utils.distributed import (
     masked_normalization,
 )
 from rlinf.utils.metric_utils import (
+    ACTOR_TOKEN_WEIGHT_KEY_MAP,
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     compute_critic_explained_variance_from_stats,
@@ -589,6 +590,8 @@ class MegatronWorker(MegatronModelManager, Worker):
                     key in keys for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
                 )
                 for key in keys:
+                    if key.startswith("__weight__/"):
+                        continue
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
                             [loss_reduced[key] for loss_reduced in forward_outputs]
@@ -598,6 +601,28 @@ class MegatronWorker(MegatronModelManager, Worker):
                         key == CRITIC_EXPLAINED_VARIANCE_KEY
                         and has_explained_variance_stats
                     ):
+                        continue
+                    weight_key = ACTOR_TOKEN_WEIGHT_KEY_MAP.get(key)
+                    if weight_key is not None and weight_key in keys:
+                        vals = torch.stack(
+                            [
+                                loss_reduced[key].reshape(())
+                                for loss_reduced in forward_outputs
+                            ]
+                        )
+                        weights = torch.stack(
+                            [
+                                loss_reduced[weight_key].reshape(())
+                                for loss_reduced in forward_outputs
+                            ]
+                        )
+                        total_weight = weights.sum()
+                        weighted_mean = torch.where(
+                            total_weight > 0,
+                            (vals * weights).sum() / total_weight.clamp_min(1.0),
+                            torch.zeros_like(total_weight),
+                        )
+                        outputs[key] = weighted_mean.cpu().item()
                         continue
                     metric_mean = torch.stack(
                         [loss_reduced[key] for loss_reduced in forward_outputs]

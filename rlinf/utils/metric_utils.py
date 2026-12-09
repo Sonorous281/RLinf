@@ -299,6 +299,47 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
 )
 
+ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY = "__weight__/actor/effective_tokens"
+ACTOR_WEIGHT_RAW_TOKENS_KEY = "__weight__/actor/raw_tokens"
+ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY = "__weight__/actor/diag_stat_tokens"
+
+ACTOR_EFFECTIVE_TOKEN_WEIGHTED_KEYS = (
+    "actor/ratio",
+    "actor/ratio_abs",
+    "actor/clipped_ratio",
+    "actor/dual_cliped_ratio",
+    "actor/approx_kl",
+    "actor/clip_fraction",
+    "actor/importance_sampling_weight",
+    "actor/entropy_loss",
+    "actor/proximal_ratio",
+    "actor/clipped_proximal_ratio",
+    "actor/dual_clip_fraction",
+    "actor/proximal_approx_kl",
+)
+ACTOR_RAW_TOKEN_WEIGHTED_KEYS = (
+    "actor/recomputed_logprob_abs_diff",
+    "actor/behav_approx_kl",
+    "actor/importance_sampling_clip_fraction",
+    "actor/importance_sampling_masked_fraction",
+    "actor/behav_clip_fraction",
+)
+ACTOR_DIAG_TOKEN_WEIGHTED_KEYS = (
+    "actor/logprob_delta_mean",
+    "actor/logprob_delta_abs",
+    "actor/logprob_new_mean",
+    "actor/logprob_old_mean",
+)
+ACTOR_TOKEN_WEIGHT_KEY_MAP: dict[str, str] = {
+    **dict.fromkeys(
+        ACTOR_EFFECTIVE_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY
+    ),
+    **dict.fromkeys(ACTOR_RAW_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_RAW_TOKENS_KEY),
+    **dict.fromkeys(
+        ACTOR_DIAG_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY
+    ),
+}
+
 
 def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
     """Aggregate per-group agent metric dicts in one pass.

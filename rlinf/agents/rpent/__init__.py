@@ -26,7 +26,9 @@ from rlinf.agents.rpent.history import (
     merge_prefix_turns,
 )
 from rlinf.agents.rpent.simulators import (
+    SIMULATOR_DEFAULTS,
     SimulatorBatchSampler,
+    SimulatorDefaults,
     SimulatorSpec,
     episode_task,
     mixed_simulators,
@@ -39,7 +41,9 @@ __all__ = [
     "EpisodeConversation",
     "RPentAgentLoopWorker",
     "RPentEpisodeError",
+    "SIMULATOR_DEFAULTS",
     "SimulatorBatchSampler",
+    "SimulatorDefaults",
     "SimulatorSpec",
     "apply_group_invalid_tool_mask",
     "episode_task",

@@ -62,10 +62,141 @@ class DifficultySamplerConfig:
         )
 
 
+_LIBERO_STANDARD_BASE_SUITES: frozenset[str] = frozenset(
+    {"libero_spatial", "libero_object", "libero_goal", "libero_10"}
+)
+_LIBERO_PRO_PERTURB_SUFFIXES: tuple[str, ...] = ("_task", "_swap", "_lan", "_object")
+_ORDERED_SUBSUITE_TAGS: tuple[str, ...] = (
+    "stage1",
+    "stage2",
+    "stage3",
+    "franka",
+    "agilex",
+    "base",
+    "pro",
+    "libero_10",
+)
+
+
+def _extract_answer_and_qid(row: Any) -> tuple[Any, str | None]:
+    """Extract ``(answer, query_id)`` from either a raw dict row or a ``DatasetItem`` dataclass."""
+    if isinstance(row, dict):
+        qid = row.get("query_id")
+        return row.get("answer"), (qid if isinstance(qid, str) and qid else None)
+    answer = getattr(row, "answer", None)
+    qid = getattr(row, "query_id", None)
+    if not (isinstance(qid, str) and qid):
+        meta = getattr(row, "meta", None)
+        if isinstance(meta, dict):
+            cand_q = meta.get("query_id")
+            if isinstance(cand_q, str) and cand_q:
+                qid = cand_q
+        else:
+            qid = None
+    return answer, qid
+
+
+def _iter_dataset_rows(sub_dataset: Any, num_samples: int) -> list[Any]:
+    """Extract raw metadata rows without re-tokenizing prompts when ``.data`` is available."""
+    raw_items = getattr(sub_dataset, "data", None)
+    if isinstance(raw_items, Sequence) and len(raw_items) == num_samples:
+        return list(raw_items)
+    child_datasets = getattr(sub_dataset, "datasets", None)
+    if isinstance(child_datasets, Sequence) and sum(len(d) for d in child_datasets) == num_samples:
+        out: list[Any] = []
+        for child in child_datasets:
+            out.extend(_iter_dataset_rows(child, len(child)))
+        return out
+    parent_ds = getattr(sub_dataset, "dataset", None)
+    subset_indices = getattr(sub_dataset, "indices", None)
+    if (
+        parent_ds is not None
+        and isinstance(subset_indices, Sequence)
+        and len(subset_indices) == num_samples
+    ):
+        parent_raw = getattr(parent_ds, "data", None)
+        if isinstance(parent_raw, Sequence):
+            return [parent_raw[int(idx)] for idx in subset_indices]
+    return [sub_dataset[i] for i in range(num_samples)]
+
+
+def _infer_subsuite_tags(subtask: str, row: Any = None) -> set[str]:
+    """Classify a subtask key (and optional dataset row) into curriculum subsuite tags."""
+    tags: set[str] = set()
+    low = subtask.strip().lower()
+
+    # 1. RoboPaint curriculum stages (stage1 / stage2 / stage3)
+    for stg in ("stage1", "stage2", "stage3"):
+        if (
+            low == stg
+            or low.startswith((f"{stg}_", f"{stg}-", f"{stg}:", f"{stg}/"))
+            or f":{stg}:" in low
+        ):
+            tags.add(stg)
+
+    # 2. RoboUniverse robot embodiments (franka / agilex)
+    for rob in ("franka", "agilex"):
+        if low == rob or low.startswith(
+            (f"{rob}:", f"{rob}_", f"{rob}-", f"{rob}/", f"robouniverse-{rob}")
+        ):
+            tags.add(rob)
+
+    # 3. LIBERO / LIBERO-PRO suites (base 4 suites vs pro 16 perturbations vs libero_10 family)
+    if low.startswith("libero_"):
+        suite = low.split(":", 1)[0]
+        if "-t" in suite:
+            suite = suite.split("-t", 1)[0]
+        if suite in _LIBERO_STANDARD_BASE_SUITES:
+            tags.add("base")
+        elif suite.endswith(_LIBERO_PRO_PERTURB_SUFFIXES):
+            tags.add("pro")
+        if suite == "libero_10" or suite.startswith("libero_10_"):
+            tags.add("libero_10")
+
+    # 4. Optional dataset row metadata fallback (supports both dict and DatasetItem)
+    if row is not None:
+        answer, _ = _extract_answer_and_qid(row)
+        if isinstance(answer, list) and answer:
+            answer = answer[0]
+        parsed: dict[str, Any] | None = None
+        if isinstance(answer, str):
+            try:
+                cand = json.loads(answer)
+                if isinstance(cand, dict):
+                    parsed = cand
+            except Exception:
+                parsed = None
+        elif isinstance(answer, dict):
+            parsed = answer
+        if parsed is not None:
+            stg_val = parsed.get("stage")
+            if stg_val in (1, 2, 3, "1", "2", "3"):
+                tags.add(f"stage{int(stg_val)}")
+            ref_img = parsed.get("reference_image")
+            if isinstance(ref_img, str):
+                first_dir = ref_img.partition("/")[0].strip().lower()
+                if first_dir in {"stage1", "stage2", "stage3"}:
+                    tags.add(first_dir)
+            rob_val = str(parsed.get("robot", "")).strip().lower()
+            if rob_val in {"franka", "agilex"}:
+                tags.add(rob_val)
+            suite_val = parsed.get("suite")
+            if isinstance(suite_val, str) and suite_val.strip().lower().startswith("libero_"):
+                s_low = suite_val.strip().lower()
+                if s_low in _LIBERO_STANDARD_BASE_SUITES:
+                    tags.add("base")
+                elif s_low.endswith(_LIBERO_PRO_PERTURB_SUFFIXES):
+                    tags.add("pro")
+                if s_low == "libero_10" or s_low.startswith("libero_10_"):
+                    tags.add("libero_10")
+
+    return tags
+
+
 def _extract_subtask_name(row: Any, fallback_idx: int) -> str:
     """Extract canonical subtask key (task_name or suite:task) from a dataset item."""
-    if isinstance(row, dict):
-        answer = row.get("answer")
+    if row is not None:
+        answer, qid = _extract_answer_and_qid(row)
         if isinstance(answer, list) and answer:
             answer = answer[0]
         if isinstance(answer, str):
@@ -83,7 +214,6 @@ def _extract_subtask_name(row: Any, fallback_idx: int) -> str:
                 return str(answer["task_name"])
             if answer.get("suite") is not None and answer.get("task") is not None:
                 return f"{answer['suite']}:t{answer['task']}"
-        qid = row.get("query_id")
         if isinstance(qid, str) and qid:
             return qid.rsplit("-", 1)[0]
     return f"sample_{fallback_idx}"
@@ -109,12 +239,17 @@ class HierarchicalDifficultySampler:
         # Map dataset index -> subtask bucket and subtask -> list of dataset indices.
         self._idx_to_subtask: list[str] = []
         self._subtask_to_indices: dict[str, list[int]] = {}
-        raw_items = getattr(sub_dataset, "data", None)
-        for i in range(self.num_samples):
-            row = raw_items[i] if isinstance(raw_items, Sequence) else sub_dataset[i]
+        self._subtask_tags: dict[str, set[str]] = {}
+        self._dataset_subsuite_tags: set[str] = set()
+        rows = _iter_dataset_rows(sub_dataset, self.num_samples)
+        for i, row in enumerate(rows):
             st = _extract_subtask_name(row, i)
             self._idx_to_subtask.append(st)
             self._subtask_to_indices.setdefault(st, []).append(i)
+            row_tags = _infer_subsuite_tags(st, row)
+            if row_tags:
+                self._subtask_tags.setdefault(st, set()).update(row_tags)
+                self._dataset_subsuite_tags.update(row_tags)
         self._subtasks: list[str] = sorted(self._subtask_to_indices.keys())
 
         # Per-subtask online EMA statistics.
@@ -141,6 +276,14 @@ class HierarchicalDifficultySampler:
         if p < cfg.frontier_low:
             return cfg.stretch_weight
         return cfg.mastered_weight
+
+    def sample_weight(self, sample_idx: int) -> float:
+        """Return positive issue-time subtask sampling weight w_g > 0 for IPW debiasing."""
+        if 0 <= sample_idx < self.num_samples:
+            w = float(self._task_weight(self._idx_to_subtask[sample_idx]))
+            if w > 1e-8:
+                return w
+        return 1.0
 
     def sample_index(self, current_step: int) -> int:
         """Draw one dataset index prioritizing the learning frontier and skipping cooled seeds."""
@@ -214,20 +357,71 @@ class HierarchicalDifficultySampler:
             self._sample_cooldown_until.pop(sample_idx, None)
 
     def metrics(self, current_step: int) -> dict[str, float]:
+        cfg = self.config
+        valid_subtasks = set(self._subtask_to_indices.keys())
         cooling = sum(
-            1 for until in self._sample_cooldown_until.values() if until > current_step
-        )
-        frontier = sum(
             1
-            for st in self._subtasks
-            if st in self._task_ema
-            and self.config.frontier_low <= self._task_ema[st] <= self.config.frontier_high
+            for idx, until in self._sample_cooldown_until.items()
+            if 0 <= idx < self.num_samples and until > current_step
         )
-        return {
+        mastered = 0
+        frontier = 0
+        stretch = 0
+        cold_zero = 0
+        active_emas: list[float] = []
+        subsuite_buckets: dict[str, list[float]] = {}
+        subtask_tags = getattr(self, "_subtask_tags", {})
+        dataset_tags = set(getattr(self, "_dataset_subsuite_tags", ()))
+
+        for st, p in self._task_ema.items():
+            if st not in valid_subtasks:
+                continue
+            p_val = float(p)
+            active_emas.append(p_val)
+            zero_streak = self._task_zero_streak.get(st, 0)
+            if p_val <= 1e-6 and zero_streak >= cfg.cold_zero_threshold:
+                cold_zero += 1
+            elif cfg.frontier_low <= p_val <= cfg.frontier_high:
+                frontier += 1
+            elif p_val < cfg.frontier_low:
+                stretch += 1
+            else:
+                mastered += 1
+
+            tags = set(subtask_tags.get(st, ())) | _infer_subsuite_tags(st)
+            for tag in tags:
+                subsuite_buckets.setdefault(tag, []).append(p_val)
+
+        total_subtasks = len(self._subtasks)
+        visited_active = sum(
+            1 for st, v in self._task_visits.items() if st in valid_subtasks and v > 0
+        )
+        if visited_active < len(active_emas):
+            visited_active = len(active_emas)
+        pop_ema_mean = (
+            float(sum(active_emas) / len(active_emas)) if active_emas else 0.0
+        )
+        out: dict[str, float] = {
             "cooling_samples": float(cooling),
+            "population_ema_mean": pop_ema_mean,
+            "mastered_subtasks": float(mastered),
             "frontier_subtasks": float(frontier),
-            "visited_subtasks": float(len(self._task_visits)),
+            "stretch_subtasks": float(stretch),
+            "cold_zero_subtasks": float(cold_zero),
+            "visited_subtasks": float(visited_active),
+            "total_subtasks": float(total_subtasks),
+            "mastered_ratio": (
+                float(mastered / total_subtasks) if total_subtasks > 0 else 0.0
+            ),
         }
+        active_tags = dataset_tags | set(subsuite_buckets.keys())
+        for tag in _ORDERED_SUBSUITE_TAGS:
+            if tag in active_tags:
+                vals = subsuite_buckets.get(tag)
+                out[f"subsuite_ema/{tag}"] = (
+                    float(sum(vals) / len(vals)) if vals else 0.0
+                )
+        return out
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -243,17 +437,51 @@ class HierarchicalDifficultySampler:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if "rng_state" in state:
             self._rng.setstate(state["rng_state"])
-        self._task_ema = {str(k): float(v) for k, v in state.get("task_ema", {}).items()}
+        valid_subtasks = set(self._subtask_to_indices.keys())
+        raw_ema = state.get("task_ema", {}) or {}
+        raw_visits = state.get("task_visits", {}) or {}
+        raw_zero = state.get("task_zero_streak", {}) or {}
+        saved_subtasks = (
+            {str(k) for k in raw_ema}
+            | {str(k) for k in raw_visits}
+            | {str(k) for k in raw_zero}
+        )
+        # Retain only subtasks present in the current Stage dataset so sliding
+        # curricula (e.g. RoboPaint S1+S2 -> S2+S3) preserve S2 EMAs without
+        # leaking retired S1 subtasks into population_ema_mean or mastered_ratio.
+        self._task_ema = {
+            str(k): float(v)
+            for k, v in raw_ema.items()
+            if str(k) in valid_subtasks
+        }
         self._task_visits = {
-            str(k): int(v) for k, v in state.get("task_visits", {}).items()
+            str(k): int(v)
+            for k, v in raw_visits.items()
+            if str(k) in valid_subtasks
         }
         self._task_zero_streak = {
-            str(k): int(v) for k, v in state.get("task_zero_streak", {}).items()
+            str(k): int(v)
+            for k, v in raw_zero.items()
+            if str(k) in valid_subtasks
         }
-        self._sample_equal_streak = {
-            int(k): int(v) for k, v in state.get("sample_equal_streak", {}).items()
-        }
-        self._sample_cooldown_until = {
-            int(k): int(v) for k, v in state.get("sample_cooldown_until", {}).items()
-        }
+        raw_eq = state.get("sample_equal_streak", {}) or {}
+        raw_cd = state.get("sample_cooldown_until", {}) or {}
+        retired_subtasks_present = not saved_subtasks.issubset(valid_subtasks)
+        index_out_of_range = any(
+            int(k) < 0 or int(k) >= self.num_samples
+            for k in (*raw_eq.keys(), *raw_cd.keys())
+        )
+        if retired_subtasks_present or index_out_of_range:
+            # Dataset row indices shifted across curriculum stages: drop raw
+            # integer index cooldowns so newly introduced tasks are never
+            # falsely placed into cooldown.
+            self._sample_equal_streak = {}
+            self._sample_cooldown_until = {}
+        else:
+            self._sample_equal_streak = {
+                int(k): int(v) for k, v in raw_eq.items()
+            }
+            self._sample_cooldown_until = {
+                int(k): int(v) for k, v in raw_cd.items()
+            }
         self._total_sampled = int(state.get("total_sampled", 0))

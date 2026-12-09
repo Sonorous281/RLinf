@@ -32,6 +32,7 @@ from uuid import uuid4
 import httpx
 from omegaconf import DictConfig, OmegaConf
 from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+from robots.rl.protocol.validation import classify_empty_tool_calls
 from robots.rl.protocol.wire import (
     BINARY_EXECUTE_MEDIA_TYPE as _BINARY_EXECUTE_MEDIA_TYPE,  # noqa: F401
 )
@@ -50,7 +51,10 @@ from rlinf.agents.rpent.simulators import episode_task, mixed_simulators
 from rlinf.agents.tokenization import get_agentic_tokenizer
 from rlinf.config import release_image_replay_enabled
 from rlinf.data.schema.reasoning_requests import RolloutRequest
-from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    apply_group_invalid_tool_mask,
+)
 from rlinf.scheduler import Channel
 from rlinf.utils.image_replay import cleanup_replay_dirs
 from rlinf.utils.placement import ModelParallelComponentPlacement
@@ -66,6 +70,18 @@ _RETRY_KINDS = ("env_setup", "model_transport", "tool_transport", "episode_timeo
 _MIN_RETRIED_EPISODES = 3
 _PAINT_END_REASONS = frozenset({"submit_painting", "environment_step_limit"})
 _PAINT_SUCCESS_THRESHOLD = 0.5
+_PROTOCOL_ERROR_KINDS: tuple[str, ...] = (
+    "tool_syntax_malformed",
+    "plain_text_early_exit",
+    "tool_name",
+    "tool_parallel_violation",
+    "tool_unseen_view",
+    "tool_unknown_mask_id",
+    "tool_arguments",
+)
+_NORMAL_BUDGET_REASONS = frozenset(
+    {"environment_step_limit", "request_limit", "episode_timeout"}
+)
 
 
 def compute_rpent_episode_reward(
@@ -81,18 +97,25 @@ def compute_rpent_episode_reward(
     length_penalty_max_tokens: int = 8192,
     length_penalty_coef: float = 0.0,
     truncation_penalty: float | None = None,
+    protocol_failed: bool = False,
+    protocol_penalty: float | None = None,
+    abnormal_termination: bool = False,
 ) -> dict[str, float]:
     """Compute shaped RL reward ``R_i`` and unpenalized ``R_task_i`` in ``[0, 1]``.
 
     - ``s_i in [0, 1]`` is enabled only for ``environment in process_reward_envs``
-      (e.g. ``robodojo``, ``robolab``); all other envs remain pure ``{0, 1}``.
+      on normal budget exhaustion; abnormal termination, truncation, or protocol
+      violations force ``s_i = 0.0`` and ``R_task_i = 0.0``.
     - ``Phi_i = max_t clip((L_{i,t} - L_soft) / (L_max - L_soft), 0, 1)``.
-    - ``R_task_i = 1.0`` if ``native_success`` else ``alpha * s_i`` (fed to
-      ``difficulty_sampler`` so length/truncation shaping never distorts difficulty).
-    - ``R_i = truncation_penalty`` if ``response_truncated`` (when configured),
+    - ``R_task_i = 1.0`` if ``native_success`` else ``alpha * s_i``.
+    - ``R_i = protocol_penalty`` if ``protocol_failed`` (when configured),
+      else ``truncation_penalty`` if ``response_truncated`` (when configured),
       else ``1.0 - beta * Phi_i`` if ``native_success``,
       else ``max(0.0, alpha * s_i - beta * Phi_i)``.
     """
+    if protocol_penalty is None:
+        protocol_penalty = truncation_penalty
+
     max_turn_tokens = max((int(n) for n in turn_response_lengths), default=0)
     span = int(length_penalty_max_tokens) - int(length_penalty_soft_tokens)
     if float(length_penalty_coef) > 0.0 and span > 0 and turn_response_lengths:
@@ -108,7 +131,11 @@ def compute_rpent_episode_reward(
 
     s_i = 0.0
     if (
-        environment in process_reward_envs
+        not (
+            (response_truncated or protocol_failed or abnormal_termination)
+            and not native_success
+        )
+        and environment in process_reward_envs
         and progress_score is not None
         and math.isfinite(float(progress_score))
     ):
@@ -118,7 +145,9 @@ def compute_rpent_episode_reward(
     beta = float(length_penalty_coef)
     task_reward = 1.0 if native_success else alpha * s_i
 
-    if response_truncated and truncation_penalty is not None:
+    if not native_success and protocol_failed and protocol_penalty is not None:
+        reward = float(protocol_penalty)
+    elif response_truncated and truncation_penalty is not None:
         reward = float(truncation_penalty)
     elif native_success:
         reward = 1.0 - beta * phi
@@ -160,112 +189,6 @@ def _unpickle_rpent_episode_error(
     message: str, kind: str, retryable: bool
 ) -> RPentEpisodeError:
     return RPentEpisodeError(message, kind=kind, retryable=retryable)
-
-
-def apply_group_invalid_tool_mask(
-    rollout_result: DynamicRolloutResult,
-) -> DynamicRolloutResult:
-    """Gate invalid tool-call turn masks by continuous group-advantage sign.
-
-    Within each multi-trajectory group, compute the continuous reward mean
-    ``mean_r = sum(rewards) / len(rewards)``:
-    - If ``R_i >= mean_r`` (``A_i >= 0``), set ``response_mask = 0`` wherever
-      ``invalid_response_mask == 1`` so invalid tool calls are never positively
-      reinforced and 100% of positive credit stays on valid turns.
-    - If ``R_i < mean_r`` (``A_i < 0``), preserve ``response_mask = 1`` on
-      invalid tool-call tokens so below-mean trajectories receive the full
-      negative Dr.GRPO gradient.
-    """
-    group_size = int(rollout_result.group_size)
-    if group_size <= 1 or rollout_result.num_sequence == 0:
-        return rollout_result
-
-    turn_extra = rollout_result.extra_fields_turn or {}
-    raw_inv_masks = turn_extra.get("invalid_response_mask")
-    raw_inv_flags = turn_extra.get("invalid_tool_call")
-    raw_inv_counts = turn_extra.get("invalid_tool_turns")
-    if raw_inv_masks is None and raw_inv_flags is None:
-        return rollout_result
-
-    traj_extra = rollout_result.extra_fields_traj
-    raw_traj_rewards = (traj_extra or {}).get("reward")
-    if (
-        isinstance(raw_traj_rewards, list)
-        and len(raw_traj_rewards) == group_size
-        and all(r is not None for r in raw_traj_rewards)
-    ):
-        traj_rewards = [float(r) for r in raw_traj_rewards]
-    else:
-        meta_rewards = rollout_result.group_metadata().rewards
-        if len(meta_rewards) != group_size or any(r is None for r in meta_rewards):
-            return rollout_result
-        traj_rewards = [float(r) for r in meta_rewards if r is not None]
-
-    mean_r = sum(traj_rewards) / len(traj_rewards)
-    # Guard ~1e-16 IEEE-754 rounding when all group rewards are identical (A_i == 0).
-    is_non_negative_adv = [r >= mean_r - 1e-12 for r in traj_rewards]
-
-    existing_masks = rollout_result.response_mask
-    new_masks: list[list[int]] = []
-    masked_pos = [0] * group_size
-    kept_neg = [0] * group_size
-    mask_modified = existing_masks is not None
-
-    for seq_idx in range(rollout_result.num_sequence):
-        traj_idx = rollout_result.idx_to_traj[seq_idx]
-        rlen = rollout_result.response_lengths[seq_idx]
-        base_mask = (
-            [int(bool(x)) for x in existing_masks[seq_idx]]
-            if existing_masks is not None and existing_masks[seq_idx] is not None
-            else [1] * rlen
-        )
-        inv_flag = bool(
-            raw_inv_flags[seq_idx]
-            if raw_inv_flags is not None and seq_idx < len(raw_inv_flags)
-            else False
-        )
-        seq_inv_mask = (
-            raw_inv_masks[seq_idx]
-            if raw_inv_masks is not None and seq_idx < len(raw_inv_masks)
-            else None
-        )
-        inv_mask = (
-            [int(bool(x)) for x in seq_inv_mask]
-            if seq_inv_mask is not None
-            else [1 if inv_flag else 0] * rlen
-        )
-        if len(inv_mask) != len(base_mask):
-            raise ValueError(
-                f"invalid_response_mask length {len(inv_mask)} != response_mask length {len(base_mask)}"
-            )
-        raw_cnt = (
-            raw_inv_counts[seq_idx]
-            if raw_inv_counts is not None and seq_idx < len(raw_inv_counts)
-            else None
-        )
-        row_inv_turns = (
-            int(raw_cnt)
-            if raw_cnt is not None
-            else (1 if any(inv_mask) or inv_flag else 0)
-        )
-
-        if is_non_negative_adv[traj_idx]:
-            if any(inv_mask):
-                base_mask = [
-                    0 if inv else m for m, inv in zip(base_mask, inv_mask, strict=True)
-                ]
-                mask_modified = True
-            masked_pos[traj_idx] += row_inv_turns
-        else:
-            kept_neg[traj_idx] += row_inv_turns
-        new_masks.append(base_mask)
-
-    if mask_modified:
-        rollout_result.response_mask = new_masks
-    if traj_extra is not None:
-        traj_extra["invalid_tool_turns_masked_pos"] = masked_pos
-        traj_extra["invalid_tool_turns_kept_neg"] = kept_neg
-    return rollout_result
 
 
 class RPentAgentLoopWorker(MultiAgentLoopWorker):
@@ -346,6 +269,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self._truncation_penalty: float | None = (
             None if raw_trunc_pen is None else float(raw_trunc_pen)
         )
+        self._max_output_retries = int(cfg.agentloop.get("max_output_retries", 0))
+        raw_proto_pen = cfg.agentloop.get("protocol_penalty", self._truncation_penalty)
+        self._protocol_penalty: float | None = (
+            None if raw_proto_pen is None else float(raw_proto_pen)
+        )
+        self._max_parallel_read_calls = int(
+            cfg.tools.rpent.get("max_parallel_read_calls", 8)
+        )
         raw_max_turns_per_env = cfg.agentloop.get("max_turns_per_env", None)
         if raw_max_turns_per_env is not None:
             raw_max_turns_per_env = OmegaConf.to_container(
@@ -398,6 +329,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "invalid_tool_turns",
             "invalid_tool_turns_masked_pos",
             "invalid_tool_turns_kept_neg",
+            "protocol_error_kinds",
+            "protocol_error_tools",
+            "parallel_read_turns",
+            "parallel_read_calls_total",
             "infra_retries",
             "infra_retry_errors",
         ]
@@ -476,6 +411,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         image_size = rpent.get("image_size")
         max_episode_steps = int(rpent.get("max_episode_steps", 10000))
         max_actions = rpent.get("max_actions_per_call", 4)
+        max_parallel_read = getattr(
+            self,
+            "_max_parallel_read_calls",
+            rpent.get("max_parallel_read_calls", 8),
+        )
         if spec is not None:
             if spec.image_size is not None:
                 image_size = spec.image_size
@@ -483,15 +423,31 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 max_episode_steps = spec.max_episode_steps
             if spec.max_actions_per_call is not None:
                 max_actions = spec.max_actions_per_call
+        task_payload = task
+        runner_cfg = getattr(self, "cfg", {}).get("runner") or {}
+        if (
+            task.get("environment") == "robouniverse"
+            and "require_rgbd_cartesian" not in task
+            and runner_cfg.get("task_type") != "reasoning_eval"
+        ):
+            task_payload = {
+                **task,
+                "require_rgbd_cartesian": bool(
+                    rpent.get("require_rgbd_cartesian", True)
+                ),
+            }
         sim_client = SimPoolClient(client)
         try:
             return await sim_client.open_session(
                 endpoint,
-                task,
+                task_payload,
                 cohort_id=getattr(self, "_generation_cohort_id", None),
                 max_episode_steps=max_episode_steps,
                 image_size=None if image_size is None else int(image_size),
                 max_actions_per_call=None if max_actions is None else int(max_actions),
+                max_parallel_read_calls=(
+                    None if max_parallel_read is None else int(max_parallel_read)
+                ),
                 reasoning=self._thinking_enabled,
                 include_jaw_mm=bool(rpent.get("include_jaw_mm", False)),
                 record_artifacts=bool(rpent.get("record_artifacts", False)),
@@ -672,20 +628,32 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             reason,
         )
 
-    async def _parse_response(
+    async def _parse_response_with_diag(
         self, response_ids: list[int], tools: list[dict] | None, turn_idx: int
-    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
-        """Decode sampled tokens into text, parsed tool calls, and assistant wire dict."""
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any], str | None]:
+        """Decode sampled tokens into text, parsed tool calls, wire dict, and parser diag."""
         response_text = self.tokenizer.decode(response_ids, skip_special_tokens=False)
         answer = response_text.removesuffix(self.tokenizer.eos_token or "")
         reasoning, found, after = answer.partition(_THINK_END)
-        if not self._thinking_enabled:
+        thinking_enabled = bool(getattr(self, "_thinking_enabled", True))
+        if not thinking_enabled:
             found = ""
+        missing_think = bool(thinking_enabled and not found)
         if found:
             answer = after
         else:
             reasoning = ""
-        content, requests = await self.toolcall_parser(answer, tools=tools)
+        parse_diag: str | None = None
+        if missing_think:
+            content = answer
+            requests = []
+            parse_diag = "missing_think_end"
+        elif callable(getattr(self.toolcall_parser, "parse_with_diagnostics", None)):
+            content, requests, parse_diag = (
+                await self.toolcall_parser.parse_with_diagnostics(answer, tools=tools)
+            )
+        else:
+            content, requests = await self.toolcall_parser(answer, tools=tools)
         calls = [
             {
                 "id": f"call_{turn_idx}_{idx}",
@@ -710,6 +678,15 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             message["reasoning_content"] = reasoning.strip()
         if tool_calls_wire:
             message["tool_calls"] = tool_calls_wire
+        return response_text, calls, message, parse_diag
+
+    async def _parse_response(
+        self, response_ids: list[int], tools: list[dict] | None, turn_idx: int
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        """Decode sampled tokens into text, parsed tool calls, and assistant wire dict."""
+        response_text, calls, message, _ = await self._parse_response_with_diag(
+            response_ids, tools, turn_idx
+        )
         return response_text, calls, message
 
     async def _sample_turn(
@@ -836,7 +813,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         turn_version_end = generated.get("version_end")
 
                 response_ids = generated["output_ids"]
-                response_text, calls, message = await self._parse_response(
+                (
+                    response_text,
+                    calls,
+                    message,
+                    parse_diag,
+                ) = await self._parse_response_with_diag(
                     response_ids, conv.tools, turn_idx
                 )
                 history.record(messages, conv.tools, prompt_ids, response_ids, message)
@@ -860,6 +842,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         "invalid_tool_call": False,
                         "invalid_response_mask": [0] * len(response_ids),
                         "invalid_tool_turns": 0,
+                        **({"parse_diag": parse_diag} if parse_diag is not None else {}),
                         **(
                             {"rollout_weight_versions": list(weight_versions)}
                             if weight_versions is not None
@@ -908,12 +891,33 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 output_turns.append(completed_turn)
 
         invalid_tool_turns = 0
+        protocol_failed = False
+        protocol_error_kinds: list[str] = []
+        protocol_error_tools: list[str] = []
+        parallel_read_turns = 0
+        parallel_read_calls_total = 0
         reward = 0.0
         success = truncated = False
         reason = "request_limit"
         canvas_sha256 = None
         progress_score: float | None = None
         gen_s = tool_s = 0.0
+        agentloop_cfg = getattr(self.cfg, "agentloop", {}) or {}
+        max_retries = int(
+            getattr(
+                self,
+                "_max_output_retries",
+                agentloop_cfg.get("max_output_retries", 0),
+            )
+        )
+        max_parallel_read = int(
+            getattr(
+                self,
+                "_max_parallel_read_calls",
+                rpent_cfg.get("max_parallel_read_calls", 8),
+            )
+        )
+        thinking_enabled = bool(getattr(self, "_thinking_enabled", True))
 
         async with self._episode_slot(queue_timeout_s):
             open_started = time.monotonic()
@@ -957,6 +961,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         tools=opened["tools"],
                         environment=environment,
                         compaction=self._compaction,
+                        max_output_retries=max_retries,
+                        max_parallel_read_calls=max_parallel_read,
                         initial_images=initial_images,
                         initial_image_cameras=opened.get("image_cameras") or (),
                         record_history=False,
@@ -1073,7 +1079,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     )
                     est_at_last_record = conv.estimate_tokens()
                     if finish == "length":
-                        if self._mask_truncated_turn:
+                        if getattr(self, "_mask_truncated_turn", False):
                             turn_output.response_mask = [0] * len(
                                 turn_output.response_ids
                             )
@@ -1082,39 +1088,93 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         reason = "response_truncated"
                         break
                     if not calls:
-                        _record_turn(turn_output)
-                        turn_output = None
-                        reason = "planner_completed"
-                        break
-
-                    err_kind, _, args, should_retry = conv.validate_or_retry(calls)
-                    if err_kind is not None:
+                        err_kind, subtype_detail, err_msg = classify_empty_tool_calls(
+                            turn_output.response_text or "",
+                            thinking_enabled=thinking_enabled,
+                            parse_diag=turn_output.extra_fields.get("parse_diag"),
+                        )
+                        err_kind, err_msg, _, should_retry = (
+                            conv.record_protocol_error_or_retry(err_kind, err_msg)
+                        )
                         invalid_tool_turns += 1
+                        protocol_error_kinds.append(err_kind)
+                        protocol_error_tools.append("__empty__")
                         turn_output.extra_fields["invalid_tool_call"] = True
                         turn_output.extra_fields["invalid_response_mask"] = [1] * len(
                             turn_output.response_ids
                         )
                         turn_output.extra_fields["invalid_tool_turns"] = 1
+                        turn_output.extra_fields["protocol_error_kind"] = err_kind
+                        turn_output.extra_fields["protocol_error_detail"] = (
+                            subtype_detail
+                        )
                         _record_turn(turn_output)
                         turn_output = None
                         if should_retry:
                             continue
+                        protocol_failed = True
+                        progress_score = 0.0
                         reason = err_kind
                         break
 
+                    err_kind, _, args_list, should_retry = (
+                        conv.validate_or_retry_batch(calls)
+                    )
+                    if err_kind is not None or args_list is None:
+                        eff_kind = err_kind or "tool_arguments"
+                        invalid_tool_turns += 1
+                        protocol_error_kinds.append(eff_kind)
+                        for c in calls:
+                            protocol_error_tools.append(
+                                str(c.get("name") or "__empty__")
+                            )
+                        turn_output.extra_fields["invalid_tool_call"] = True
+                        turn_output.extra_fields["invalid_response_mask"] = [1] * len(
+                            turn_output.response_ids
+                        )
+                        turn_output.extra_fields["invalid_tool_turns"] = 1
+                        turn_output.extra_fields["protocol_error_kind"] = eff_kind
+                        _record_turn(turn_output)
+                        turn_output = None
+                        if should_retry:
+                            continue
+                        protocol_failed = True
+                        progress_score = 0.0
+                        reason = eff_kind
+                        break
+
+                    if len(calls) >= 2:
+                        parallel_read_turns += 1
+                        parallel_read_calls_total += len(calls)
                     _record_turn(turn_output)
                     turn_output = None
 
-                    name = calls[0]["name"]
+                    call_names = ",".join(c["name"] for c in calls)
                     tool_started = time.monotonic()
                     try:
-                        executed, images = await asyncio.wait_for(
-                            sim_client.execute(endpoint, sid, name, args),
-                            timeout=tool_timeout_s,
-                        )
+                        if len(calls) == 1 or not hasattr(sim_client, "execute_batch"):
+                            batch_results: list[tuple[dict[str, Any], list[bytes]]] = []
+                            for c, a in zip(calls, args_list, strict=True):
+                                single = await asyncio.wait_for(
+                                    sim_client.execute(endpoint, sid, c["name"], a),
+                                    timeout=tool_timeout_s,
+                                )
+                                batch_results.append(single)
+                        else:
+                            batch_results = await asyncio.wait_for(
+                                sim_client.execute_batch(
+                                    endpoint,
+                                    sid,
+                                    [
+                                        (c["name"], a)
+                                        for c, a in zip(calls, args_list, strict=True)
+                                    ],
+                                ),
+                                timeout=tool_timeout_s,
+                            )
                     except asyncio.TimeoutError as exc:
                         raise RPentEpisodeError(
-                            f"Tool {name} on {endpoint} exceeded {tool_timeout_s:g}s",
+                            f"Tool {call_names} on {endpoint} exceeded {tool_timeout_s:g}s",
                             kind="tool_transport",
                         ) from exc
                     except SimPoolClientError as exc:
@@ -1124,35 +1184,99 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             else exc.kind
                         )
                         raise RPentEpisodeError(
-                            f"Tool {name} failed on {endpoint}: {exc}",
+                            f"Tool {call_names} failed on {endpoint}: {exc}",
                             kind=kind,
                             retryable=exc.retryable,
                         ) from exc
                     finally:
                         tool_s += time.monotonic() - tool_started
 
-                    done = self._execution_done(executed, environment=environment)
-                    if images:
-                        self._maybe_dump_sample_images(
-                            environment=environment,
-                            phase=f"turn{len(turn_response_lengths)}",
+                    episode_done = False
+                    for call, (executed, images) in zip(
+                        calls, batch_results, strict=True
+                    ):
+                        done = self._execution_done(executed, environment=environment)
+                        if images:
+                            self._maybe_dump_sample_images(
+                                environment=environment,
+                                phase=f"turn{len(turn_response_lengths)}",
+                                images=images,
+                                cameras=executed.get("image_cameras") or (),
+                            )
+                        conv.append_tool_result(
+                            tool_name=call["name"],
+                            tool_call_id=call["id"],
+                            text=executed["text"],
                             images=images,
-                            cameras=executed.get("image_cameras") or (),
                         )
-                    conv.append_tool_result(
-                        tool_name=name,
-                        tool_call_id=calls[0]["id"],
-                        text=executed["text"],
-                        images=images,
-                    )
-                    if "progress_score" in executed:
-                        progress_score = executed.get("progress_score")
-                    if done:
-                        reward, success, truncated, reason = self._terminal_outcome(
-                            executed, environment=environment
-                        )
-                        canvas_sha256 = executed.get("canvas_sha256")
+                        if "progress_score" in executed:
+                            progress_score = executed.get("progress_score")
+                        if done:
+                            reward, success, truncated, reason = self._terminal_outcome(
+                                executed, environment=environment
+                            )
+                            canvas_sha256 = executed.get("canvas_sha256")
+                            episode_done = True
+                            break
+                    if episode_done:
                         break
+
+                finalize_on_exit = (
+                    bool(opened.get("finalize_on_exit"))
+                    or environment == "robouniverse"
+                )
+                if (
+                    finalize_on_exit
+                    and turn_response_lengths
+                    and not success
+                    and not protocol_failed
+                    and reason in {"request_limit", "environment_step_limit"}
+                ):
+                    fin_started = time.monotonic()
+                    try:
+                        fin_executed, _ = await asyncio.wait_for(
+                            sim_client.execute(
+                                endpoint, sid, "finish", {}, finalize=True
+                            ),
+                            timeout=tool_timeout_s,
+                        )
+                    except asyncio.TimeoutError as exc:
+                        raise RPentEpisodeError(
+                            f"Finalize on {endpoint} exceeded {tool_timeout_s:g}s",
+                            kind="tool_transport",
+                        ) from exc
+                    except SimPoolClientError as exc:
+                        kind = (
+                            "tool_transport"
+                            if exc.kind in {"tool_infrastructure", "verify"}
+                            else exc.kind
+                        )
+                        raise RPentEpisodeError(
+                            f"Finalize failed on {endpoint}: {exc}",
+                            kind=kind,
+                            retryable=exc.retryable,
+                        ) from exc
+                    finally:
+                        tool_s += time.monotonic() - fin_started
+                    self._execution_done(fin_executed, environment=environment)
+                    verdict = fin_executed.get("verdict")
+                    if verdict is None:
+                        try:
+                            fin_body = json.loads(fin_executed.get("text") or "{}")
+                            if isinstance(fin_body, dict):
+                                verdict = fin_body.get("verdict")
+                        except ValueError:
+                            verdict = None
+                    if verdict == "success" or (
+                        verdict is None and bool(fin_executed.get("success"))
+                    ):
+                        success = True
+                        reward = 1.0
+                        reason = "success"
+                    else:
+                        success = False
+                        reward = 0.0
+                    truncated = bool(fin_executed.get("truncated", truncated))
             except BaseException:
                 cleanup_replay_dirs([store_dir])
                 raise
@@ -1174,6 +1298,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             )
 
         response_truncated = (not success) and (reason == "response_truncated")
+        abnormal_termination = (not success) and (reason not in _NORMAL_BUDGET_REASONS)
+        if not success and (
+            protocol_failed or response_truncated or abnormal_termination
+        ):
+            progress_score = 0.0
+        _trunc_pen = getattr(
+            self, "_truncation_penalty", agentloop_cfg.get("truncation_penalty", None)
+        )
+        if _trunc_pen is not None:
+            _trunc_pen = float(_trunc_pen)
+        _proto_pen = getattr(
+            self,
+            "_protocol_penalty",
+            agentloop_cfg.get("protocol_penalty", _trunc_pen),
+        )
+        if _proto_pen is not None:
+            _proto_pen = float(_proto_pen)
         reward_info = compute_rpent_episode_reward(
             native_success=success,
             response_truncated=response_truncated,
@@ -1187,17 +1328,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             ),
             length_penalty_max_tokens=getattr(self, "_length_penalty_max_tokens", 8192),
             length_penalty_coef=getattr(self, "_length_penalty_coef", 0.0),
-            truncation_penalty=getattr(self, "_truncation_penalty", None),
+            truncation_penalty=_trunc_pen,
+            protocol_failed=protocol_failed,
+            protocol_penalty=_proto_pen,
+            abnormal_termination=abnormal_termination,
         )
         if environment == "robopaint":
-            paint_reward = float(reward)
-            reward_info["task_reward"] = paint_reward
-            if (
-                response_truncated
-                and getattr(self, "_truncation_penalty", None) is not None
-            ):
-                reward = float(self._truncation_penalty)
+            if protocol_failed:
+                paint_reward = 0.0
+                reward_info["task_reward"] = 0.0
+                reward = float(_proto_pen) if _proto_pen is not None else 0.0
+            elif response_truncated:
+                paint_reward = 0.0
+                reward_info["task_reward"] = 0.0
+                reward = float(_trunc_pen) if _trunc_pen is not None else 0.0
             else:
+                paint_reward = float(reward)
+                reward_info["task_reward"] = paint_reward
                 reward = max(
                     0.0,
                     paint_reward
@@ -1235,6 +1382,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 "invalid_tool_turns": invalid_tool_turns,
                 "invalid_tool_turns_masked_pos": 0,
                 "invalid_tool_turns_kept_neg": 0,
+                "protocol_error_kinds": protocol_error_kinds,
+                "protocol_error_tools": protocol_error_tools,
+                "parallel_read_turns": parallel_read_turns,
+                "parallel_read_calls_total": parallel_read_calls_total,
             },
         )
 
@@ -1482,6 +1633,41 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             metrics["__sum__/rpent/invalid_tool_turns_kept_neg"] = sum(
                 int(t or 0) for t in traj["invalid_tool_turns_kept_neg"]
             )
+        proto_kinds_col = traj.get("protocol_error_kinds")
+        if proto_kinds_col is not None:
+            norm_kinds = [list(k or ()) for k in proto_kinds_col]
+            flat_kind_counts = Counter(k for ks in norm_kinds for k in ks)
+            all_kinds = list(_PROTOCOL_ERROR_KINDS) + sorted(
+                k for k in flat_kind_counts if k not in _PROTOCOL_ERROR_KINDS
+            )
+            for kind in all_kinds:
+                metrics[f"__mean__/rpent/protocol_error_rate/{kind}"] = (
+                    sum(1 for ks in norm_kinds if kind in ks),
+                    episodes,
+                )
+                metrics[f"__sum__/rpent/protocol_errors/{kind}"] = int(
+                    flat_kind_counts.get(kind, 0)
+                )
+        proto_tools_col = traj.get("protocol_error_tools")
+        if proto_tools_col is not None:
+            tool_counts = Counter(
+                str(t) for ts in proto_tools_col for t in (ts or ()) if t
+            )
+            for tool_name, cnt in sorted(tool_counts.items()):
+                metrics[f"__sum__/rpent/protocol_errors_by_tool/{tool_name}"] = int(cnt)
+        par_turns_col = traj.get("parallel_read_turns")
+        if par_turns_col is not None:
+            total_par_turns = sum(int(x or 0) for x in par_turns_col)
+            total_ep_turns = sum(int(x or 0) for x in traj.get("turns", ()))
+            metrics["__mean__/rpent/parallel_read_turn_rate"] = (
+                (total_par_turns, total_ep_turns) if total_ep_turns > 0 else (0, 1)
+            )
+        par_calls_col = traj.get("parallel_read_calls_total")
+        if par_calls_col is not None:
+            metrics["__mean__/rpent/parallel_read_calls_per_episode"] = (
+                sum(int(x or 0) for x in par_calls_col),
+                episodes,
+            )
         process_reward_envs = getattr(self, "_process_reward_envs", frozenset())
         for env in sorted(set(envs)):
             env_indices = [i for i, e in enumerate(envs) if e == env]
@@ -1508,6 +1694,27 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 metrics[f"__mean__/rpent/{env}/invalid_tool_episode_rate"] = (
                     sum(
                         int(traj["invalid_tool_turns"][i] or 0) > 0 for i in env_indices
+                    ),
+                    n_env,
+                )
+            if proto_kinds_col is not None:
+                metrics[f"__mean__/rpent/{env}/protocol_error_rate"] = (
+                    sum(1 for i in env_indices if proto_kinds_col[i]),
+                    n_env,
+                )
+                metrics[f"__mean__/rpent/{env}/plain_text_early_exit_rate"] = (
+                    sum(
+                        1
+                        for i in env_indices
+                        if "plain_text_early_exit" in (proto_kinds_col[i] or ())
+                    ),
+                    n_env,
+                )
+                metrics[f"__mean__/rpent/{env}/tool_syntax_malformed_rate"] = (
+                    sum(
+                        1
+                        for i in env_indices
+                        if "tool_syntax_malformed" in (proto_kinds_col[i] or ())
                     ),
                     n_env,
                 )

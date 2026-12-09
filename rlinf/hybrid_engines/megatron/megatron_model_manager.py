@@ -775,6 +775,10 @@ class MegatronModelManager:
             ]
             try:
                 return orig_dummy_step(hdo_self)
+            except KeyError:
+                if torch.cuda.is_available():
+                    raise
+                return False, None, None
             finally:
                 h2d_stream = getattr(hdo_self, "_h2d_stream", None)
                 if h2d_stream is not None and torch.cuda.is_available():
@@ -788,61 +792,112 @@ class MegatronModelManager:
         finally:
             HybridDeviceOptimizer.dummy_step = orig_dummy_step
 
-    def _sync_hdo_after_checkpoint_load(self) -> None:
-        """Sync HybridDeviceOptimizer sub-optimizers with loaded FP32 master params.
+    def _resync_optimizer_and_model_params_after_load(self) -> None:
+        """Sync HybridDeviceOptimizer sub-optimizers, main shards, and DP full buffers.
 
         Megatron's ``DistributedOptimizer.load_parameter_state_from_dp_zero`` writes
         ``master_param``, ``exp_avg``, and ``exp_avg_sq`` into ``hdo.state`` without
         calling ``hdo._sync_hdo_state_to_sub_optimizers()``, leaving ``cpu_optimizers``
-        with bf16-quantized ``fp32_param`` copies instead of the checkpoint's true
-        FP32 ``master_param``.
+        desynchronized and any ``dummy_step()``-mutated local shards stale.
+
+        Follows the strict unidirectional recovery order:
+          checkpoint HDO state -> HDO sub-optimizers & main_params
+          -> local 1/DP model shards (_copy_main_params_to_model_params)
+          -> full DP model buffers (bucket_group.start_param_sync(force_sync=True))
+        NEVER calls ``optimizer.reload_model_params()``.
         """
         optimizer = getattr(self, "optimizer", None)
         if optimizer is None:
             return
-        opts = (
-            optimizer.chained_optimizers
-            if isinstance(optimizer, ChainedOptimizer)
-            else [optimizer]
-        )
-        for opt in opts:
-            inner_opt = getattr(opt, "optimizer", None)
-            if (
-                inner_opt is None
-                or inner_opt.__class__.__name__ != "HybridDeviceOptimizer"
-            ):
-                continue
-            if len(inner_opt.state) == 0:
-                for orig_param, inner_param in getattr(
-                    inner_opt, "param_to_inner_param", {}
-                ).items():
-                    if inner_param is not orig_param:
-                        inner_param.data.copy_(orig_param.data)
-                continue
+        sub_opts = getattr(optimizer, "chained_optimizers", None)
+        if sub_opts is None:
+            sub_opts = [optimizer]
 
-            orig_update_fp32 = getattr(
-                inner_opt, "_update_fp32_params_by_new_state", None
-            )
+        any_main_copied = False
+        for opt in sub_opts:
+            inner_opt = getattr(opt, "optimizer", opt)
+            sync_fn = getattr(inner_opt, "_sync_hdo_state_to_sub_optimizers", None)
+            if callable(sync_fn):
+                hdo_state = getattr(inner_opt, "state", None)
+                if (
+                    inner_opt.__class__.__name__ == "HybridDeviceOptimizer"
+                    and isinstance(hdo_state, dict)
+                    and len(hdo_state) == 0
+                ):
+                    # Base/release checkpoint with no optimizer state loaded: copy
+                    # freshly loaded model params into HDO inner params and do not
+                    # overwrite model shards from empty optimizer state.
+                    for orig_param, inner_param in getattr(
+                        inner_opt, "param_to_inner_param", {}
+                    ).items():
+                        if inner_param is not orig_param:
+                            inner_param.data.copy_(orig_param.data)
+                    continue
 
-            def _safe_update_fp32(hdo=inner_opt):
-                if not getattr(hdo, "param_update_in_fp32", False):
-                    return
-                for param, state in hdo.state.items():
-                    if "master_param" not in state:
-                        continue
-                    target = hdo.param_to_fp32_param.get(param)
-                    if target is None:
-                        target = hdo.param_to_inner_param.get(param)
-                    if target is not None:
-                        target.data.copy_(state["master_param"])
+                orig_update_fp32 = getattr(
+                    inner_opt, "_update_fp32_params_by_new_state", None
+                )
 
-            if orig_update_fp32 is not None:
-                inner_opt._update_fp32_params_by_new_state = _safe_update_fp32
-            try:
-                inner_opt._sync_hdo_state_to_sub_optimizers()
-            finally:
+                def _safe_update_fp32(hdo=inner_opt):
+                    if not getattr(hdo, "param_update_in_fp32", False):
+                        return
+                    for param, state in getattr(hdo, "state", {}).items():
+                        if not isinstance(state, dict) or "master_param" not in state:
+                            continue
+                        target = (getattr(hdo, "param_to_fp32_param", None) or {}).get(
+                            param
+                        )
+                        if target is None:
+                            target = (
+                                getattr(hdo, "param_to_inner_param", None) or {}
+                            ).get(param)
+                        if target is not None:
+                            target.data.copy_(state["master_param"])
+
                 if orig_update_fp32 is not None:
-                    inner_opt._update_fp32_params_by_new_state = orig_update_fp32
+                    inner_opt._update_fp32_params_by_new_state = _safe_update_fp32
+                try:
+                    sync_fn()
+                finally:
+                    if orig_update_fp32 is not None:
+                        inner_opt._update_fp32_params_by_new_state = orig_update_fp32
+
+                param_to_fp32 = getattr(inner_opt, "param_to_fp32_param", None) or {}
+                for param, fp32_param in param_to_fp32.items():
+                    if param is not fp32_param:
+                        param.data.copy_(fp32_param.data)
+
+            copy_main_fn = getattr(opt, "_copy_main_params_to_model_params", None)
+            if callable(copy_main_fn):
+                copy_main_fn()
+                any_main_copied = True
+
+        raw_model = getattr(self, "model", None)
+        model_chunks = (
+            list(raw_model)
+            if isinstance(raw_model, (list, tuple))
+            else ([raw_model] if raw_model is not None else [])
+        )
+        if model_chunks and all(
+            hasattr(chunk, "bucket_groups") and chunk.bucket_groups
+            for chunk in model_chunks
+        ):
+            for chunk in model_chunks:
+                for bg in chunk.bucket_groups:
+                    bg.start_param_sync(force_sync=True)
+                    if getattr(bg, "param_gather_handle", None) is not None and callable(
+                        getattr(bg, "finish_param_sync", None)
+                    ):
+                        bg.finish_param_sync()
+        elif any_main_copied:
+            for opt in sub_opts:
+                gather_fn = getattr(opt, "all_gather_model_params", None)
+                if callable(gather_fn):
+                    gather_fn()
+
+    def _sync_hdo_after_checkpoint_load(self) -> None:
+        """Backward-compatible alias for ``_resync_optimizer_and_model_params_after_load``."""
+        self._resync_optimizer_and_model_params_after_load()
 
     def load_checkpoint(self, load_path):
         with self.ensure_onloaded_and_then_offload():
@@ -866,7 +921,10 @@ class MegatronModelManager:
                         self.lr_scheduler,
                         checkpointing_context=self.checkpoint_context,
                     )
-                self._sync_hdo_after_checkpoint_load()
+                if self.optimizer is not None and not getattr(
+                    args, "no_load_optim", False
+                ):
+                    self._resync_optimizer_and_model_params_after_load()
             finally:
                 torch.load = original_torch_load
 

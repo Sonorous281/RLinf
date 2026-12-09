@@ -24,18 +24,29 @@ import torch
 from omegaconf import DictConfig
 from torch.utils.data import ConcatDataset
 
-_SIMULATORS = frozenset(
-    {
-        "libero",
-        "robotwin",
-        "robocasa",
-        "robodojo",
-        "metaworld",
-        "robolab",
-        "maniskill",
-        "robopaint",
-    }
-)
+
+@dataclass(frozen=True)
+class SimulatorDefaults:
+    """Canonical default port and episode step horizon for one RPent simulator."""
+
+    name: str
+    port: int
+    max_steps: int
+
+
+SIMULATOR_DEFAULTS: dict[str, SimulatorDefaults] = {
+    "libero": SimulatorDefaults("libero", port=28561, max_steps=40),
+    "robotwin": SimulatorDefaults("robotwin", port=28562, max_steps=40),
+    "robodojo": SimulatorDefaults("robodojo", port=28563, max_steps=60),
+    "robolab": SimulatorDefaults("robolab", port=28564, max_steps=40),
+    "metaworld": SimulatorDefaults("metaworld", port=28565, max_steps=40),
+    "robopaint": SimulatorDefaults("robopaint", port=28566, max_steps=80),
+    "maniskill": SimulatorDefaults("maniskill", port=28567, max_steps=40),
+    "robouniverse": SimulatorDefaults("robouniverse", port=28568, max_steps=60),
+    "robocasa": SimulatorDefaults("robocasa", port=28570, max_steps=60),
+}
+
+_SIMULATORS = frozenset(SIMULATOR_DEFAULTS.keys())
 
 
 @dataclass(frozen=True)

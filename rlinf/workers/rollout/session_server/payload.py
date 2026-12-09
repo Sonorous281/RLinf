@@ -108,6 +108,7 @@ class PayloadPart:
     rewards: Optional[list] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
+    replay_dirs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -168,7 +169,7 @@ class PayloadCollector(Collector):
                 PayloadDiscard.
         """
         if isinstance(item, PayloadDiscard):
-            self._pending.pop(key, None)
+            self.remove_key(key, cleanup_disk=True)
             return
         if not isinstance(item, PayloadPart):
             raise TypeError(
@@ -180,6 +181,36 @@ class PayloadCollector(Collector):
         if item.last:
             del self._pending[key]
             yield key, GroupPayload(group_id=item.group_id, parts=parts)
+
+    def remove_key(self, key: Any, *, cleanup_disk: bool = True) -> list[Any]:
+        """Drop pending parts for ``key`` and optionally delete disk replay directories."""
+        dropped = self._pending.pop(key, [])
+        if cleanup_disk and dropped:
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            dirs = collect_result_replay_dirs(dropped)
+            if dirs:
+                cleanup_replay_dirs(dirs)
+        return dropped
+
+    def clear(self, *, cleanup_disk: bool = True) -> None:
+        """Drop all pending groups and optionally delete their disk replay directories."""
+        if not self._pending:
+            return
+        all_items = [item for parts in self._pending.values() for item in parts]
+        self._pending.clear()
+        if cleanup_disk and all_items:
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            dirs = collect_result_replay_dirs(all_items)
+            if dirs:
+                cleanup_replay_dirs(dirs)
 
 
 class PayloadWriter:

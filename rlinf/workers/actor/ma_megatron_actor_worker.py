@@ -25,7 +25,10 @@ from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
-from rlinf.algorithms.loss_scales import restore_source_dp_normalization
+from rlinf.algorithms.loss_scales import (
+    align_finalized_minibatch_scale,
+    restore_source_dp_normalization,
+)
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
     get_loss_scales,
@@ -62,6 +65,11 @@ from rlinf.utils.distributed import (
     vocab_parallel_log_probs_from_logits,
 )
 from rlinf.utils.metric_utils import (
+    ACTOR_DIAG_TOKEN_WEIGHTED_KEYS,
+    ACTOR_TOKEN_WEIGHT_KEY_MAP,
+    ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY,
+    ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY,
+    ACTOR_WEIGHT_RAW_TOKENS_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     VersionedTrajectoryRecord,
     compute_staleness_metrics,
@@ -76,6 +84,7 @@ from rlinf.utils.utils import (
     cpu_dict,
     cpu_weight_swap,
     masked_mean,
+    row_masked_mean_with_denom,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
@@ -426,6 +435,18 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         ),
                     }
 
+                configured_scales = self.cfg.algorithm.get("loss_scales") or ()
+                use_row_pre_filter_denom = not self.cfg.algorithm.get(
+                    "use_valid_token_scale", False
+                ) and (
+                    "turn_level" in configured_scales
+                    or (
+                        self.cfg.algorithm.get("importance_sampling_fix", False)
+                        and raw_mask.shape[0] == 1
+                    )
+                )
+                denom_mask = raw_mask if use_row_pre_filter_denom else None
+
                 loss, metrics_data = policy_loss(
                     task_type=self.cfg.runner.task_type,
                     loss_type=self.cfg.algorithm.loss_type,
@@ -437,6 +458,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     clip_ratio_low=self.clip_ratio_low,
                     clip_ratio_high=self.clip_ratio_high,
                     loss_mask=mask,
+                    denom_mask=denom_mask,
                     clip_log_ratio_min=self.cfg.algorithm.get(
                         "clip_log_ratio_min", None
                     ),
@@ -456,18 +478,106 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
-                    kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
+                    if denom_mask is not None:
+                        kl_loss = row_masked_mean_with_denom(
+                            kld * batch["loss_scales"], mask, denom_mask=denom_mask
+                        )
+                    else:
+                        kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
                     loss = loss + kl_loss * self.kl_beta
 
-                # all gather
-                _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
-                torch.distributed.all_reduce(
-                    _imp,
-                    torch.distributed.ReduceOp.AVG,
-                    group=parallel_state.get_data_parallel_group(),
+                metrics_data.update(
+                    {
+                        **correction_metrics,
+                        "actor/entropy_loss": entropy_loss.detach(),
+                        "actor/kl_loss": kl_loss.detach(),
+                    }
                 )
 
-                # Early stopping.
+                # Single packed SUM all_reduce across DP for all token-weighted
+                # metrics so dummy/zero-mask rows never dilute ratios or IS stats.
+                eff_mask_bool = mask.bool()
+                if eff_mask_bool.shape != curr_logprobs.shape:
+                    eff_mask_bool = torch.broadcast_to(
+                        eff_mask_bool, curr_logprobs.shape
+                    )
+                raw_mask_bool = raw_mask.bool()
+                if raw_mask_bool.shape != curr_logprobs.shape:
+                    raw_mask_bool = torch.broadcast_to(
+                        raw_mask_bool, curr_logprobs.shape
+                    )
+                local_weights: dict[str, torch.Tensor] = {
+                    ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY: eff_mask_bool.sum().to(
+                        device=loss.device, dtype=torch.float32
+                    ),
+                    ACTOR_WEIGHT_RAW_TOKENS_KEY: raw_mask_bool.sum().to(
+                        device=loss.device, dtype=torch.float32
+                    ),
+                }
+                if any(
+                    k in metrics_data and metrics_data[k] is not None
+                    for k in ACTOR_DIAG_TOKEN_WEIGHTED_KEYS
+                ):
+                    diag_mask_bool = eff_mask_bool & torch.isfinite(
+                        curr_logprobs - old_logprobs
+                    )
+                    local_weights[ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY] = (
+                        diag_mask_bool.sum().to(
+                            device=loss.device, dtype=torch.float32
+                        )
+                    )
+
+                weighted_keys = [
+                    k
+                    for k in sorted(metrics_data.keys())
+                    if k in ACTOR_TOKEN_WEIGHT_KEY_MAP and metrics_data[k] is not None
+                ]
+                weight_keys_ordered = sorted(local_weights.keys())
+                packed_terms: list[torch.Tensor] = []
+                for k in weighted_keys:
+                    val = (
+                        torch.as_tensor(
+                            metrics_data[k], device=loss.device, dtype=torch.float32
+                        )
+                        .detach()
+                        .reshape(())
+                    )
+                    w_loc = local_weights[ACTOR_TOKEN_WEIGHT_KEY_MAP[k]]
+                    packed_terms.append(
+                        torch.where(w_loc > 0, val * w_loc, torch.zeros_like(w_loc))
+                    )
+                for wk in weight_keys_ordered:
+                    packed_terms.append(local_weights[wk].reshape(()))
+
+                dp_group = parallel_state.get_data_parallel_group()
+                packed_vec = torch.stack(packed_terms)
+                if dp_group is not None and torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        packed_vec,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=dp_group,
+                    )
+                global_weights = {
+                    wk: packed_vec[len(weighted_keys) + i]
+                    for i, wk in enumerate(weight_keys_ordered)
+                }
+                for i, k in enumerate(weighted_keys):
+                    w_tot = global_weights[ACTOR_TOKEN_WEIGHT_KEY_MAP[k]]
+                    num_tot = packed_vec[i]
+                    orig = metrics_data[k]
+                    mean_val = torch.where(
+                        w_tot > 0,
+                        num_tot / w_tot.clamp_min(1.0),
+                        torch.zeros_like(w_tot),
+                    )
+                    if torch.is_tensor(orig) and orig.ndim > 0:
+                        mean_val = mean_val.reshape_as(orig)
+                    metrics_data[k] = mean_val
+                for wk, w_tot in global_weights.items():
+                    metrics_data[wk] = w_tot
+
+                # Early stopping uses exact DP effective-token-weighted ratio.
+                _imp: torch.Tensor = metrics_data["actor/ratio"]
                 if (
                     self.cfg.algorithm.early_stop_imp_ratio is not None
                     and _imp > self.cfg.algorithm.early_stop_imp_ratio
@@ -489,27 +599,23 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     )
                     loss *= loss_scale.item()
 
-                # add to log
-                metrics_data.update(
-                    {
-                        **correction_metrics,
-                        "actor/final_loss": loss.detach(),
-                        "actor/entropy_loss": entropy_loss.detach(),
-                        "actor/kl_loss": kl_loss.detach(),
-                    }
-                )
+                metrics_data["actor/final_loss"] = loss.detach()
+                already_reduced = set(weighted_keys) | set(weight_keys_ordered)
 
                 for k in sorted(metrics_data.keys()):
+                    if k in already_reduced:
+                        continue
                     v = metrics_data[k]
                     if v is None:
                         continue
                     if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         v = v.detach().clone()
-                        torch.distributed.all_reduce(
-                            v,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=parallel_state.get_data_parallel_group(),
-                        )
+                        if dp_group is not None and torch.distributed.is_initialized():
+                            torch.distributed.all_reduce(
+                                v,
+                                op=torch.distributed.ReduceOp.SUM,
+                                group=dp_group,
+                            )
                         metrics_data[k] = v
                     else:
                         metrics_data[k] = average_losses_across_data_parallel_group([v])
@@ -687,7 +793,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         if use_group_split:
             from rlinf.data.schema.actor_batch import partition_group_minibatches
 
-            global_batches = partition_group_minibatches(
+            global_batches, mb_traj_counts = partition_group_minibatches(
                 batch,
                 idx_to_traj=idx_to_traj,
                 group_size=group_size,
@@ -698,15 +804,37 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 dp_group=dp_group,
                 device=self.torch_platform.current_device(),
                 min_row_len=self._dummy_row_len(),
+                return_traj_counts=True,
             )
         else:
-            batch = self._pad_ragged_rows(batch)
-            global_batches = get_iterator_k_split(
-                batch,
-                num_splits=self.num_train_steps,
-                shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
-                shuffle_seed=step_seed,
+            local_total_trajs = (
+                len(set(idx_to_traj))
+                if idx_to_traj
+                else len(batch.get("input_ids", ()))
             )
+            batch = self._pad_ragged_rows(batch)
+            global_batches = list(
+                get_iterator_k_split(
+                    batch,
+                    num_splits=self.num_train_steps,
+                    shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+                    shuffle_seed=step_seed,
+                )
+            )
+            per_mb_trajs = local_total_trajs / max(1, len(global_batches))
+            mb_traj_counts = [per_mb_trajs] * len(global_batches)
+
+        if not self.cfg.algorithm.get("use_valid_token_scale", False):
+            global_batches = [
+                align_finalized_minibatch_scale(
+                    gb,
+                    real_local_trajs=real_cnt,
+                    scale_context=scale_context,
+                    dp_group=dp_group,
+                    device=self.torch_platform.current_device(),
+                )
+                for gb, real_cnt in zip(global_batches, mb_traj_counts, strict=True)
+            ]
 
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
@@ -739,12 +867,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # Gather weights if overlap_param_gather before the next weight sync
         self._gather_weights_among_dp()
 
-        if step_replay_dirs and (self.cfg.actor.get("multimodal") or {}).get(
-            "cleanup_after_step", True
-        ):
+        if (self.cfg.actor.get("multimodal") or {}).get("cleanup_after_step", True):
             # Ensure every TP/CP/PP/DP rank has finished reading replay files.
-            torch.distributed.barrier()
-            if self.is_data_io_rank:
+            # Unconditional across ranks (independent of DP-local step_replay_dirs)
+            # so a DP shard with zero multimodal rows never triggers a barrier deadlock.
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            if self.is_data_io_rank and step_replay_dirs:
                 cleanup_replay_dirs(step_replay_dirs)
 
         if fixed_ppo_targets:

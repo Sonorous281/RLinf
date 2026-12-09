@@ -450,13 +450,13 @@ def test_append_only_history_merges_rollout_weight_versions_and_generate_calls()
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu",
-            ["robolab", "robotwin", "robodojo", "maniskill", "libero", "metaworld"],
+            ["robolab", "robotwin", "robouniverse", "maniskill", "libero", "metaworld"],
             True,
             16,
         ),
         (
             "train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu",
-            ["robolab", "robotwin", "robodojo", "maniskill", "libero", "metaworld"],
+            ["robolab", "robotwin", "robouniverse", "maniskill", "libero", "metaworld"],
             True,
             8,
         ),

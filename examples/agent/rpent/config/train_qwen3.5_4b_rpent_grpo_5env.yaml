@@ -28,9 +28,9 @@ five_env_pools:
     train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robotwin/train.jsonl
     rollout_episodes: 8
     sampling_episodes: 16
-  robodojo:
-    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://127.0.0.1:28563}
-    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robodojo/train.jsonl
+  robouniverse:
+    endpoint: ${oc.env:ROBOUNIVERSE_POOL_URL,http://127.0.0.1:28568}
+    train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robouniverse/train.jsonl
     rollout_episodes: 8
     sampling_episodes: 16
   robolab:

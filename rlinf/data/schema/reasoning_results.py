@@ -912,6 +912,10 @@ class GroupMetadata:
     # keeps the result itself out-of-band (with the session server); None when
     # the result travels with this metadata.
     payload_ref: Optional[PayloadRef] = None
+    # On-disk `<episode>/training_images` replay directories owned by this
+    # group when `store_images_on_disk=True`, so equal-reward / stale drops
+    # and buffer shutdown can delete them even when `result is None`.
+    replay_dirs: tuple[str, ...] = ()
 
 
 @dataclass(kw_only=True)
@@ -1019,6 +1023,9 @@ class DynamicRolloutResult:
             and len(raw_task_rewards) == self.group_size
             else None
         )
+        from rlinf.utils.image_replay import collect_result_replay_dirs
+
+        replay_dirs = tuple(sorted(str(p) for p in collect_result_replay_dirs(self)))
         return GroupMetadata(
             group_id=self.group_id,
             task_name=self.task_name,
@@ -1030,6 +1037,7 @@ class DynamicRolloutResult:
             if self.response_mask is not None
             else sum(self.response_lengths),
             num_generate_calls=sum(calls) if calls is not None else self.num_sequence,
+            replay_dirs=replay_dirs,
         )
 
     def to_actor_batch(self) -> DynamicActorBatch:
@@ -1386,8 +1394,11 @@ class DynamicRolloutResult:
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
-        if "group_level" in folding_scale:
+        if "group_level" in folding_scale and num_sequence > 0:
             ratio = num_sequence_after / num_sequence
+            context["applied_loss_scale"] = (
+                context.get("applied_loss_scale", 1.0) * ratio
+            )
             packed_batch["loss_scales"] = [
                 row * ratio for row in packed_batch["loss_scales"]
             ]
@@ -1406,6 +1417,7 @@ class DynamicRolloutResult:
             for result in trajectories
         ):
             raise ValueError("A query group requires complete single-episode results.")
+        candidate_ids = [result.group_id for result in trajectories]
         merged = DynamicRolloutResult.merge_result_list(trajectories)
         merged.group_size = len(trajectories)
         merged.group_id = group_id
@@ -1416,7 +1428,14 @@ class DynamicRolloutResult:
         ]
         for name in ("extra_fields_turn", "extra_fields_traj"):
             first = getattr(trajectories[0], name)
-            if first is not None:
+            if first is not None and all(
+                getattr(r, name) is not None for r in trajectories
+            ):
+                common_keys = [
+                    key
+                    for key in first
+                    if all(key in getattr(r, name) for r in trajectories)
+                ]
                 setattr(
                     merged,
                     name,
@@ -1426,17 +1445,20 @@ class DynamicRolloutResult:
                             for result in trajectories
                             for value in getattr(result, name)[key]
                         ]
-                        for key in first
+                        for key in common_keys
                     },
                 )
+            else:
+                setattr(merged, name, None)
         merged.extra_fields_group = {
             "sampling_group": [
                 {
                     "group_id": group_id,
-                    "candidate_ids": [result.group_id for result in trajectories],
+                    "candidate_ids": candidate_ids,
                 }
             ]
         }
+        apply_group_invalid_tool_mask(merged)
         return merged
 
     @staticmethod
@@ -1864,3 +1886,109 @@ class BatchResizingIterator:
             )
 
             return self._get_next_micro_batch()
+
+
+def apply_group_invalid_tool_mask(
+    rollout_result: DynamicRolloutResult,
+) -> DynamicRolloutResult:
+    """Gate invalid tool-call turn masks by continuous group-advantage sign.
+
+    Within each multi-trajectory group, compute the continuous reward mean
+    ``mean_r = sum(rewards) / len(rewards)``:
+    - If ``R_i >= mean_r`` (``A_i >= 0``), set ``response_mask = 0`` wherever
+      ``invalid_response_mask == 1`` so invalid tool calls are never positively
+      reinforced and 100% of positive credit stays on valid turns.
+    - If ``R_i < mean_r`` (``A_i < 0``), preserve ``response_mask = 1`` on
+      invalid tool-call tokens so below-mean trajectories receive the full
+      negative Dr.GRPO gradient.
+    """
+    group_size = int(rollout_result.group_size)
+    if group_size <= 1 or rollout_result.num_sequence == 0:
+        return rollout_result
+
+    turn_extra = rollout_result.extra_fields_turn or {}
+    raw_inv_masks = turn_extra.get("invalid_response_mask")
+    raw_inv_flags = turn_extra.get("invalid_tool_call")
+    raw_inv_counts = turn_extra.get("invalid_tool_turns")
+    if raw_inv_masks is None and raw_inv_flags is None:
+        return rollout_result
+
+    traj_extra = rollout_result.extra_fields_traj
+    raw_traj_rewards = (traj_extra or {}).get("reward")
+    if (
+        isinstance(raw_traj_rewards, list)
+        and len(raw_traj_rewards) == group_size
+        and all(r is not None for r in raw_traj_rewards)
+    ):
+        traj_rewards = [float(r) for r in raw_traj_rewards]
+    else:
+        meta_rewards = rollout_result.group_metadata().rewards
+        if len(meta_rewards) != group_size or any(r is None for r in meta_rewards):
+            return rollout_result
+        traj_rewards = [float(r) for r in meta_rewards if r is not None]
+
+    mean_r = sum(traj_rewards) / len(traj_rewards)
+    # Guard ~1e-16 IEEE-754 rounding when all group rewards are identical (A_i == 0).
+    is_non_negative_adv = [r >= mean_r - 1e-12 for r in traj_rewards]
+
+    existing_masks = rollout_result.response_mask
+    new_masks: list[list[int]] = []
+    masked_pos = [0] * group_size
+    kept_neg = [0] * group_size
+    mask_modified = existing_masks is not None
+
+    for seq_idx in range(rollout_result.num_sequence):
+        traj_idx = rollout_result.idx_to_traj[seq_idx]
+        rlen = rollout_result.response_lengths[seq_idx]
+        base_mask = (
+            [int(bool(x)) for x in existing_masks[seq_idx]]
+            if existing_masks is not None and existing_masks[seq_idx] is not None
+            else [1] * rlen
+        )
+        inv_flag = bool(
+            raw_inv_flags[seq_idx]
+            if raw_inv_flags is not None and seq_idx < len(raw_inv_flags)
+            else False
+        )
+        seq_inv_mask = (
+            raw_inv_masks[seq_idx]
+            if raw_inv_masks is not None and seq_idx < len(raw_inv_masks)
+            else None
+        )
+        inv_mask = (
+            [int(bool(x)) for x in seq_inv_mask]
+            if seq_inv_mask is not None
+            else [1 if inv_flag else 0] * rlen
+        )
+        if len(inv_mask) != len(base_mask):
+            raise ValueError(
+                f"invalid_response_mask length {len(inv_mask)} != response_mask length {len(base_mask)}"
+            )
+        raw_cnt = (
+            raw_inv_counts[seq_idx]
+            if raw_inv_counts is not None and seq_idx < len(raw_inv_counts)
+            else None
+        )
+        row_inv_turns = (
+            int(raw_cnt)
+            if raw_cnt is not None
+            else (1 if any(inv_mask) or inv_flag else 0)
+        )
+
+        if is_non_negative_adv[traj_idx]:
+            if any(inv_mask):
+                base_mask = [
+                    0 if inv else m for m, inv in zip(base_mask, inv_mask, strict=True)
+                ]
+                mask_modified = True
+            masked_pos[traj_idx] += row_inv_turns
+        else:
+            kept_neg[traj_idx] += row_inv_turns
+        new_masks.append(base_mask)
+
+    if mask_modified:
+        rollout_result.response_mask = new_masks
+    if traj_extra is not None:
+        traj_extra["invalid_tool_turns_masked_pos"] = masked_pos
+        traj_extra["invalid_tool_turns_kept_neg"] = kept_neg
+    return rollout_result

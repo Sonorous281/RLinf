@@ -353,16 +353,28 @@ def fold_prefix_turn(
         merged_inv_flag = (
             bool(last.extra_fields.get("invalid_tool_call", False)) or inv_flag
         )
-        if last.response_logprobs is not None:
+        if last.response_logprobs is not None and turn.response_logprobs is not None:
             last.response_logprobs += [0.0] * gap + list(turn.response_logprobs)
-        if last.response_weight_versions is not None:
-            if turn.response_weight_versions is None:
-                last.response_weight_versions = None
-            else:
+        else:
+            last.response_logprobs = None
+
+        if (
+            last.response_weight_versions is not None
+            and turn.response_weight_versions is not None
+        ):
+            if last.response_weight_versions:
                 carried = last.response_weight_versions[-1]
-                last.response_weight_versions += [carried] * gap + list(
-                    turn.response_weight_versions
+            elif turn.response_weight_versions:
+                carried = turn.response_weight_versions[0]
+            else:
+                carried = int(
+                    turn.version_start if turn.version_start is not None else 0
                 )
+            last.response_weight_versions += [carried] * gap + list(
+                turn.response_weight_versions
+            )
+        else:
+            last.response_weight_versions = None
         last.response_images = turn.response_images
         if last.version_start is not None and turn.version_start is not None:
             last.version_start = min(last.version_start, turn.version_start)
@@ -377,8 +389,13 @@ def fold_prefix_turn(
         merged_calls = int(last.extra_fields.get("generate_calls", 1)) + int(
             turn.extra_fields.get("generate_calls", 1)
         )
+        base_extra = {
+            k: v
+            for k, v in turn.extra_fields.items()
+            if k != "rollout_weight_versions"
+        }
         last.extra_fields = {
-            **turn.extra_fields,
+            **base_extra,
             "turn_ids": last.extra_fields["turn_ids"]
             + [turn.extra_fields.get("turn_id")],
             "generate_calls": merged_calls,
@@ -392,6 +409,9 @@ def fold_prefix_turn(
             ),
         }
         return
+    base_extra = {
+        k: v for k, v in turn.extra_fields.items() if k != "rollout_weight_versions"
+    }
     merged.append(
         replace(
             turn,
@@ -403,7 +423,7 @@ def fold_prefix_turn(
             if turn.response_weight_versions is None
             else list(turn.response_weight_versions),
             extra_fields={
-                **turn.extra_fields,
+                **base_extra,
                 "turn_ids": [turn.extra_fields.get("turn_id")],
                 "generate_calls": int(turn.extra_fields.get("generate_calls", 1)),
                 "invalid_tool_call": inv_flag,

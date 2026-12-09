@@ -130,7 +130,8 @@ def partition_group_minibatches(
     dp_group: torch.distributed.ProcessGroup | None = None,
     device: torch.device | str = "cpu",
     min_row_len: int = 1,
-) -> list[DynamicActorBatch]:
+    return_traj_counts: bool = False,
+) -> list[DynamicActorBatch] | tuple[list[DynamicActorBatch], list[int]]:
     """Partition ``batch`` into ``num_splits`` minibatches keeping every GRPO group intact.
 
     Prevents row-level shuffling from splitting an 8-trajectory GRPO group or
@@ -156,6 +157,9 @@ def partition_group_minibatches(
                 min_row_len=min_row_len,
             )
         )
+        real_traj_counts = [len(set(idx_to_traj)) if num_rows > 0 else 0]
+        if return_traj_counts:
+            return [padded], real_traj_counts
         return [padded]
 
     gsize = max(1, int(group_size))
@@ -171,11 +175,32 @@ def partition_group_minibatches(
         order = torch.randperm(len(group_lists), generator=gen).tolist()
         group_lists = [group_lists[i] for i in order]
 
-    # Greedy load-balanced assignment of intact groups across minibatches.
+    # LPT ordering on shuffled groups: heavy multi-row groups place first while
+    # equal-row groups strictly preserve the randperm shuffle order `item[0]`.
+    indexed_groups = sorted(
+        enumerate(group_lists), key=lambda item: (-len(item[1]), item[0])
+    )
+    dp_rank = (
+        torch.distributed.get_rank(dp_group)
+        if dp_group is not None and torch.distributed.is_initialized()
+        else 0
+    )
+
+    # Balance logical group count first (diff <= 1), then row count (min peak M_k),
+    # rotating tie-breaks across DP ranks so odd surplus groups don't all hit MB0.
     buckets: list[list[int]] = [[] for _ in range(num_splits)]
-    for grp_rows in group_lists:
-        target_bucket = min(range(num_splits), key=lambda b: len(buckets[b]))
+    group_counts: list[int] = [0] * num_splits
+    for _, grp_rows in indexed_groups:
+        target_bucket = min(
+            range(num_splits),
+            key=lambda b: (
+                group_counts[b],
+                len(buckets[b]),
+                (b - dp_rank) % num_splits,
+            ),
+        )
         buckets[target_bucket].extend(grp_rows)
+        group_counts[target_bucket] += 1
 
     if shuffle:
         for b in range(num_splits):
@@ -195,7 +220,7 @@ def partition_group_minibatches(
     mbs = max(1, int(micro_batch_size))
     target_per_mb = max(mbs, ((global_max + mbs - 1) // mbs) * mbs)
 
-    return [
+    padded_batches = [
         _pad_batch_to_target(
             _select_batch_rows(batch, bucket),
             target_per_mb,
@@ -204,3 +229,7 @@ def partition_group_minibatches(
         )
         for bucket in buckets
     ]
+    if return_traj_counts:
+        real_traj_counts = [cnt * gsize for cnt in group_counts]
+        return padded_batches, real_traj_counts
+    return padded_batches

@@ -32,7 +32,6 @@ from torch.utils.data import RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
-from rlinf.agents.rpent.agent_loop import apply_group_invalid_tool_mask
 from rlinf.agents.rpent.simulators import SimulatorBatchSampler, SimulatorSpec
 from rlinf.config import sampling_batch_size
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
@@ -459,8 +458,8 @@ class RPentGRPORunner(AgentRunner):
         has_gating_stats = False
         for gid in selected_groups:
             trajs = [episodes[gid * group_size + m] for m in range(group_size)]
+            # Note: `from_trajectory_group` cohesively applies `apply_group_invalid_tool_mask`.
             group_result = DynamicRolloutResult.from_trajectory_group(trajs, gid)
-            apply_group_invalid_tool_mask(group_result)
             traj_extra = group_result.extra_fields_traj or {}
             if "invalid_tool_turns_masked_pos" in traj_extra:
                 has_gating_stats = True

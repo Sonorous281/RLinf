@@ -113,6 +113,12 @@ agentloop:
   is_dynamic_rollout_batch: true
   print_outputs: false
   max_turns: 50
+  max_turns_per_env:
+    robouniverse: 50
+    robodojo: 60
+    robopaint: 80
+  max_output_retries: 0
+  protocol_penalty: -0.1
   episode_timeout_s: 14400
   merge_prefix_turns: true
   history_compaction:
@@ -144,8 +150,9 @@ tools:
     store_images_on_disk: true
     record_artifacts: false
     remote_toolkit_endpoint: null
-    max_actions_per_call: 3
-    image_size: null  # null => env default (libero/robocasa/metaworld=512, robolab=768x432, robotwin/robodojo=native)
+    max_actions_per_call: 4
+    max_parallel_read_calls: 8
+    image_size: null  # null => env default (libero/robocasa/metaworld=512, robolab=768x432, robotwin/robouniverse=native)
     include_jaw_mm: true
     tool_timeout_s: 1800
 

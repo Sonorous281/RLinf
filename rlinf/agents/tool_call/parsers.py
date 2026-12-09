@@ -102,9 +102,9 @@ class Qwen35ToolCallParser:
         except ValueError:
             return value
 
-    async def __call__(
+    async def parse_with_diagnostics(
         self, response_text: str, *, tools: list[dict] | None = None
-    ) -> tuple[str, list[ToolRequest]]:
+    ) -> tuple[str, list[ToolRequest], str | None]:
         schemas = {
             tool["function"]["name"]: tool["function"].get("parameters", {})
             for tool in tools or []
@@ -114,11 +114,11 @@ class Qwen35ToolCallParser:
         matches = list(self._call.finditer(response_text))
         remainder = self._call.sub("", response_text)
         if "<tool_call>" in remainder or "</tool_call>" in remainder:
-            return response_text, []
+            return response_text, [], "unclosed_tool_call"
         for match in matches:
             function = self._function.fullmatch(match.group(1))
             if function is None:
-                return response_text, []
+                return response_text, [], "malformed_function_tag"
             name, body = function.groups()
             properties = schemas.get(name, {}).get("properties", {})
             arguments = {}
@@ -126,10 +126,10 @@ class Qwen35ToolCallParser:
             while body[position:].strip():
                 parameter = self._parameter.match(body, position)
                 if parameter is None:
-                    return response_text, []
+                    return response_text, [], "malformed_parameter_tag"
                 key, value = parameter.groups()
                 if key in arguments:
-                    return response_text, []
+                    return response_text, [], "duplicate_parameter"
                 arguments[key] = self._argument(value, properties.get(key, {}))
                 position = parameter.end()
             calls.append(
@@ -137,7 +137,15 @@ class Qwen35ToolCallParser:
                     name=name, arguments=json.dumps(arguments, ensure_ascii=False)
                 )
             )
-        return remainder, calls
+        return remainder, calls, None
+
+    async def __call__(
+        self, response_text: str, *, tools: list[dict] | None = None
+    ) -> tuple[str, list[ToolRequest]]:
+        content, calls, _ = await self.parse_with_diagnostics(
+            response_text, tools=tools
+        )
+        return content, calls
 
 
 @register_toolcall_parser("searchr1-qwen")

@@ -39,6 +39,27 @@ from rlinf.workers.rollout_buffer.difficulty_sampler import (
     HierarchicalDifficultySampler,
 )
 
+_ROBOPAINT_PASS_THRESHOLD = 0.5
+
+
+def _sampler_outcome_rewards(
+    task_name: Optional[str],
+    rewards: Optional[list[float]],
+    *,
+    is_single_robopaint: bool = False,
+) -> Optional[list[float]]:
+    """Convert raw task rewards into DifficultyAwareSampler outcome signals."""
+    if rewards is None:
+        return None
+    if task_name == "robopaint" or (
+        is_single_robopaint and task_name in (None, "rpent")
+    ):
+        return [
+            1.0 if (r is not None and float(r) >= _ROBOPAINT_PASS_THRESHOLD) else 0.0
+            for r in rewards
+        ]
+    return rewards
+
 
 def _with_sample_idx(raw_item: Any, idx: int) -> Any:
     """Return a copy of a dataset entry (``DatasetItem`` dataclass or dict) with ``idx`` set."""
@@ -95,6 +116,12 @@ class RolloutBuffer:
         self.task_samplers: dict[str, HierarchicalDifficultySampler] = {}
         self.single_dataset: Optional[Dataset] = None
         self.single_sampler: Optional[HierarchicalDifficultySampler] = None
+        rpent_envs_cfg = OmegaConf.select(cfg, "env.rpent", default=None)
+        self._is_single_robopaint = bool(
+            rpent_envs_cfg
+            and hasattr(rpent_envs_cfg, "keys")
+            and list(rpent_envs_cfg.keys()) == ["robopaint"]
+        ) or str(OmegaConf.select(cfg, "tools.rpent.environment", default="")) == "robopaint"
         # Equal-reward surplus throttle threshold per task per step: prevents a
         # floor-0 hard env or mastered fast env from spinning indefinitely or
         # tripping max_dropped_groups_per_step.
@@ -117,8 +144,19 @@ class RolloutBuffer:
         # size, in-flight count) are read live when it is called.
         self._step_issued_groups = 0
         self._step_received_groups = 0
+        self._step_received_by_task: dict[str, int] = {}
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
+        self._step_equal_positive_drops = 0
+        self._step_equal_zero_drops = 0
+        self._step_equal_positive_by_task: dict[str, int] = {}
+        self._step_equal_zero_by_task: dict[str, int] = {}
+        self._step_ipw_numer = 0.0
+        self._step_ipw_denom = 0.0
+        self._step_ipw_task_numer: dict[str, float] = {}
+        self._step_ipw_task_denom: dict[str, float] = {}
+        self._step_ipw_paint_pass_numer = 0.0
+        self._step_ipw_paint_pass_denom = 0.0
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
@@ -232,6 +270,13 @@ class RolloutBuffer:
                     f"rollout_buffer.max_groups_per_task[{task_name!r}]={cap} "
                     f"must be >= min_groups_per_task[{task_name!r}]={floor}"
                 )
+        for task_name, buf_cap in self.max_buffered_per_task.items():
+            floor = self.min_groups_per_task.get(task_name, 0)
+            if buf_cap < floor:
+                raise ValueError(
+                    f"rollout_buffer.max_buffered_per_task[{task_name!r}]={buf_cap} "
+                    f"must be >= min_groups_per_task[{task_name!r}]={floor}"
+                )
         if self.max_groups_per_task and len(self.max_groups_per_task) == len(
             self.task_names_order
         ):
@@ -290,6 +335,8 @@ class RolloutBuffer:
                 # issue time so a discard can count how often its prompt
                 # was dropped.
                 "group_sample_indices": {},
+                # Issue-time subtask sampling weight w_g > 0 for IPW debiasing.
+                "group_issue_weights": {},
                 # Dataset sample indices dropped twice or more so far.
                 "repeatedly_dropped_samples": set(),
                 # Drop counts per dataset sample index (kept while > 0).
@@ -462,10 +509,60 @@ class RolloutBuffer:
         self.group_tasks[group_id] = task_name
         self._step_issued_groups += 1
         task["group_sample_indices"][group_id] = sample_idx
+        task_samplers = getattr(self, "task_samplers", {}) or {}
+        sampler = (
+            task_samplers.get(task_name)
+            if task_name in task_samplers
+            else getattr(self, "single_sampler", None)
+        )
+        w_g = sampler.sample_weight(sample_idx) if sampler is not None else 1.0
+        task.setdefault("group_issue_weights", {})[group_id] = w_g
         issue_version = self._min_loaded_version() if self.loaded_versions else None
         if issue_version is not None:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
+
+    def _record_ipw_outcome(
+        self,
+        task_name: Optional[str],
+        raw_rewards: Optional[list[float]],
+        weight: float,
+    ) -> None:
+        """Accumulate self-normalized Horvitz-Thompson IPW task reward for this step."""
+        if not raw_rewards:
+            return
+        vals = [float(r) for r in raw_rewards if r is not None]
+        if not vals:
+            return
+        w_g = float(weight) if weight and float(weight) > 1e-8 else 1.0
+        inv_w = 1.0 / w_g
+        mean_r = sum(vals) / len(vals)
+        self._step_ipw_numer = getattr(self, "_step_ipw_numer", 0.0) + mean_r * inv_w
+        self._step_ipw_denom = getattr(self, "_step_ipw_denom", 0.0) + inv_w
+        if task_name is not None:
+            t_num = getattr(self, "_step_ipw_task_numer", None)
+            if t_num is None:
+                t_num = {}
+                self._step_ipw_task_numer = t_num
+            t_den = getattr(self, "_step_ipw_task_denom", None)
+            if t_den is None:
+                t_den = {}
+                self._step_ipw_task_denom = t_den
+            t_num[task_name] = t_num.get(task_name, 0.0) + mean_r * inv_w
+            t_den[task_name] = t_den.get(task_name, 0.0) + inv_w
+        is_paint = task_name == "robopaint" or (
+            getattr(self, "_is_single_robopaint", False)
+            and task_name in (None, "rpent")
+        )
+        if is_paint:
+            pass_vals = [1.0 if v >= _ROBOPAINT_PASS_THRESHOLD else 0.0 for v in vals]
+            mean_pass = sum(pass_vals) / len(pass_vals)
+            self._step_ipw_paint_pass_numer = (
+                getattr(self, "_step_ipw_paint_pass_numer", 0.0) + mean_pass * inv_w
+            )
+            self._step_ipw_paint_pass_denom = (
+                getattr(self, "_step_ipw_paint_pass_denom", 0.0) + inv_w
+            )
 
     def _task_inflight(self, task_name: str) -> int:
         task = self._task(task_name)
@@ -627,6 +724,19 @@ class RolloutBuffer:
         task["arrival_order"][group_id] = self._arrival_seq
         task["num_finished_groups"] += 1
         self._step_received_groups += 1
+        if task_name is not None:
+            rec_by_task = getattr(self, "_step_received_by_task", None)
+            if rec_by_task is None:
+                rec_by_task = {}
+                self._step_received_by_task = rec_by_task
+            rec_by_task[task_name] = rec_by_task.get(task_name, 0) + 1
+        issue_weight = task.get("group_issue_weights", {}).pop(group_id, 1.0)
+        raw_task_rewards = (
+            metadata.task_rewards
+            if metadata.task_rewards is not None
+            else metadata.rewards
+        )
+        self._record_ipw_outcome(task_name, raw_task_rewards, issue_weight)
         sample_idx = task["group_sample_indices"].get(group_id)
         if sample_idx is not None:
             sampler = (
@@ -635,10 +745,10 @@ class RolloutBuffer:
                 else self.single_sampler
             )
             if sampler is not None:
-                sampler_rewards = (
-                    metadata.task_rewards
-                    if metadata.task_rewards is not None
-                    else metadata.rewards
+                sampler_rewards = _sampler_outcome_rewards(
+                    task_name,
+                    raw_task_rewards,
+                    is_single_robopaint=self._is_single_robopaint,
                 )
                 sampler.record_outcome(sample_idx, sampler_rewards, self.release_step)
         self._admission_event.set()
@@ -681,6 +791,13 @@ class RolloutBuffer:
         else:
             task["num_finished_groups"] += 1
             self._step_received_groups += 1
+            if task_name is not None:
+                rec_by_task = getattr(self, "_step_received_by_task", None)
+                if rec_by_task is None:
+                    rec_by_task = {}
+                    self._step_received_by_task = rec_by_task
+                rec_by_task[task_name] = rec_by_task.get(task_name, 0) + 1
+        issue_weight = task.get("group_issue_weights", {}).pop(group_id, 1.0)
         num_dropped = task["num_dropped_groups"]
         num_dropped[reason] = num_dropped.get(reason, 0) + 1
         drops = task["drops_since_release"]
@@ -689,6 +806,31 @@ class RolloutBuffer:
         self._step_dropped_by_reason[reason] = (
             self._step_dropped_by_reason.get(reason, 0) + 1
         )
+        if reason == "equal_reward":
+            vals = [float(r) for r in rewards if r is not None] if rewards else []
+            mean_r = (sum(vals) / len(vals)) if vals else 0.0
+            if mean_r > 1e-6:
+                self._step_equal_positive_drops = (
+                    getattr(self, "_step_equal_positive_drops", 0) + 1
+                )
+                if task_name is not None:
+                    pos_by_t = getattr(self, "_step_equal_positive_by_task", None)
+                    if pos_by_t is None:
+                        pos_by_t = {}
+                        self._step_equal_positive_by_task = pos_by_t
+                    pos_by_t[task_name] = pos_by_t.get(task_name, 0) + 1
+            else:
+                self._step_equal_zero_drops = (
+                    getattr(self, "_step_equal_zero_drops", 0) + 1
+                )
+                if task_name is not None:
+                    zero_by_t = getattr(self, "_step_equal_zero_by_task", None)
+                    if zero_by_t is None:
+                        zero_by_t = {}
+                        self._step_equal_zero_by_task = zero_by_t
+                    zero_by_t[task_name] = zero_by_t.get(task_name, 0) + 1
+            if vals:
+                self._record_ipw_outcome(task_name, rewards, issue_weight)
         task["issue_versions"].pop(group_id, None)
         sample_idx = task["group_sample_indices"].pop(group_id, None)
         if sample_idx is not None:
@@ -704,7 +846,14 @@ class RolloutBuffer:
                     else self.single_sampler
                 )
                 if sampler is not None:
-                    sampler.record_outcome(sample_idx, rewards, self.release_step)
+                    sampler_rewards = _sampler_outcome_rewards(
+                        task_name,
+                        rewards,
+                        is_single_robopaint=self._is_single_robopaint,
+                    )
+                    sampler.record_outcome(
+                        sample_idx, sampler_rewards, self.release_step
+                    )
         self._admission_event.set()
         hard_dropped = sum(cnt for r, cnt in drops.items() if r != "equal_reward")
         if hard_dropped > max_dropped:
@@ -846,6 +995,10 @@ class RolloutBuffer:
             self._ongoing_wait_start = now
         window = now - self._metrics_window_start
         received_groups = self._step_received_groups
+        eq_pos = getattr(self, "_step_equal_positive_drops", 0)
+        eq_zero = getattr(self, "_step_equal_zero_drops", 0)
+        ipw_num = getattr(self, "_step_ipw_numer", 0.0)
+        ipw_den = getattr(self, "_step_ipw_denom", 0.0)
         metrics = {
             "size": self._buffered_groups(),
             "issued_groups": self._step_issued_groups,
@@ -854,6 +1007,17 @@ class RolloutBuffer:
                 self._step_dropped_by_reason.get("equal_reward", 0) / received_groups
                 if received_groups
                 else 0.0
+            ),
+            "dropped_equal_positive": eq_pos,
+            "dropped_equal_zero": eq_zero,
+            "equal_positive_drop_rate": (
+                eq_pos / received_groups if received_groups else 0.0
+            ),
+            "equal_zero_drop_rate": (
+                eq_zero / received_groups if received_groups else 0.0
+            ),
+            "ipw_unbiased_task_reward": (
+                ipw_num / ipw_den if ipw_den > 0.0 else 0.0
             ),
             "rpent_failure_rate": (
                 sum(
@@ -884,6 +1048,18 @@ class RolloutBuffer:
         }
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
+        rec_by_t = getattr(self, "_step_received_by_task", {}) or {}
+        pos_by_t = getattr(self, "_step_equal_positive_by_task", {}) or {}
+        zero_by_t = getattr(self, "_step_equal_zero_by_task", {}) or {}
+        ipw_t_num = getattr(self, "_step_ipw_task_numer", {}) or {}
+        ipw_t_den = getattr(self, "_step_ipw_task_denom", {}) or {}
+        tracked_tasks = (
+            list(self.task_names_order)
+            if self.task_names_order
+            else sorted(
+                {k for k in (*rec_by_t.keys(), *ipw_t_den.keys()) if k is not None}
+            )
+        )
         if self.task_names_order:
             for task_name in self.task_names_order:
                 metrics[f"batch_task_count/{task_name}"] = (
@@ -891,10 +1067,47 @@ class RolloutBuffer:
                 )
                 metrics[f"size/{task_name}"] = self._task_buffered(task_name)
                 metrics[f"inflight/{task_name}"] = self._task_inflight(task_name)
+        for task_name in tracked_tasks:
+            t_rec = rec_by_t.get(task_name, 0)
+            t_pos = pos_by_t.get(task_name, 0)
+            t_zero = zero_by_t.get(task_name, 0)
+            metrics[f"dropped_equal_positive/{task_name}"] = t_pos
+            metrics[f"dropped_equal_zero/{task_name}"] = t_zero
+            metrics[f"equal_positive_drop_rate/{task_name}"] = (
+                t_pos / t_rec if t_rec else 0.0
+            )
+            metrics[f"equal_zero_drop_rate/{task_name}"] = (
+                t_zero / t_rec if t_rec else 0.0
+            )
+            td = ipw_t_den.get(task_name, 0.0)
+            metrics[f"ipw_unbiased_task_reward/{task_name}"] = (
+                ipw_t_num.get(task_name, 0.0) / td if td > 0.0 else 0.0
+            )
+        paint_den = getattr(self, "_step_ipw_paint_pass_denom", 0.0)
+        paint_num = getattr(self, "_step_ipw_paint_pass_numer", 0.0)
+        if "robopaint" in tracked_tasks:
+            metrics["ipw_unbiased_pass_rate/robopaint"] = (
+                paint_num / paint_den if paint_den > 0.0 else 0.0
+            )
+        elif getattr(self, "_is_single_robopaint", False):
+            paint_rate = paint_num / paint_den if paint_den > 0.0 else 0.0
+            metrics["ipw_unbiased_pass_rate"] = paint_rate
+            metrics["ipw_unbiased_pass_rate/robopaint"] = paint_rate
         self._step_issued_groups = 0
         self._step_received_groups = 0
+        self._step_received_by_task = {}
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
+        self._step_equal_positive_drops = 0
+        self._step_equal_zero_drops = 0
+        self._step_equal_positive_by_task = {}
+        self._step_equal_zero_by_task = {}
+        self._step_ipw_numer = 0.0
+        self._step_ipw_denom = 0.0
+        self._step_ipw_task_numer = {}
+        self._step_ipw_task_denom = {}
+        self._step_ipw_paint_pass_numer = 0.0
+        self._step_ipw_paint_pass_denom = 0.0
         self._step_batch_task_counts = {}
         self._step_admission_wait = {
             "buffer_full": 0.0,
@@ -1142,19 +1355,19 @@ class RolloutBufferWorker(Worker):
                 result = None
             else:
                 metadata = result.group_metadata()
-            if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+            equal_check_rewards = (
+                metadata.task_rewards
+                if metadata.task_rewards is not None
+                else metadata.rewards
+            )
+            if self.reject_equal_reward and rewards_all_equal(equal_check_rewards):
                 await self._release_payload(metadata, result)
-                sampler_rewards = (
-                    metadata.task_rewards
-                    if metadata.task_rewards is not None
-                    else metadata.rewards
-                )
                 self.buffer.drop_group(
                     metadata.group_id,
                     "equal_reward",
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
-                    rewards=sampler_rewards,
+                    rewards=equal_check_rewards,
                 )
                 continue
             if (
@@ -1237,13 +1450,16 @@ class RolloutBufferWorker(Worker):
         Metadata without a payload ref (the channel path) owns nothing to
         release from channels, but may still own on-disk image replay files.
         """
-        if result is not None:
-            from rlinf.utils.image_replay import (
-                cleanup_replay_dirs,
-                collect_result_replay_dirs,
-            )
+        from rlinf.utils.image_replay import (
+            cleanup_replay_dirs,
+            collect_result_replay_dirs,
+        )
 
-            cleanup_replay_dirs(collect_result_replay_dirs(result))
+        dirs_to_clean: set[str] = set(getattr(metadata, "replay_dirs", ()) or ())
+        if result is not None:
+            dirs_to_clean.update(str(p) for p in collect_result_replay_dirs(result))
+        if dirs_to_clean:
+            cleanup_replay_dirs(dirs_to_clean)
         ref = metadata.payload_ref
         if ref is None:
             return
@@ -1382,7 +1598,13 @@ class RolloutBufferWorker(Worker):
             if isinstance(multi, dict):
                 for name, dl in self.buffer.task_dataloaders.items():
                     if name in multi:
-                        dl.load_state_dict(multi[name])
+                        try:
+                            dl.load_state_dict(multi[name])
+                        except Exception as exc:
+                            self.log_warning(
+                                f"Skipping incompatible dataloader state for task {name!r} "
+                                f"({exc}); restarting task dataloader from epoch start."
+                            )
             else:
                 self.log_warning(
                     f"Checkpoint {local_path} lacks multi_task_dataloaders state; "
@@ -1423,9 +1645,12 @@ class RolloutBufferWorker(Worker):
             collect_result_replay_dirs,
         )
 
-        replay_dirs: set = set()
+        replay_dirs: set[str] = set()
         for task in self.buffer.tasks.values():
-            for _metadata, buffered_result in task["buffer"].values():
-                replay_dirs.update(collect_result_replay_dirs(buffered_result))
+            for metadata, buffered_result in task["buffer"].values():
+                replay_dirs.update(getattr(metadata, "replay_dirs", ()) or ())
+                replay_dirs.update(
+                    str(p) for p in collect_result_replay_dirs(buffered_result)
+                )
         if replay_dirs:
             cleanup_replay_dirs(replay_dirs)
