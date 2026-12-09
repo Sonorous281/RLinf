@@ -28,7 +28,7 @@ from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
@@ -36,7 +36,9 @@ from rlinf.workers.rollout.session_server.payload import create_payload_channels
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
-    # Type checking only: avoid importing Megatron/FastAPI/SGLang at module load time.
+    # Type checking only: keeps backend-specific dependencies (megatron,
+    # fastapi, uvicorn, sglang, vllm) out of module import time.
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.inference.megatron_inference_worker import MegatronInference
     from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
@@ -73,7 +75,7 @@ class AsyncAgentRunner(AgentRunner):
         val_dataset: Optional[Dataset],
         rollout: Union["SGLangWorker", "VLLMWorker"],
         inference: Optional["MegatronInference"],
-        actor: "MegatronActor",
+        actor: Union["MegatronActor", "FSDPActor"],
         reward: Optional[RewardWorker],
         agent_loop: AgentLoopWorker,
         rollout_buffer: RolloutBufferWorker,
@@ -340,6 +342,12 @@ class AsyncAgentRunner(AgentRunner):
         # data (dataloader state of the rollout buffer worker)
         data_save_path = os.path.join(base_output_dir, "data")
         self.rollout_buffer.save_checkpoint(data_save_path).wait()
+
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_steps},
+        )
 
     def _load_dataloader_checkpoint(self):
         self._load_buffer_checkpoint()
