@@ -491,7 +491,10 @@ class MegatronModelManager:
     def setup_mbridge_model_and_optimizer(self):
         # Init megatron bridge
         from megatron.bridge import AutoBridge
-        from megatron.bridge.training.config import DistributedDataParallelConfig
+        try:
+            from megatron.bridge.training.config import DistributedDataParallelConfig
+        except ImportError:
+            from megatron.core.distributed import DistributedDataParallelConfig
 
         self.bridge = AutoBridge.from_hf_pretrained(
             self._cfg.megatron.load,
@@ -516,7 +519,8 @@ class MegatronModelManager:
         if self._cfg.megatron.get("ddp_bucket_size", None) is not None:
             ddp_kwargs["bucket_size"] = self._cfg.megatron.ddp_bucket_size
         ddp_config = DistributedDataParallelConfig(**ddp_kwargs)
-        ddp_config.finalize()
+        if hasattr(ddp_config, "finalize"):
+            ddp_config.finalize()
 
         # Get Megatron Model
         if self.lm_head_chunk_size and not self.is_dedicated_critic_model:
