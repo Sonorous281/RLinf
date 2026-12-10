@@ -379,6 +379,19 @@ def build_server_args(
     passthrough_items = {
         key: value for key, value in plain_cfg.items() if key not in _RLINF_CONTROL_KEYS
     }
+    # SGLang 0.5.22 renamed mamba_scheduler_strategy -> mamba_radix_cache_strategy.
+    if (
+        valid_fields
+        and "mamba_scheduler_strategy" in passthrough_items
+        and "mamba_scheduler_strategy" not in valid_fields
+        and "mamba_radix_cache_strategy" in valid_fields
+    ):
+        migrated = passthrough_items.pop("mamba_scheduler_strategy")
+        if (
+            migrated is not None
+            and passthrough_items.get("mamba_radix_cache_strategy") is None
+        ):
+            passthrough_items["mamba_radix_cache_strategy"] = migrated
     if valid_fields:
         unknown_keys = sorted(
             key for key in passthrough_items if key not in valid_fields
