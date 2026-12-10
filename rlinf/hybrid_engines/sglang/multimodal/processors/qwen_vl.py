@@ -187,25 +187,25 @@ else:
                     )
             # BaseMultimodalProcessor.process_mm_data injects device="cuda" when
             # disable_fast_image_processor is False; keep span-aligned requests on CPU.
-            # SGLang <= 0.5.12 reads server_args.disable_fast_image_processor while
-            # SGLang >= 0.5.19 caches self.disable_fast_image_processor on the processor.
+            # SGLang >= 0.5.19 caches self.disable_fast_image_processor on the processor
+            # and freezes server_args as read-only; only fall back to server_args on
+            # older SGLang versions that lack the instance attribute.
             with self._aligned_preprocess_lock:
-                has_self_attr = hasattr(self, "disable_fast_image_processor")
-                saved_self = (
-                    self.disable_fast_image_processor if has_self_attr else None
-                )
-                has_sa_attr = hasattr(
-                    self.server_args, "disable_fast_image_processor"
-                )
-                saved_sa = (
-                    self.server_args.disable_fast_image_processor
-                    if has_sa_attr
-                    else None
-                )
-                if has_self_attr:
+                if hasattr(self, "disable_fast_image_processor"):
+                    saved_self = self.disable_fast_image_processor
                     self.disable_fast_image_processor = True
-                if has_sa_attr:
-                    self.server_args.disable_fast_image_processor = True
+                    try:
+                        return super().process_mm_data(
+                            input_text,
+                            images=images,
+                            videos=videos,
+                            audios=audios,
+                            **kwargs,
+                        )
+                    finally:
+                        self.disable_fast_image_processor = saved_self
+                saved_sa = self.server_args.disable_fast_image_processor
+                self.server_args.disable_fast_image_processor = True
                 try:
                     return super().process_mm_data(
                         input_text,
@@ -215,10 +215,7 @@ else:
                         **kwargs,
                     )
                 finally:
-                    if has_self_attr:
-                        self.disable_fast_image_processor = saved_self
-                    if has_sa_attr:
-                        self.server_args.disable_fast_image_processor = saved_sa
+                    self.server_args.disable_fast_image_processor = saved_sa
 
         async def process_mm_data_async(
             self, image_data, input_text, request_obj, **kwargs
