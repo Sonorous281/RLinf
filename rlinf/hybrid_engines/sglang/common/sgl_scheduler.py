@@ -360,9 +360,21 @@ class Scheduler(_Scheduler):
             if chunked is not None and not chunked.finished():
                 self._parked_requests[chunked.rid] = chunked
         for req in self._parked_requests.values():
-            if not req.is_retracted or req.kv_allocated_len:
+            kv_info = getattr(req, "kv", None)
+            kv_allocated = (
+                kv_info.kv_allocated_len
+                if kv_info is not None
+                else getattr(req, "kv_allocated_len", 0)
+            )
+            if not req.is_retracted or kv_allocated:
+                if kv_info is not None and kv_info.holds_kv:
+                    kv_info.req_pool_idx = None
+                    kv_info.mark_kv_released()
                 req.reset_for_retract()
-            req.req_pool_idx = None
+            if kv_info is not None:
+                kv_info.req_pool_idx = None
+            else:
+                req.req_pool_idx = None
             if req.logprob_start_len >= len(req.origin_input_ids):
                 # Retained output logprobs must not be recomputed during re-prefill.
                 req.logprob_start_len = -1
@@ -370,6 +382,8 @@ class Scheduler(_Scheduler):
         self.waiting_queue.clear()
         self.running_batch.filter_batch(keep_indices=[])
         self.last_batch = self.cur_batch = self.chunked_req = None
+        if hasattr(self, "cur_batch_for_debug"):
+            self.cur_batch_for_debug = None
         self._chunked_req_scheduled_last_iter = False
         self._clear_mm_embedding_cache()
         self._rlinf_worker.torch_platform.synchronize()
