@@ -144,7 +144,10 @@ class TokenizedQwenVLProcessor(QwenVLImageProcessor):
         return output
 
     def _place_images(self, ids, spans, prefix, native):
-        from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+        try:
+            from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+        except ImportError:
+            from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 
         if not 0 <= prefix <= len(ids) or len(native.mm_items) != len(spans):
             raise ValueError("Invalid image history or native image count")
