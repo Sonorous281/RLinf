@@ -481,6 +481,29 @@ class RolloutBuffer:
                 return False
         return True
 
+    def _live_capacity_covers_batch(self) -> bool:
+        """Return whether buffered + in-flight groups can fill a batch under task caps.
+
+        Mirrors :meth:`can_release` so the age guard never pauses admission
+        when the remaining capacity needed for the next batch belongs to tasks
+        whose per-task quota is not yet covered.
+        """
+        if not self._all_task_floors_covered():
+            return False
+        if self.max_groups_per_task:
+            capped_live = sum(
+                min(
+                    self._task_buffered(task_name) + self._task_inflight(task_name),
+                    self.max_groups_per_task.get(task_name, self.rollout_batch_size),
+                )
+                for task_name in self.tasks
+            )
+            return capped_live >= self.rollout_batch_size
+        return (
+            self.inflight_groups() + self._buffered_groups()
+            >= self.rollout_batch_size
+        )
+
     def aging_inflight_groups(self, min_age: int = 1) -> int:
         """Count in-flight groups issued at least ``min_age`` versions behind min loaded."""
         if not self.loaded_versions:
@@ -511,8 +534,9 @@ class RolloutBuffer:
 
         When ``max_inflight_age`` is configured, admission pauses whenever any
         in-flight group lags at least ``max_inflight_age`` versions behind the
-        loaded policy — only while ``inflight + buffered >= rollout_batch_size``
-        and all task floors are covered, guaranteeing deadlock-free draining.
+        loaded policy — only while the current live pool can already satisfy a
+        full batch under ``min_groups_per_task`` and ``max_groups_per_task``
+        quotas (same quota math as :meth:`can_release`).
         """
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
@@ -526,8 +550,7 @@ class RolloutBuffer:
             return "buffer_full"
         if (
             self.max_inflight_age is not None
-            and total_live >= self.rollout_batch_size
-            and self._all_task_floors_covered()
+            and self._live_capacity_covers_batch()
             and self.aging_inflight_groups(self.max_inflight_age) > 0
         ):
             return "age_guard"

@@ -441,11 +441,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         input_channel: Channel,
         payload_channels: Optional[list[Channel]] = None,
     ) -> None:
-        """Fetch and prepare the step batch on CPU so it can overlap with rollout offload.
+        """Fetch and assemble the step batch on CPU so it can overlap with rollout offload.
 
-        Performs only channel I/O, multimodal payload assembly, CPU Gloo
-        broadcasts, and CPU advantage calculation — zero GPU memory allocation.
-        The prepared result is consumed by the subsequent :meth:`run_training`.
+        Performs only channel I/O, multimodal payload assembly, and CPU Gloo
+        broadcasts — zero GPU memory allocation. Advantage computation runs
+        later in :meth:`run_training` once the rollout engine has released GPU
+        memory.
         """
         import time as _time
 
@@ -455,8 +456,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
-        assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
-        batch = self.compute_advantages_and_returns(batch)
         self._prepared_step_batch = (
             batch,
             rollout_results,
@@ -496,9 +495,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 self._payload_channels = None
             _t_got_batch = _time.perf_counter()
             _get_batch_s = _t_got_batch - _t_start
-            assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
-            batch = self.compute_advantages_and_returns(batch)
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
+        assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
+        batch = self.compute_advantages_and_returns(batch)
         max_token_staleness = self.cfg.algorithm.get("max_token_staleness", None)
         _stale_masked, _stale_total = self._apply_max_token_staleness_mask(
             batch, rollout_results, version, max_token_staleness

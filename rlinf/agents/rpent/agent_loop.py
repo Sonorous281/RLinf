@@ -654,6 +654,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         "tool_names": [call["name"] for call in calls],
                         "chain_id": history.chain_id,
                         "generate_calls": 1,
+                        "gate_wait_s": max(
+                            0.0, float(generated.get("gate_wait_s", 0.0) or 0.0)
+                        ),
                         **(
                             {"rollout_weight_versions": list(weight_versions)}
                             if weight_versions is not None
@@ -741,18 +744,30 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         weight_version=weight_version,
                     )
                     # Exclude collocated training pause time from episode active timeout:
-                    # if a single generate call spanned a weight version bump, cap its
-                    # active charge so training pauses never trigger spurious timeouts.
+                    # subtract explicit SessionServer gate wait time first (which preserves
+                    # exact single-version stamps), and keep the cross-version cap for turns
+                    # parked inside the engine across a weight sync.
                     sample_dt = max(0.0, time.monotonic() - sample_started)
-                    generate_s += sample_dt
+                    gate_wait_s = (
+                        max(
+                            0.0,
+                            float(
+                                turn_output.extra_fields.get("gate_wait_s", 0.0) or 0.0
+                            ),
+                        )
+                        if turn_output is not None and turn_output.extra_fields
+                        else 0.0
+                    )
+                    active_sample_dt = max(0.0, sample_dt - gate_wait_s)
+                    generate_s += active_sample_dt
                     if (
                         turn_output is not None
                         and turn_output.version_start is not None
                         and turn_output.version_end is not None
                         and turn_output.version_end > turn_output.version_start
                     ):
-                        sample_dt = min(sample_dt, 120.0)
-                    active_elapsed_s += sample_dt
+                        active_sample_dt = min(active_sample_dt, 120.0)
+                    active_elapsed_s += active_sample_dt
                     turn_active_start = time.monotonic()
                     if turn_output is None:
                         reason = finish

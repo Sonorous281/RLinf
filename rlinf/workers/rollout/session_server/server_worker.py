@@ -27,6 +27,7 @@ cover every trajectory is finalized: its payload is completed, then its
 """
 
 import asyncio
+import contextvars
 import copy
 import math
 import os
@@ -166,6 +167,20 @@ class _GroupState:
     write_failed: bool = False
     pending_settles: list[asyncio.Task] = field(default_factory=list)
     sent_image_digests: set[str] = field(default_factory=set)
+
+
+class _ForwardGateAborted(Exception):
+    """Raised internally when a request waiting on the forward gate must abort."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+_ACTIVE_FORWARD_GATE_CTX: contextvars.ContextVar[Optional[dict[str, Any]]] = (
+    contextvars.ContextVar("_ACTIVE_FORWARD_GATE_CTX", default=None)
+)
 
 
 class SessionServerWorker(Worker):
@@ -556,6 +571,42 @@ class SessionServerWorker(Worker):
         """Re-open forwarding after weight sync and version update complete."""
         self._forward_gate.set()
 
+    async def _wait_for_forward_gate(
+        self, group_id: Optional[int] = None
+    ) -> float:
+        """Wait while forwarding is paused, returning elapsed wait seconds."""
+        waited_s = 0.0
+        gate = getattr(self, "_forward_gate", None)
+        while gate is not None and not gate.is_set():
+            if "session_server/gated_wait_count" in self._metrics:
+                self._metrics["session_server/gated_wait_count"] += 1
+            t0 = asyncio.get_running_loop().time()
+            await gate.wait()
+            waited_s += max(0.0, asyncio.get_running_loop().time() - t0)
+            if getattr(self, "_stopping", False):
+                raise _ForwardGateAborted(503, "session server is shutting down")
+            if group_id is not None:
+                group = self._groups.get(group_id)
+                if group is None or group.discard_reason is not None:
+                    raise _ForwardGateAborted(410, f"group {group_id} was discarded")
+        if getattr(self, "_stopping", False):
+            raise _ForwardGateAborted(503, "session server is shutting down")
+        if group_id is not None:
+            group = self._groups.get(group_id)
+            if group is None or group.discard_reason is not None:
+                raise _ForwardGateAborted(410, f"group {group_id} was discarded")
+        return waited_s
+
+    async def _before_router_post(self) -> None:
+        """Enforce the forward gate and stamp ``version_start`` right before dispatch."""
+        ctx = _ACTIVE_FORWARD_GATE_CTX.get()
+        group_id = ctx["group_id"] if ctx is not None else None
+        waited_s = await self._wait_for_forward_gate(group_id)
+        if ctx is not None:
+            ctx["gate_wait_s"] += waited_s
+            if self._loaded_versions:
+                ctx["version_start"] = min(self._loaded_versions)
+
     async def get_metrics(self) -> dict:
         """Drain the per-step counters under the ``session_server/`` prefix.
 
@@ -774,6 +825,8 @@ class SessionServerWorker(Worker):
             }
             if result.get("weight_versions") is not None:
                 content["weight_versions"] = result["weight_versions"]
+            if result.get("gate_wait_s", 0.0) > 0:
+                content["gate_wait_s"] = result["gate_wait_s"]
             if self._verify_assembly:
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
@@ -827,17 +880,6 @@ class SessionServerWorker(Worker):
             )
 
         group = self._groups[session.group_id]
-        gate = getattr(self, "_forward_gate", None)
-        if gate is not None and not gate.is_set():
-            if "session_server/gated_wait_count" in self._metrics:
-                self._metrics["session_server/gated_wait_count"] += 1
-            await gate.wait()
-            if getattr(self, "_stopping", False):
-                return None, (503, "session server is shutting down")
-            group = self._groups.get(session.group_id)
-            if group is None or group.discard_reason is not None:
-                return None, (410, f"group {session.group_id} was discarded")
-        version_start = min(self._loaded_versions)
 
         forwarded = dict(body_fields or {})
         forwarded["input_ids"] = input_ids
@@ -881,7 +923,15 @@ class SessionServerWorker(Worker):
             except ValueError as exc:
                 return None, (400, str(exc))
 
+        gate_ctx: dict[str, Any] = {
+            "group_id": session.group_id,
+            "gate_wait_s": 0.0,
+            "version_start": None,
+        }
+        ctx_token = _ACTIVE_FORWARD_GATE_CTX.set(gate_ctx)
         try:
+            await self._before_router_post()
+            group = self._groups[session.group_id]
             result = await self._forward_generate(
                 forwarded,
                 routing_key_for(
@@ -892,12 +942,18 @@ class SessionServerWorker(Worker):
                 ),
                 group.task_name,
             )
+        except _ForwardGateAborted as exc:
+            return None, (exc.status, exc.detail)
         except Exception as exc:
             self.log_error(
                 f"Session server generate forward failed (group "
                 f"{session.group_id}, traj {session.traj_index}): {exc!r}"
             )
             return None, (500, f"forwarding to the router failed: {exc!r}")
+        finally:
+            _ACTIVE_FORWARD_GATE_CTX.reset(ctx_token)
+        version_start = gate_ctx["version_start"]
+        gate_wait_s = gate_ctx["gate_wait_s"]
 
         meta_info = result.get("meta_info") or {}
         output_ids = result.get("output_ids")
@@ -1035,6 +1091,7 @@ class SessionServerWorker(Worker):
                 "version_end": weight_version,
                 "weight_versions": token_versions,
                 "cached_tokens": meta_info.get("cached_tokens", 0),
+                "gate_wait_s": gate_wait_s,
                 "logprobs": logprobs if self._verify_assembly else None,
             },
             None,
@@ -1087,6 +1144,7 @@ class SessionServerWorker(Worker):
         max_retries = 3
         for attempt in range(max_retries):
             try:
+                await self._before_router_post()
                 return await self._post_generate(body, headers, timeout_s)
             except (aiohttp.ClientConnectorError, HTTPStatusError) as exc:
                 if not self._is_transient_upstream_send_error(exc):
@@ -1097,6 +1155,7 @@ class SessionServerWorker(Worker):
                     f"({type(exc).__name__}: {exc}), retrying"
                 )
                 await asyncio.sleep(0.2 * (attempt + 1))
+        await self._before_router_post()
         return await self._post_generate(body, headers, timeout_s)
 
     async def _post_generate(
