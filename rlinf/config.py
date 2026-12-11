@@ -3038,34 +3038,17 @@ def _validate_async_agent_cfg(
             f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
         )
-    wave_drain_ratio = cfg.rollout_buffer.get("wave_drain_ratio", None)
-    if wave_drain_ratio is not None:
+    max_inflight_age = cfg.rollout_buffer.get("max_inflight_age", None)
+    if max_inflight_age is not None:
         if (
-            isinstance(wave_drain_ratio, bool)
-            or not isinstance(wave_drain_ratio, (int, float))
-            or not (0.0 < float(wave_drain_ratio) <= 1.0)
+            isinstance(max_inflight_age, bool)
+            or not isinstance(max_inflight_age, int)
+            or max_inflight_age < 1
         ):
             raise ValueError(
-                "rollout_buffer.wave_drain_ratio must be a float in (0.0, 1.0] "
-                f"or null, found {wave_drain_ratio!r}."
+                "rollout_buffer.max_inflight_age must be an int >= 1 "
+                f"or null, found {max_inflight_age!r}."
             )
-    max_inflight_age_guard = cfg.rollout_buffer.get("max_inflight_age_guard", None)
-    if max_inflight_age_guard is not None:
-        if (
-            isinstance(max_inflight_age_guard, bool)
-            or not isinstance(max_inflight_age_guard, int)
-            or max_inflight_age_guard < 1
-        ):
-            raise ValueError(
-                "rollout_buffer.max_inflight_age_guard must be an int >= 1 "
-                f"or null, found {max_inflight_age_guard!r}."
-            )
-    age_guard_min = cfg.rollout_buffer.get("max_inflight_age_guard_min_groups", 1)
-    if isinstance(age_guard_min, bool) or not isinstance(age_guard_min, int) or age_guard_min < 1:
-        raise ValueError(
-            "rollout_buffer.max_inflight_age_guard_min_groups must be an int >= 1, "
-            f"found {age_guard_min!r}."
-        )
     max_token_staleness = cfg.algorithm.get("max_token_staleness", None)
     if max_token_staleness is not None:
         if (

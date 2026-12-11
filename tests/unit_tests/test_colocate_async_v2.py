@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for Colocate Async v2 mechanisms:
-- Two-Phase Wave Drain & Age-Aware Staleness Admission Guard (RolloutBuffer)
-- SessionServer colocate forwarding gate & aging-group headstart priority
+"""Unit tests for simplified Colocate Async v2 mechanisms:
+- Single max_inflight_age admission guard paired with max_inflight_episodes (RolloutBuffer)
+- SessionServer single colocate forwarding gate & post-sync version_start consistency
 - Per-token / per-row max_token_staleness masking & CPU prepare_step_batch
-- Config validation for new colocate async v2 keys
+- Config validation for max_inflight_age and max_token_staleness
 """
 
 from __future__ import annotations
@@ -62,9 +62,7 @@ def _make_buffer_cfg(
     max_inflight_groups: int = 12,
     max_inflight_episodes: int = 16,
     max_buffered_groups: int = 16,
-    wave_drain_ratio: float | None = None,
-    max_inflight_age_guard: int | None = None,
-    max_inflight_age_guard_min_groups: int = 1,
+    max_inflight_age: int | None = None,
     min_groups_per_task: dict | None = None,
     max_inflight_per_task: dict | None = None,
 ):
@@ -84,9 +82,7 @@ def _make_buffer_cfg(
             "max_inflight_episodes": max_inflight_episodes,
             "max_buffered_groups": max_buffered_groups,
             "max_dropped_groups_per_step": 100,
-            "wave_drain_ratio": wave_drain_ratio,
-            "max_inflight_age_guard": max_inflight_age_guard,
-            "max_inflight_age_guard_min_groups": max_inflight_age_guard_min_groups,
+            "max_inflight_age": max_inflight_age,
             "min_groups_per_task": min_groups_per_task,
             "max_inflight_per_task": max_inflight_per_task,
         },
@@ -105,113 +101,87 @@ def _meta(gid: int, version: int = 0) -> GroupMetadata:
     )
 
 
-def test_wave_drain_blocks_at_threshold_and_never_deadlocks():
-    cfg = _make_buffer_cfg(
-        rollout_batch_size=4,
-        group_size=2,
-        max_inflight_groups=10,
-        max_inflight_episodes=16,
-        max_buffered_groups=14,
-        wave_drain_ratio=0.5,  # drain once buffered >= 2
-    )
-    buf = RolloutBuffer(cfg, _DummyDataset())
-    buf.set_loaded_versions({0: 0})
-
-    # Issue 4 groups (total_live = 4 == rollout_batch_size).
-    gids = [buf.issue_group(i, None)[0] for i in range(4)]
-    assert buf._admission_block_reason() is None
-
-    # Finish 1 group -> buffered=1 < 2 -> still admissible.
-    buf.record_result(None, _meta(gids[0]))
-    assert buf._admission_block_reason() is None
-
-    # Finish 2nd group -> buffered=2 >= ceil(0.5*4)=2 and total_live=4 >= 4 -> wave_drain!
-    buf.record_result(None, _meta(gids[1]))
-    assert buf._admission_block_reason() == "wave_drain"
-
-    # Drop 1 in-flight group (e.g. equal_reward) -> total_live drops to 3 < 4.
-    # Deadlock safety guard must immediately re-open admission!
-    buf.drop_group(gids[2], "equal_reward", max_dropped=10, already_buffered=False)
-    assert buf._admission_block_reason() is None
-
-    # Re-issue 1 replacement -> total_live=4 again, buffered=2 -> wave_drain resumes.
-    buf.issue_group(99, None)
-    assert buf._admission_block_reason() == "wave_drain"
-
-
-def test_age_guard_blocks_when_aging_groups_exist_and_unblocks_on_drain():
+def test_max_inflight_age_blocks_when_aging_group_exists_and_never_deadlocks():
     cfg = _make_buffer_cfg(
         rollout_batch_size=4,
         group_size=2,
         max_inflight_groups=10,
         max_inflight_episodes=20,
         max_buffered_groups=14,
-        max_inflight_age_guard=1,
-        max_inflight_age_guard_min_groups=2,
+        max_inflight_age=2,
     )
     buf = RolloutBuffer(cfg, _DummyDataset())
     buf.set_loaded_versions({0: 0})
 
     gids = [buf.issue_group(i, None)[0] for i in range(4)]
-    assert buf.aging_inflight_groups(1) == 0
+    assert buf.aging_inflight_groups(2) == 0
     assert buf._admission_block_reason() is None
 
-    # Advance policy version to 1 -> all 4 in-flight groups now have age=1.
+    # Advance policy to version 1 -> age=1 < max_inflight_age=2 -> still admissible!
     buf.set_loaded_versions({0: 1})
-    assert buf.aging_inflight_groups(1) == 4
+    assert buf.aging_inflight_groups(2) == 0
+    assert buf._admission_block_reason() is None
+
+    # Advance policy to version 2 -> age=2 >= 2 and total_live=4 >= 4 -> age_guard!
+    buf.set_loaded_versions({0: 2})
+    assert buf.aging_inflight_groups(2) == 4
     assert buf._admission_block_reason() == "age_guard"
 
-    # Finish 3 of them -> only 1 aging in-flight group left (< min_groups=2) -> unblocked!
-    for gid in gids[:3]:
+    # Equal-reward drop reduces total_live to 3 < rollout_batch_size(4) -> deadlock guard opens!
+    buf.drop_group(gids[0], "equal_reward", max_dropped=10, already_buffered=False)
+    assert buf._admission_block_reason() is None
+
+    # Replacement issued at version 2 restores total_live=4, while gids[1..3] still have age=2 -> age_guard!
+    buf.issue_group(99, None)
+    assert buf.aging_inflight_groups(2) == 3
+    assert buf._admission_block_reason() == "age_guard"
+
+    # Once the 3 old groups finish, aging_inflight_groups(2) drops to 0 -> unblocked!
+    for gid in gids[1:]:
         buf.record_result(None, _meta(gid, version=0))
-    assert buf.aging_inflight_groups(1) == 1
+    assert buf.aging_inflight_groups(2) == 0
     assert buf._admission_block_reason() is None
 
     metrics = buf.get_step_metrics()
-    assert metrics["aging_inflight_groups"] == 1
-    assert "admission_wait_wave_drain" in metrics
+    assert metrics["aging_inflight_groups"] == 0
     assert "admission_wait_age_guard" in metrics
 
 
-def test_wave_drain_respects_uncovered_multitask_floors():
+def test_max_inflight_age_respects_uncovered_multitask_floors():
     cfg = _make_buffer_cfg(
         rollout_batch_size=4,
         group_size=2,
         max_inflight_groups=10,
         max_inflight_episodes=20,
         max_buffered_groups=14,
-        wave_drain_ratio=0.5,
+        max_inflight_age=1,
         min_groups_per_task={"a": 2, "b": 2},
         max_inflight_per_task={"a": 6, "b": 6},
     )
     buf = RolloutBuffer(cfg, _DummyDataset())
     buf.set_loaded_versions({0: 0})
 
-    # Task "a" has 4 groups (2 buffered, 2 in-flight); task "b" has 0 (< floor 2).
-    gids_a = [buf.issue_group(i, "a")[0] for i in range(4)]
-    buf.record_result(None, _meta(gids_a[0]))
-    buf.record_result(None, _meta(gids_a[1]))
+    # Task "a" issues 4 groups at v0; task "b" has 0 (< floor 2).
+    for i in range(4):
+        buf.issue_group(i, "a")
+    buf.set_loaded_versions({0: 1})
 
-    # Even though buffered=2 >= 0.5*4 and total_live=4, task "b" floor is uncovered!
+    # Even though total_live=4 and 4 aging groups exist, task "b" floor is uncovered -> must admit!
     assert buf._all_task_floors_covered() is False
     assert buf._admission_block_reason() is None
 
-    # Once task "b" issues 2 groups, floors are covered -> wave_drain activates.
+    # Once task "b" issues 2 groups to cover its floor, age_guard activates cleanly.
     buf.issue_group(10, "b")
     buf.issue_group(11, "b")
     assert buf._all_task_floors_covered() is True
-    assert buf._admission_block_reason() == "wave_drain"
+    assert buf._admission_block_reason() == "age_guard"
 
 
-def test_session_server_forwarding_gate_and_aging_priority():
+def test_session_server_single_forwarding_gate_and_post_sync_version():
     async def _run():
         server = object.__new__(SessionServerWorker)
         server._forward_gate = asyncio.Event()
         server._forward_gate.set()
-        server._fresh_forward_gate = asyncio.Event()
-        server._fresh_forward_gate.set()
-        server._aging_priority_headstart_s = 0.08
-        server._fresh_resume_task = None
         server._loaded_versions = [1]
         server._sampling_params = {"max_new_tokens": 16}
         server._return_logprob = False
@@ -223,22 +193,17 @@ def test_session_server_forwarding_gate_and_aging_priority():
         server._cfg = OmegaConf.create({"rollout": {"record_token_weight_versions": False}})
         server._metrics = {
             "session_server/gated_wait_count": 0,
-            "session_server/aging_priority_count": 0,
             "session_server/prefix_rewritten": 0,
         }
 
-        aging_group = _GroupState(group_id=1, task_name="t", group_size=2, earliest_version=0)
-        fresh_group = _GroupState(group_id=2, task_name="t", group_size=2, earliest_version=None)
-        server._groups = {1: aging_group, 2: fresh_group}
+        group = _GroupState(group_id=1, task_name="t", group_size=2, earliest_version=0)
+        server._groups = {1: group}
+        sess = _SessionState(session_id="s1", group_id=1, traj_index=0)
 
-        aging_sess = _SessionState(session_id="s1", group_id=1, traj_index=0)
-        fresh_sess = _SessionState(session_id="s2", group_id=2, traj_index=0)
-
-        order: list[tuple[str, int]] = []
+        forwarded_versions: list[int] = []
 
         async def _fake_forward(body, routing_key, task_name):
-            label = "aging" if routing_key < 4 else "fresh"
-            order.append((label, min(server._loaded_versions)))
+            forwarded_versions.append(min(server._loaded_versions))
             return {
                 "text": "ok",
                 "output_ids": [42],
@@ -254,37 +219,26 @@ def test_session_server_forwarding_gate_and_aging_priority():
         server._forward_generate = _fake_forward
         server._emit_part = _fake_emit
 
-        # Close gate before training.
         await server.pause_forwarding()
-
-        t_fresh = asyncio.create_task(
-            server._generate_core(fresh_sess, [1, 2], None, None, None, None)
-        )
-        t_aging = asyncio.create_task(
-            server._generate_core(aging_sess, [1, 2], None, None, None, None)
+        task = asyncio.create_task(
+            server._generate_core(sess, [1, 2], None, None, None, None)
         )
         await asyncio.sleep(0.02)
-        assert order == []  # Both blocked while paused
+        assert forwarded_versions == []
 
-        # Weight sync finishes -> push version 2, then resume forwarding.
         await server.set_loaded_versions({0: 2})
         await server.resume_forwarding()
 
-        r_aging, err_a = await t_aging
-        r_fresh, err_f = await t_fresh
-        assert err_a is None and err_f is None
-        assert r_aging["version_start"] == 2
-        assert r_fresh["version_start"] == 2
-        # Aging group woke ahead of fresh group and saw updated version_start=2.
-        assert order == [("aging", 2), ("fresh", 2)]
-        assert server._metrics["session_server/gated_wait_count"] == 2
-        assert server._metrics["session_server/aging_priority_count"] == 1
+        res, err = await task
+        assert err is None
+        assert res["version_start"] == 2
+        assert forwarded_versions == [2]
+        assert server._metrics["session_server/gated_wait_count"] == 1
 
     asyncio.run(_run())
 
 
 def test_max_token_staleness_mask_per_token_and_row_fallback():
-    # Case 1: exact per-token rollout_weight_versions (folded multi-turn sequence)
     res_tok = DynamicRolloutResult(
         num_sequence=1,
         group_size=1,
@@ -298,7 +252,6 @@ def test_max_token_staleness_mask_per_token_and_row_fallback():
         version_end=[3],
         extra_fields_turn={"rollout_weight_versions": [[0, 1, 2, 3]]},
     )
-    # Case 2: row-level fallback via version_end
     res_row = DynamicRolloutResult(
         num_sequence=2,
         group_size=1,
@@ -322,11 +275,8 @@ def test_max_token_staleness_mask_per_token_and_row_fallback():
         batch, [res_tok, res_row], version=3, max_token_staleness=1
     )
     assert total == 8
-    # Row 0: versions [0,1,2,3] vs version=3 -> ages [3,2,1,0]; >1 masks first 2 tokens.
     assert batch["response_mask"][0].tolist() == [False, False, False, False, True, True]
-    # Row 1: version_end=0 -> age=3 > 1 -> fully masked (2 tokens).
     assert batch["response_mask"][1].tolist() == [False, False, False, False]
-    # Row 2: version_end=2 -> age=1 <= 1 -> kept.
     assert batch["response_mask"][2].tolist() == [False, False, True, True]
     assert masked == 4
 
@@ -392,23 +342,17 @@ def test_config_validation_colocate_async_v2_keys():
                 "is_dynamic_rollout_batch": True,
             },
             "rollout_buffer": {
-                "max_inflight_groups": 64,
-                "max_buffered_groups": 96,
+                "max_inflight_groups": 96,
+                "max_buffered_groups": 128,
                 "max_dropped_groups_per_step": 100,
-                "wave_drain_ratio": 0.65,
-                "max_inflight_age_guard": 1,
-                "max_inflight_age_guard_min_groups": 1,
+                "max_inflight_age": 2,
             },
         }
     )
     _validate_async_agent_cfg(base, placement)
 
-    bad_wave = OmegaConf.merge(base, {"rollout_buffer": {"wave_drain_ratio": 1.5}})
-    with pytest.raises(ValueError, match="wave_drain_ratio"):
-        _validate_async_agent_cfg(bad_wave, placement)
-
-    bad_age = OmegaConf.merge(base, {"rollout_buffer": {"max_inflight_age_guard": 0}})
-    with pytest.raises(ValueError, match="max_inflight_age_guard"):
+    bad_age = OmegaConf.merge(base, {"rollout_buffer": {"max_inflight_age": 0}})
+    with pytest.raises(ValueError, match="max_inflight_age"):
         _validate_async_agent_cfg(bad_age, placement)
 
     bad_tok = OmegaConf.merge(base, {"algorithm": {"max_token_staleness": -1}})

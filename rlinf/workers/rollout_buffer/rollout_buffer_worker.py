@@ -14,7 +14,6 @@
 
 import asyncio
 import dataclasses
-import math
 import os
 import time
 from typing import Any, Optional
@@ -112,16 +111,9 @@ class RolloutBuffer:
         self.max_inflight_episodes: Optional[int] = (
             None if raw_max_ep is None else int(raw_max_ep)
         )
-        raw_wave_drain = cfg.rollout_buffer.get("wave_drain_ratio", None)
-        self.wave_drain_ratio: Optional[float] = (
-            None if raw_wave_drain is None else float(raw_wave_drain)
-        )
-        raw_age_guard = cfg.rollout_buffer.get("max_inflight_age_guard", None)
-        self.max_inflight_age_guard: Optional[int] = (
-            None if raw_age_guard is None else int(raw_age_guard)
-        )
-        self.max_inflight_age_guard_min_groups: int = int(
-            cfg.rollout_buffer.get("max_inflight_age_guard_min_groups", 1)
+        raw_max_age = cfg.rollout_buffer.get("max_inflight_age", None)
+        self.max_inflight_age: Optional[int] = (
+            None if raw_max_age is None else int(raw_max_age)
         )
         if (
             self.max_inflight_episodes is not None
@@ -172,7 +164,6 @@ class RolloutBuffer:
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
-            "wave_drain": 0.0,
             "age_guard": 0.0,
         }
         # The wait currently in progress (start time and block reason),
@@ -445,7 +436,7 @@ class RolloutBuffer:
         and the loaded-version metrics.
         """
         self.loaded_versions = dict(versions)
-        if self.max_inflight_age_guard is not None:
+        if self.max_inflight_age is not None:
             self._admission_event.set()
 
     def _min_loaded_version(self) -> int:
@@ -518,11 +509,10 @@ class RolloutBuffer:
         `buffer_full` means the buffer would be full once every in-flight
         group finishes.
 
-        When ``wave_drain_ratio`` or ``max_inflight_age_guard`` is configured,
-        admission pauses once enough groups are already buffered or aging
-        groups are lagging behind the current policy version — only while
-        ``inflight + buffered >= rollout_batch_size`` and all task floors are
-        covered, guaranteeing deadlock-free draining.
+        When ``max_inflight_age`` is configured, admission pauses whenever any
+        in-flight group lags at least ``max_inflight_age`` versions behind the
+        loaded policy — only while ``inflight + buffered >= rollout_batch_size``
+        and all task floors are covered, guaranteeing deadlock-free draining.
         """
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
@@ -534,19 +524,13 @@ class RolloutBuffer:
         total_live = self.inflight_groups() + self._buffered_groups()
         if total_live >= self.max_buffered_groups:
             return "buffer_full"
-        if total_live >= self.rollout_batch_size and self._all_task_floors_covered():
-            if (
-                self.wave_drain_ratio is not None
-                and self._buffered_groups()
-                >= math.ceil(self.wave_drain_ratio * self.rollout_batch_size)
-            ):
-                return "wave_drain"
-            if (
-                self.max_inflight_age_guard is not None
-                and self.aging_inflight_groups(self.max_inflight_age_guard)
-                >= self.max_inflight_age_guard_min_groups
-            ):
-                return "age_guard"
+        if (
+            self.max_inflight_age is not None
+            and total_live >= self.rollout_batch_size
+            and self._all_task_floors_covered()
+            and self.aging_inflight_groups(self.max_inflight_age) > 0
+        ):
+            return "age_guard"
         return None
 
     async def wait_for_admission_slot(self):
@@ -1020,9 +1004,6 @@ class RolloutBuffer:
                 if window > 0
                 else 0.0
             ),
-            "admission_wait_wave_drain": (
-                self._step_admission_wait["wave_drain"] / window if window > 0 else 0.0
-            ),
             "admission_wait_age_guard": (
                 self._step_admission_wait["age_guard"] / window if window > 0 else 0.0
             ),
@@ -1052,7 +1033,6 @@ class RolloutBuffer:
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
-            "wave_drain": 0.0,
             "age_guard": 0.0,
         }
         self._step_batch_issue_versions = 0

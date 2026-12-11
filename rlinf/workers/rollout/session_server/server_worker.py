@@ -258,19 +258,12 @@ class SessionServerWorker(Worker):
         # config names an agentic tokenizer family; None serves the
         # generate entry only.
         self._chat_entry: Optional[ChatCompletions] = None
-        # Colocate forwarding gates: closed during SGLang pause/offload/training
+        # Colocate forwarding gate: closed during SGLang pause/offload/training
         # so new multimodal /generate bursts cannot pile into SGLang's
-        # TokenizerManager while it releases GPU memory. On resume, aging
-        # (cross-version) groups wake on _forward_gate immediately while fresh
-        # groups follow after a short headstart so aging trajectories drain first.
+        # TokenizerManager while it releases GPU memory, and re-opened only
+        # after set_loaded_versions updates the post-sync policy version.
         self._forward_gate: asyncio.Event = asyncio.Event()
         self._forward_gate.set()
-        self._fresh_forward_gate: asyncio.Event = asyncio.Event()
-        self._fresh_forward_gate.set()
-        self._aging_priority_headstart_s: float = float(
-            session_server_cfg.get("aging_priority_headstart_s", 0.15)
-        )
-        self._fresh_resume_task: Optional[asyncio.Task] = None
         self._metrics = {
             "session_server/chat_tool_call_parse_failed": 0,
             "session_server/chat_tool_call_responses": 0,
@@ -285,7 +278,6 @@ class SessionServerWorker(Worker):
             "session_server/output_tokens_total": 0,
             "session_server/payload_write_failed": 0,
             "session_server/gated_wait_count": 0,
-            "session_server/aging_priority_count": 0,
         }
         self._setup_http_routes()
 
@@ -498,17 +490,13 @@ class SessionServerWorker(Worker):
         ``shutdown_timeout_s``, escalates to ``force_exit`` so shutdown stays
         bounded.
         """
-        fresh_task = getattr(self, "_fresh_resume_task", None)
-        if fresh_task is not None and not fresh_task.done():
-            fresh_task.cancel()
-            self._fresh_resume_task = None
-        for gate_name in ("_forward_gate", "_fresh_forward_gate"):
-            gate = getattr(self, gate_name, None)
-            if gate is not None:
-                gate.set()
+        self._stopping = True
         if self._router_client is not None:
             await self._router_client.aclose()
             self._router_client = None
+        gate = getattr(self, "_forward_gate", None)
+        if gate is not None:
+            gate.set()
         if self._http_server_task is not None:
             task = self._http_server_task
             self._http_server.should_exit = True
@@ -561,38 +549,12 @@ class SessionServerWorker(Worker):
         self._loaded_versions = list(versions.values())
 
     async def pause_forwarding(self) -> None:
-        """Suspend forwarding new /generate calls to the router during pause/offload.
-
-        Existing in-flight HTTP calls complete or park natively inside SGLang;
-        newly arriving turns wait cleanly inside the session server until
-        :meth:`resume_forwarding` opens the gate after weight sync.
-        """
-        if self._fresh_resume_task is not None and not self._fresh_resume_task.done():
-            self._fresh_resume_task.cancel()
-            self._fresh_resume_task = None
+        """Suspend forwarding new /generate calls to the router during pause/offload."""
         self._forward_gate.clear()
-        self._fresh_forward_gate.clear()
-
-    async def _open_fresh_gate_delayed(self, delay_s: float) -> None:
-        try:
-            await asyncio.sleep(delay_s)
-            if self._forward_gate.is_set():
-                self._fresh_forward_gate.set()
-        except asyncio.CancelledError:
-            return
 
     async def resume_forwarding(self) -> None:
-        """Re-open forwarding after weight sync, prioritizing aging groups first."""
-        if self._fresh_resume_task is not None and not self._fresh_resume_task.done():
-            self._fresh_resume_task.cancel()
-            self._fresh_resume_task = None
+        """Re-open forwarding after weight sync and version update complete."""
         self._forward_gate.set()
-        if self._aging_priority_headstart_s > 0.0:
-            self._fresh_resume_task = asyncio.create_task(
-                self._open_fresh_gate_delayed(self._aging_priority_headstart_s)
-            )
-        else:
-            self._fresh_forward_gate.set()
 
     async def get_metrics(self) -> dict:
         """Drain the per-step counters under the ``session_server/`` prefix.
@@ -865,24 +827,13 @@ class SessionServerWorker(Worker):
             )
 
         group = self._groups[session.group_id]
-        is_aging_group = (
-            group.earliest_version is not None
-            and (
-                not self._loaded_versions
-                or group.earliest_version <= max(self._loaded_versions)
-            )
-        )
-        gate = (
-            getattr(self, "_forward_gate", None)
-            if is_aging_group
-            else getattr(self, "_fresh_forward_gate", None)
-        )
+        gate = getattr(self, "_forward_gate", None)
         if gate is not None and not gate.is_set():
             if "session_server/gated_wait_count" in self._metrics:
                 self._metrics["session_server/gated_wait_count"] += 1
-            if is_aging_group and "session_server/aging_priority_count" in self._metrics:
-                self._metrics["session_server/aging_priority_count"] += 1
             await gate.wait()
+            if getattr(self, "_stopping", False):
+                return None, (503, "session server is shutting down")
             group = self._groups.get(session.group_id)
             if group is None or group.discard_reason is not None:
                 return None, (410, f"group {session.group_id} was discarded")
