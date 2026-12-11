@@ -648,21 +648,26 @@ class MegatronWorker(MegatronModelManager, Worker):
         Args:
             batch (Dict[str, torch.Tensor] | BatchResizingIterator): The input batch containing the data for the forward pass.
         """
+        import time as _time
+
         set_sync_funcs(self, forward_only=False)
         for model_chunk in self.model:
             model_chunk.zero_grad_buffer()
         self.optimizer.zero_grad()
 
+        _t0 = _time.perf_counter()
         if isinstance(batch, BatchResizingIterator):
             train_metrics = self.run_forward_backward_iterator(batch)
         else:
             train_metrics = self.run_forward_backward(batch, forward_only=False)
+        _t1 = _time.perf_counter()
         increment = (
             self.total_batch_size_per_dp
             * parallel_state.get_data_parallel_world_size()
             // self.cfg.algorithm.n_minibatches
         )
         success, grad_norm, num_zeros_in_grad, lr = self.optimizer_step(increment)
+        _t2 = _time.perf_counter()
 
         if self.trains_mtp:
             train_metrics[f"{self.role}/mtp_loss"] = collect_mtp_loss(
@@ -680,6 +685,8 @@ class MegatronWorker(MegatronModelManager, Worker):
         )
         train_metrics[f"{self.role}/lr"] = lr if lr is not None else float("nan")
         train_metrics[f"{self.role}/update_success"] = int(success)
+        train_metrics[f"{self.role}/phase/fwd_bwd_s"] = _t1 - _t0
+        train_metrics[f"{self.role}/phase/optim_step_s"] = _t2 - _t1
 
         return train_metrics
 

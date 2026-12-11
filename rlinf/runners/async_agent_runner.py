@@ -90,8 +90,12 @@ class AsyncAgentRunner(AgentRunner):
             "step by the synchronous runner and are not supported here; "
             "group filtering runs in the RolloutBufferWorker instead."
         )
-        assert not (cfg.algorithm.recompute_logprobs and session_servers is not None), (
-            "AsyncAgentRunner: recompute_logprobs is not supported with "
+        assert not (
+            cfg.algorithm.recompute_logprobs
+            and session_servers is not None
+            and not getattr(placement, "is_collocated", False)
+        ), (
+            "AsyncAgentRunner: disaggregated recompute_logprobs is not supported with "
             "session_server enabled."
         )
         super().__init__(
@@ -141,6 +145,9 @@ class AsyncAgentRunner(AgentRunner):
             range(self.component_placement.rollout_num_model_instances),
             self.global_steps,
         )
+        self._rollout_paused: bool = False
+        self._session_servers_paused: bool = False
+        self._rollouts_stopped: bool = False
 
     def _rollout_target(self, instance_ids: Optional[set[int]]):
         """The rollout group restricted to `instance_ids` (None = all).
@@ -157,19 +164,59 @@ class AsyncAgentRunner(AgentRunner):
         ]
         return self.rollout.execute_on(*ranks)
 
+    def _pause_session_servers(self) -> None:
+        """Close the session-server forwarding gate so new bursts do not hit SGLang during pause."""
+        if self._session_servers is None or getattr(
+            self, "_session_servers_paused", False
+        ):
+            return
+        handles = [
+            server.pause_forwarding()
+            for server in self._session_servers
+            if hasattr(getattr(server, "_worker_cls", server), "pause_forwarding")
+        ]
+        for handle in handles:
+            handle.wait()
+        self._session_servers_paused = True
+
+    def _resume_session_servers(self) -> None:
+        """Re-open the session-server forwarding gate after weight sync completes."""
+        if self._session_servers is None or not getattr(
+            self, "_session_servers_paused", False
+        ):
+            return
+        handles = [
+            server.resume_forwarding()
+            for server in self._session_servers
+            if hasattr(getattr(server, "_worker_cls", server), "resume_forwarding")
+        ]
+        for handle in handles:
+            handle.wait()
+        self._session_servers_paused = False
+
+    def _pause_and_offload_collocated(self) -> None:
+        """Pause generation and release rollout GPU memory before actor training."""
+        with self.timer("rollout/pause"):
+            self._pause_session_servers()
+            self.rollout.pause_generation(self.pause_mode).wait()
+            self._rollout_paused = True
+        with self.timer("rollout/offload"):
+            self.rollout.offload_engine().wait()
+
     def _sync_weights_for_instances(
         self,
         version: int,
         instance_ids: Optional[set[int]] = None,
         pause_generation: bool = True,
     ):
-        """Pause generation, sync actor weights to rollout, then resume.
+        """Pause generation (if not already paused), sync actor weights, then resume.
 
-        Order: pause -> transfer (actor pushes, rollout pulls with `version`,
-        actor drops the reshard buffers) -> continue. `instance_ids` selects
-        the rollout instances to sync; pause and continue target the same
-        ones. `pause_generation=False` skips the pause/continue pair: before
-        the rollout serverless loop starts there is no generation to pause.
+        Order: pause (unless collocated training already paused rollout) ->
+        transfer (actor pushes, rollout pulls with ``version``, actor drops
+        reshard buffers, collocated rollout restores KV/CUDA graph) ->
+        continue. ``pause_generation=False`` skips the pause/continue pair:
+        before the rollout serverless loop or session servers start there is
+        no generation to pause.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -177,11 +224,12 @@ class AsyncAgentRunner(AgentRunner):
             "sync_model_to_rollout call, so a subset sync needs the actor "
             "side to change first."
         )
-        if pause_generation and not self.is_collocated:
+        if pause_generation and not self._rollout_paused:
             with self.timer("sync/pause"):
                 self._rollout_target(instance_ids).pause_generation(
                     self.pause_mode
                 ).wait()
+                self._rollout_paused = True
         with self.timer("sync/transfer"):
             actor_sync_handle = self.actor.sync_model_to_rollout()
             self._rollout_target(instance_ids).sync_model_from_actor(
@@ -191,9 +239,10 @@ class AsyncAgentRunner(AgentRunner):
             self.actor.del_reshard_state_dict().wait()
             if self.is_collocated:
                 self.rollout.onload_kv_cudagraph().wait()
-        if pause_generation:
+        if pause_generation and self._rollout_paused:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
+                self._rollout_paused = False
         for instance_id in self._synced_instances(instance_ids):
             self._rollout_loaded_versions[instance_id] = version
 
@@ -216,16 +265,28 @@ class AsyncAgentRunner(AgentRunner):
         """
         if self._session_servers is None:
             return None, None, None
-        self._session_router.init_router().wait()
-        instance_urls = [
-            url for url in self.rollout.get_server_url().wait() if url is not None
-        ]
-        assert instance_urls, (
-            "no rollout instance advertised a server URL: the session server "
-            "requires rollout.sglang.backend_type 'server'."
-        )
-        for url in instance_urls:
-            self._session_router.register_server(url).wait()
+        try:
+            self._session_router.init_router().wait()
+            instance_urls = [
+                url for url in self.rollout.get_server_url().wait() if url is not None
+            ]
+            assert instance_urls, (
+                "no rollout instance advertised a server URL: the session server "
+                "requires rollout.sglang.backend_type 'server'."
+            )
+            for url in instance_urls:
+                self._session_router.register_server(url).wait()
+        except BaseException:
+            if self.is_collocated:
+                try:
+                    self.rollout.offload_engine().wait()
+                except Exception as offload_err:
+                    logging.warning(
+                        f"Rollout offload after router startup failure raised: {offload_err}"
+                    )
+            raise
+        if self.is_collocated:
+            self.rollout.offload_engine().wait()
         router_url = self._session_router.get_router_url().wait()[0]
         session_urls = []
         for server, payload_channels in zip(
@@ -417,10 +478,19 @@ class AsyncAgentRunner(AgentRunner):
                                 version=self.global_steps, wait_for_dispatch=True
                             )
                             self._wait_actor(release_handle, watched_handles)
-                        with self.timer("rollout/pause"):
-                            self.rollout.pause_generation(self.pause_mode).wait()
-                        with self.timer("rollout/offload"):
-                            self.rollout.offload_engine().wait()
+                        prep_handle: Optional[Handle] = None
+                        actor_cls = getattr(self.actor, "_worker_cls", self.actor)
+                        if self.cfg.runner.get(
+                            "overlap_actor_batch_prep", True
+                        ) and hasattr(actor_cls, "prepare_step_batch"):
+                            prep_handle = self.actor.prepare_step_batch(
+                                input_channel=self.rollout_channel,
+                                payload_channels=payload_channels,
+                            )
+                        self._pause_and_offload_collocated()
+                        if prep_handle is not None:
+                            with self.timer("actor_prep_wait"):
+                                self._wait_actor(prep_handle, watched_handles)
                         actor_handle: Handle = self.actor.run_training(
                             input_channel=self.rollout_channel,
                             version=self.global_steps,
@@ -481,6 +551,7 @@ class AsyncAgentRunner(AgentRunner):
                                 self._rollout_loaded_versions
                             ).wait()
                             self._push_loaded_versions_to_session_servers()
+                            self._resume_session_servers()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value
@@ -545,6 +616,10 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/inflight_group_limit"] = buffer_metrics[
                     "inflight_group_limit"
                 ]
+                if "active_episodes" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/active_episodes"] = buffer_metrics[
+                        "active_episodes"
+                    ]
                 rollout_metrics["rollout/buffer/issued_groups"] = buffer_metrics[
                     "issued_groups"
                 ]
@@ -582,6 +657,7 @@ class AsyncAgentRunner(AgentRunner):
                                 "batch_task_count/",
                                 "size/",
                                 "inflight/",
+                                "active_episodes/",
                                 "sampler/",
                                 "ipw_unbiased_",
                                 "equal_positive_drop_rate",
@@ -629,6 +705,138 @@ class AsyncAgentRunner(AgentRunner):
                     }
                     self.metric_logger.log(training_metrics, logging_steps + i)
 
+                # M4 core infra KPI telemetry (real-time per step).
+                m4_metrics: dict[str, float] = {}
+                step_s = float(time_metrics.get("step", 0.0) or 0.0)
+                wait_s = float(time_metrics.get("wait_data", 0.0) or 0.0)
+                train_s = float(time_metrics.get("training", 0.0) or 0.0)
+                rollout_gpus = max(int(self.component_placement.rollout_world_size), 1)
+                actor_gpus = max(int(self.component_placement.actor_world_size), 1)
+                last_train = actor_training_metrics[-1] if actor_training_metrics else {}
+                total_train_toks = float(
+                    last_train.get("actor/train_total_tokens", 0.0) or 0.0
+                )
+                quad_seqlen_sum = float(
+                    last_train.get("actor/train_quad_seqlen_sum", 0.0) or 0.0
+                )
+                resp_toks = float(
+                    last_train.get("actor/train_resp_tokens", 0.0) or 0.0
+                )
+                if step_s > 0:
+                    m4_metrics["m4/ettr"] = min(1.0, (wait_s + train_s) / step_s)
+                active_ep = buffer_metrics.get(
+                    "active_episodes",
+                    float(buffer_metrics.get("inflight_groups", 0))
+                    * float(self.cfg.algorithm.get("group_size", 1)),
+                )
+                m4_metrics["m4/concurrent_traj_per_chip"] = (
+                    float(active_ep) / rollout_gpus
+                )
+                completed_eps = float(agent_metrics.get("rpent/episodes", 0.0) or 0.0)
+                if completed_eps <= 0:
+                    completed_eps = float(
+                        self.cfg.data.rollout_batch_size
+                        + buffer_metrics.get("dropped_groups", 0)
+                    ) * float(self.cfg.algorithm.get("group_size", 1))
+                if step_s > 0:
+                    m4_metrics["m4/traj_per_chip_per_min"] = (
+                        completed_eps / rollout_gpus / (step_s / 60.0)
+                    )
+                if wait_s > 0:
+                    m4_metrics["m4/traj_per_chip_per_min_rollout"] = (
+                        completed_eps / rollout_gpus / (wait_s / 60.0)
+                    )
+                ss_prompt_toks = float(
+                    session_server_metrics.get("session_server/prompt_tokens_total", 0.0)
+                    or 0.0
+                )
+                ss_cached_toks = float(
+                    session_server_metrics.get("session_server/cached_tokens_total", 0.0)
+                    or 0.0
+                )
+                ss_output_toks = float(
+                    session_server_metrics.get("session_server/output_tokens_total", 0.0)
+                    or 0.0
+                )
+                if ss_prompt_toks > 0 or ss_output_toks > 0:
+                    io_toks = ss_prompt_toks + ss_output_toks
+                    uncached_toks = (
+                        max(0.0, ss_prompt_toks - ss_cached_toks) + ss_output_toks
+                    )
+                    if wait_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_io"] = (
+                            io_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                        m4_metrics["m4/rollout_tpm_per_chip_uncached"] = (
+                            uncached_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                    if step_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_io_step"] = (
+                            io_toks / rollout_gpus / (step_s / 60.0)
+                        )
+                    if ss_prompt_toks > 0:
+                        m4_metrics["m4/rollout_prefix_cache_hit_ratio"] = (
+                            ss_cached_toks / ss_prompt_toks
+                        )
+                kept_groups = max(float(self.cfg.data.rollout_batch_size), 1.0)
+                gen_groups = kept_groups + float(
+                    buffer_metrics.get("dropped_groups", 0.0) or 0.0
+                )
+                gen_ratio = gen_groups / kept_groups
+                if total_train_toks > 0:
+                    est_rollout_new_toks = total_train_toks * gen_ratio
+                    if wait_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_new"] = (
+                            est_rollout_new_toks / rollout_gpus / (wait_s / 60.0)
+                        )
+                    if step_s > 0:
+                        m4_metrics["m4/rollout_tpm_per_chip_step"] = (
+                            est_rollout_new_toks / rollout_gpus / (step_s / 60.0)
+                        )
+                    model_cfg = self.cfg.actor.get("model", None)
+                    if model_cfg is not None:
+                        L = int(model_cfg.get("num_layers", 32) or 32)
+                        H = int(model_cfg.get("hidden_size", 2560) or 2560)
+                        I = int(model_cfg.get("ffn_hidden_size", 4 * H) or 4 * H)
+                        V = int(model_cfg.get("padded_vocab_size", 0) or 0)
+                        n_h = int(model_cfg.get("num_attention_heads", 16) or 16)
+                        n_kv = int(model_cfg.get("num_query_groups", n_h) or n_h)
+                        head_dim = int(
+                            model_cfg.get("head_dim", H // max(n_h, 1))
+                            or (H // max(n_h, 1))
+                        )
+                        is_qwen35 = str(model_cfg.get("model_type", "")) == "qwen3_5"
+                        l_full_attn = (L // 4) if is_qwen35 else L
+                        proj_params_per_layer = (
+                            2 * H * (n_h * head_dim) + 2 * H * (n_kv * head_dim)
+                            if not is_qwen35
+                            else 4 * H * H
+                        )
+                        n_active = L * (3 * H * I + proj_params_per_layer)
+                        flops_dense = 6.0 * n_active * total_train_toks
+                        flops_attn = (
+                            12.0 * l_full_attn * (n_h * head_dim) * quad_seqlen_sum
+                        )
+                        flops_lm_head = (
+                            6.0 * H * V * (resp_toks if resp_toks > 0 else total_train_toks)
+                        )
+                        total_train_flops = flops_dense + flops_attn + flops_lm_head
+                        peak_flops_per_s = actor_gpus * 989e12
+                        if train_s > 0:
+                            m4_metrics["m4/train_mfu_total"] = total_train_flops / (
+                                peak_flops_per_s * train_s
+                            )
+                        fwd_bwd_s = sum(
+                            float(m.get("actor/phase/fwd_bwd_s", 0.0) or 0.0)
+                            for m in actor_training_metrics
+                        )
+                        if fwd_bwd_s > 0:
+                            m4_metrics["m4/train_mfu_fwd_bwd"] = total_train_flops / (
+                                peak_flops_per_s * fwd_bwd_s
+                            )
+                if m4_metrics:
+                    self.metric_logger.log(m4_metrics, logging_steps)
+
                 logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
 
                 logging_metrics.update(agent_metrics)
@@ -660,14 +868,19 @@ class AsyncAgentRunner(AgentRunner):
             self._stop_resident_workers(agent_handle, buffer_handle)
             self._stop_rollouts()
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
+            # Failure path: stop the resident workers and tear down session
+            # servers, router, and rollout engines best-effort so abnormal
+            # exits never leave orphaned server processes or mask the root
+            # exception.
             try:
                 self._stop_resident_workers(agent_handle, buffer_handle)
             except Exception as e:
                 logging.error(f"Stopping the resident workers failed: {e}")
+            if not self._rollouts_stopped:
+                try:
+                    self._stop_rollouts(best_effort=True)
+                except Exception as e:
+                    logging.error(f"Stopping rollouts/session servers failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()
@@ -713,17 +926,33 @@ class AsyncAgentRunner(AgentRunner):
             buffer_handle.wait()
             logging.info("Rollout buffer worker stopped")
 
-    def _stop_rollouts(self):
-        """Stop the session server, then the rollout engines.
+    def _stop_rollouts(self, *, best_effort: bool = False):
+        """Stop the session servers, router, and rollout engines idempotently.
 
-        The session servers stop before the router: once serving has
-        ended no request can be in flight through the router. The serve
-        handles are awaited so a failing stop surfaces here.
+        The session servers stop before the router: once serving has ended no
+        request can be in flight through the router. On normal exit
+        (``best_effort=False``), errors surface directly; on failure teardown
+        (``best_effort=True``), each component is stopped independently so one
+        broken worker does not leak the remaining servers or router.
         """
+        if self._rollouts_stopped:
+            return
+        self._rollouts_stopped = True
+
+        def _run(label: str, fn) -> None:
+            if not best_effort:
+                fn()
+                return
+            try:
+                fn()
+            except Exception as exc:
+                logging.error(f"Best-effort teardown failed for {label}: {exc}")
+
         if self._session_servers is not None:
-            for server in self._session_servers:
-                server.stop().wait()
-            for serve_handle in self._session_serve_handles:
-                serve_handle.wait()
-            self._session_router.stop().wait()
-        super()._stop_rollouts()
+            for idx, server in enumerate(self._session_servers):
+                _run(f"session_server[{idx}].stop", lambda s=server: s.stop().wait())
+            for idx, serve_handle in enumerate(self._session_serve_handles):
+                _run(f"session_serve[{idx}].wait", lambda h=serve_handle: h.wait())
+            if self._session_router is not None:
+                _run("session_router.stop", lambda: self._session_router.stop().wait())
+        _run("rollout.stop", super()._stop_rollouts)
