@@ -113,6 +113,7 @@ class AsyncAgentRunner(AgentRunner):
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
         self._rollout_paused = False
+        self._session_servers_paused = False
         self._rollouts_stopped = False
         # With the session server: the entry script (which owns placement)
         # launches one worker group per server instance plus the router
@@ -161,9 +162,40 @@ class AsyncAgentRunner(AgentRunner):
         ]
         return self.rollout.execute_on(*ranks)
 
+    def _pause_session_servers(self) -> None:
+        """Close the session-server forwarding gate so new bursts do not hit SGLang during pause."""
+        if self._session_servers is None or getattr(
+            self, "_session_servers_paused", False
+        ):
+            return
+        handles = [
+            server.pause_forwarding()
+            for server in self._session_servers
+            if hasattr(getattr(server, "_worker_cls", server), "pause_forwarding")
+        ]
+        for handle in handles:
+            handle.wait()
+        self._session_servers_paused = True
+
+    def _resume_session_servers(self) -> None:
+        """Re-open the session-server forwarding gate after weight sync completes."""
+        if self._session_servers is None or not getattr(
+            self, "_session_servers_paused", False
+        ):
+            return
+        handles = [
+            server.resume_forwarding()
+            for server in self._session_servers
+            if hasattr(getattr(server, "_worker_cls", server), "resume_forwarding")
+        ]
+        for handle in handles:
+            handle.wait()
+        self._session_servers_paused = False
+
     def _pause_and_offload_collocated(self) -> None:
         """Pause generation and release rollout GPU memory before actor training."""
         with self.timer("rollout/pause"):
+            self._pause_session_servers()
             self.rollout.pause_generation(self.pause_mode).wait()
             self._rollout_paused = True
         with self.timer("rollout/offload"):
@@ -450,7 +482,19 @@ class AsyncAgentRunner(AgentRunner):
                                 version=self.global_steps, wait_for_dispatch=True
                             )
                             self._wait_actor(release_handle, watched_handles)
+                        prep_handle: Optional[Handle] = None
+                        actor_cls = getattr(self.actor, "_worker_cls", self.actor)
+                        if self.cfg.runner.get(
+                            "overlap_actor_batch_prep", True
+                        ) and hasattr(actor_cls, "prepare_step_batch"):
+                            prep_handle = self.actor.prepare_step_batch(
+                                input_channel=self.rollout_channel,
+                                payload_channels=payload_channels,
+                            )
                         self._pause_and_offload_collocated()
+                        if prep_handle is not None:
+                            with self.timer("actor_prep_wait"):
+                                self._wait_actor(prep_handle, watched_handles)
                         actor_handle: Handle = self.actor.run_training(
                             input_channel=self.rollout_channel,
                             version=self.global_steps,
@@ -511,6 +555,7 @@ class AsyncAgentRunner(AgentRunner):
                                 self._rollout_loaded_versions
                             ).wait()
                             self._push_loaded_versions_to_session_servers()
+                            self._resume_session_servers()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value
@@ -596,6 +641,18 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/admission_wait_inflight_limit"] = (
                     buffer_metrics["admission_wait_inflight_limit"]
                 )
+                if "admission_wait_wave_drain" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/admission_wait_wave_drain"] = (
+                        buffer_metrics["admission_wait_wave_drain"]
+                    )
+                if "admission_wait_age_guard" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/admission_wait_age_guard"] = (
+                        buffer_metrics["admission_wait_age_guard"]
+                    )
+                if "aging_inflight_groups" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/aging_inflight_groups"] = (
+                        buffer_metrics["aging_inflight_groups"]
+                    )
                 rollout_metrics["rollout/buffer/dropped_groups"] = buffer_metrics[
                     "dropped_groups"
                 ]

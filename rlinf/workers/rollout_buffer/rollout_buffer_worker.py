@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import math
 import os
 import time
 from typing import Any, Optional
@@ -111,6 +112,17 @@ class RolloutBuffer:
         self.max_inflight_episodes: Optional[int] = (
             None if raw_max_ep is None else int(raw_max_ep)
         )
+        raw_wave_drain = cfg.rollout_buffer.get("wave_drain_ratio", None)
+        self.wave_drain_ratio: Optional[float] = (
+            None if raw_wave_drain is None else float(raw_wave_drain)
+        )
+        raw_age_guard = cfg.rollout_buffer.get("max_inflight_age_guard", None)
+        self.max_inflight_age_guard: Optional[int] = (
+            None if raw_age_guard is None else int(raw_age_guard)
+        )
+        self.max_inflight_age_guard_min_groups: int = int(
+            cfg.rollout_buffer.get("max_inflight_age_guard_min_groups", 1)
+        )
         if (
             self.max_inflight_episodes is not None
             and self.max_inflight_episodes < self.group_size
@@ -160,6 +172,8 @@ class RolloutBuffer:
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "wave_drain": 0.0,
+            "age_guard": 0.0,
         }
         # The wait currently in progress (start time and block reason),
         # None while admission is not suspended. get_step_metrics charges
@@ -427,10 +441,12 @@ class RolloutBuffer:
     def set_loaded_versions(self, versions: dict[int, int]):
         """Record the version each rollout instance has loaded.
 
-        Used by release-time staleness checks and the loaded-version
-        metrics; admission does not depend on the loaded versions.
+        Used by release-time staleness checks, age-guard admission control,
+        and the loaded-version metrics.
         """
         self.loaded_versions = dict(versions)
+        if self.max_inflight_age_guard is not None:
+            self._admission_event.set()
 
     def _min_loaded_version(self) -> int:
         return min(self.loaded_versions.values())
@@ -465,6 +481,33 @@ class RolloutBuffer:
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
 
+    def _all_task_floors_covered(self) -> bool:
+        """Return whether every task's min_groups_per_task is covered in-flight or buffered."""
+        for task_name, floor in self.min_groups_per_task.items():
+            if floor > 0 and (
+                self._task_buffered(task_name) + self._task_inflight(task_name) < floor
+            ):
+                return False
+        return True
+
+    def aging_inflight_groups(self, min_age: int = 1) -> int:
+        """Count in-flight groups issued at least ``min_age`` versions behind min loaded."""
+        if not self.loaded_versions:
+            return 0
+        current_version = self._min_loaded_version()
+        aging = 0
+        for group_id, task_name in self.group_tasks.items():
+            task = self.tasks.get(task_name)
+            if task is None:
+                continue
+            issue_version = task["issue_versions"].get(group_id)
+            if (
+                issue_version is not None
+                and current_version - issue_version >= min_age
+            ):
+                aging += 1
+        return aging
+
     def _admission_block_reason(self) -> Optional[str]:
         """Why admission is blocked right now, or None when it is not.
 
@@ -474,6 +517,12 @@ class RolloutBuffer:
         in-flight groups too: they enter the buffer on completion, so
         `buffer_full` means the buffer would be full once every in-flight
         group finishes.
+
+        When ``wave_drain_ratio`` or ``max_inflight_age_guard`` is configured,
+        admission pauses once enough groups are already buffered or aging
+        groups are lagging behind the current policy version — only while
+        ``inflight + buffered >= rollout_batch_size`` and all task floors are
+        covered, guaranteeing deadlock-free draining.
         """
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
@@ -482,10 +531,22 @@ class RolloutBuffer:
             and self.active_episodes() + self.group_size > self.max_inflight_episodes
         ):
             return "inflight_limit"
-        if self.inflight_groups() + self._buffered_groups() >= (
-            self.max_buffered_groups
-        ):
+        total_live = self.inflight_groups() + self._buffered_groups()
+        if total_live >= self.max_buffered_groups:
             return "buffer_full"
+        if total_live >= self.rollout_batch_size and self._all_task_floors_covered():
+            if (
+                self.wave_drain_ratio is not None
+                and self._buffered_groups()
+                >= math.ceil(self.wave_drain_ratio * self.rollout_batch_size)
+            ):
+                return "wave_drain"
+            if (
+                self.max_inflight_age_guard is not None
+                and self.aging_inflight_groups(self.max_inflight_age_guard)
+                >= self.max_inflight_age_guard_min_groups
+            ):
+                return "age_guard"
         return None
 
     async def wait_for_admission_slot(self):
@@ -959,6 +1020,13 @@ class RolloutBuffer:
                 if window > 0
                 else 0.0
             ),
+            "admission_wait_wave_drain": (
+                self._step_admission_wait["wave_drain"] / window if window > 0 else 0.0
+            ),
+            "admission_wait_age_guard": (
+                self._step_admission_wait["age_guard"] / window if window > 0 else 0.0
+            ),
+            "aging_inflight_groups": self.aging_inflight_groups(1),
             "repeatedly_dropped_prompts": sum(
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
@@ -984,6 +1052,8 @@ class RolloutBuffer:
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "wave_drain": 0.0,
+            "age_guard": 0.0,
         }
         self._step_batch_issue_versions = 0
         self._step_batch_oldest_issue_version_ratio = 0.0
