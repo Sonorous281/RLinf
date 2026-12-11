@@ -651,3 +651,100 @@ def test_spec_v2_dynamic_batch_and_dp_balance_loss_invariance():
     mb1_r1 = ((gamma_6 * rows_6[4] + gamma_6 * rows_6[5]) / 2.0) * (2.0 * 2.0 / 3.0)
     global_dyn = 0.5 * (0.5 * (mb0_r0 + mb1_r0) + 0.5 * (mb0_r1 + mb1_r1))
     assert abs(global_dyn - expected_6) < 1e-6
+
+
+def test_cluster_sigusr1_handler_survives_dashboardless_list_actors_failure(monkeypatch):
+    """Dashboardless Ray setups raise in list_actors(); SIGUSR1 teardown must still exit."""
+    import logging
+    import pytest
+    import rlinf.scheduler.cluster.cluster as cluster_mod
+
+    cluster = cluster_mod.Cluster.__new__(cluster_mod.Cluster)
+    cluster._distributed_log_collector = None
+    cluster._logger = logging.getLogger("test_sigusr1_guard")
+
+    def _raise_state_api(*args, **kwargs):
+        raise RuntimeError("State API unavailable (dashboard disabled)")
+
+    shutdown_called = []
+    monkeypatch.setattr(cluster_mod, "list_actors", _raise_state_api)
+    monkeypatch.setattr(cluster_mod.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        cluster_mod.ray,
+        "shutdown",
+        lambda **kwargs: shutdown_called.append(kwargs),
+    )
+    monkeypatch.setattr(cluster_mod.time, "sleep", lambda _s: None)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cluster._handle_worker_failure_signal(None, None)
+
+    assert excinfo.value.code == -1
+    assert shutdown_called == [{"_exiting_interpreter": True}]
+
+
+def test_agent_runner_registers_session_servers_before_collocated_offload():
+    """With session servers enabled, init_rollout_workers must not offload before router registration."""
+    from types import SimpleNamespace
+    from rlinf.runners.agent_runner import AgentRunner
+
+    events: list[str] = []
+
+    class _FakeHandle:
+        def __init__(self, tag: str):
+            self._tag = tag
+
+        def wait(self):
+            events.append(self._tag)
+
+    class _FakeRollout:
+        def init_worker(self):
+            return _FakeHandle("rollout_init")
+
+        def offload_engine(self):
+            return _FakeHandle("rollout_offload")
+
+    class _FakeAgentLoop:
+        def init_worker(self, *args, **kwargs):
+            return _FakeHandle("agent_loop_init")
+
+    runner = AgentRunner.__new__(AgentRunner)
+    runner.rollout = _FakeRollout()
+    runner.solid_rollouts = {}
+    runner.tool_workers = []
+    runner.cfg = SimpleNamespace(
+        runner=SimpleNamespace(resume_dir="/tmp/resume"),
+    )
+    runner.use_pre_process_policy = True
+    runner.generate_input_channel = None
+    runner.generate_output_channel = None
+    runner.tool_channel_info_map = {}
+    runner.tool_name_map = {}
+    runner.tool_output_channel = None
+    runner.solid_generate_input_channels = {}
+    runner.agent_loop = _FakeAgentLoop()
+
+    def _start_session_servers():
+        events.append("start_session_servers")
+        return ["http://127.0.0.1:9000"], 60.0, 59.0
+
+    runner._start_session_servers = _start_session_servers
+
+    runner.init_rollout_workers()
+
+    # Session servers handle their own collocated offload after router registration;
+    # AgentRunner must not offload before _start_session_servers or double-offload after.
+    assert events == ["rollout_init", "start_session_servers", "agent_loop_init"]
+
+    # Without session servers, use_pre_process_policy still offloads rollout before agent_loop init.
+    events.clear()
+    runner._start_session_servers = lambda: (
+        events.append("start_session_servers_none") or (None, None, None)
+    )
+    runner.init_rollout_workers()
+    assert events == [
+        "rollout_init",
+        "start_session_servers_none",
+        "rollout_offload",
+        "agent_loop_init",
+    ]

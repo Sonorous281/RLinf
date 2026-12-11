@@ -470,13 +470,17 @@ class Cluster:
         except ValueError:
             raise Cluster.NamespaceConflictError
 
-        def signal_handler(sig, frame):
-            # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
-            sys.stdout.flush()
-            sys.stderr.flush()
-            if self._distributed_log_collector is not None:
-                self._distributed_log_collector.stop()
+        signal.signal(signal.SIGUSR1, self._handle_worker_failure_signal)
 
+    def _handle_worker_failure_signal(self, sig, frame):
+        # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if self._distributed_log_collector is not None:
+            self._distributed_log_collector.stop()
+
+        alive_actors = []
+        try:
             with without_http_proxies():
                 alive_actors = list_actors(
                     filters=[
@@ -484,18 +488,29 @@ class Cluster:
                         ("RAY_NAMESPACE", "=", Cluster.NAMESPACE),
                     ]
                 )
-            for actor_state in alive_actors:
+        except Exception as exc:
+            self._logger.warning(
+                "Unable to query alive Ray actors during shutdown (%s); "
+                "continuing with ray.shutdown().",
+                exc,
+            )
+        for actor_state in alive_actors:
+            try:
                 actor = ray.get_actor(actor_state.name)
                 ray.kill(actor, no_restart=True)
+            except Exception as exc:
+                self._logger.debug(
+                    "Skipping actor %s during shutdown cleanup (%s).",
+                    getattr(actor_state, "name", "<unknown>"),
+                    exc,
+                )
 
-            if ray.is_initialized():
-                # Mimic ray's sleep before shutdown to ensure log messages are flushed
-                time.sleep(0.5)
-                ray.shutdown(_exiting_interpreter=True)
-            print("Exiting main process due to a failure upon worker execution.")
-            exit(-1)
-
-        signal.signal(signal.SIGUSR1, signal_handler)
+        if ray.is_initialized():
+            # Mimic ray's sleep before shutdown to ensure log messages are flushed
+            time.sleep(0.5)
+            ray.shutdown(_exiting_interpreter=True)
+        print("Exiting main process due to a failure upon worker execution.")
+        exit(-1)
 
     def _start_local_ray(self, ray_init_kwargs: dict[str, Any]):
         """Start a local Ray instance, retrying once if the node fails to come up.
