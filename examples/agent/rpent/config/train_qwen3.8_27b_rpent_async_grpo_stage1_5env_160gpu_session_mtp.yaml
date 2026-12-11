@@ -1,0 +1,180 @@
+# Stage 1 (Steps 1-80): Single-Arm 6-DoF Foundation + RoboPaint Stage 1 — 5-Env 160-GPU (128+32) Async RL
+# Optimized pure-infra overlay on top of zhexuan/rpent-harness-v2 Spec v2.0 + Dr.GRPO + 3-Policy TIS/IcePop.
+#
+# Placement:
+#   - 128x H100 (16 rollout/training nodes: 64x TP=2 SGLang / TP=4 CP=2 DP=16 Megatron)
+#   - 32x H100 (4 external SimPool env nodes)
+#
+# Pure-infra stack (ZERO algorithm drift vs train_qwen3.8_27b_rpent_async_base):
+#   - SGLang 0.5.22 + FA4 (override rollout.sglang.attention_backend=fa3 if on Driver 570 / SGLang 0.5.12.post1)
+#   - Unbiased NEXTN MTP speculative decoding (3 steps / topk=1 / 4 draft tokens + SGLANG_ENABLE_SPEC_V2=1)
+#   - Overlap scheduler + fast image processor enabled
+#   - SessionServer (16 servers, 1 per rollout node, half_group routing, single colocate forward gate)
+#   - Pure-CPU Actor prepare_step_batch overlapping with rollout pause/offload
+#   - FLOP-weighted Donor-Recipient DP balancing + dynamic batch packing + response_only_logits + Megatron fusion
+#
+# 5-Env Stage-1 mix (identical min/max group mix to 88-GPU, 1.53x inflight = 196g / 1568 episodes for 32 env GPUs):
+#   - robolab   (single Franka + Robotiq 2F-85, 640x360): min 16 / max 28 | inflight 20g (160s) | buf 48
+#   - libero    (LIBERO-PRO 15 suites, 5920 rows):        min 22 / max 34 | inflight 56g (448s) | buf 64
+#   - maniskill (20 pure single-arm tasks, 1000 rows):    min 22 / max 34 | inflight 48g (384s) | buf 56
+#   - metaworld (ml45-train, 2250 rows):                  min 14 / max 24 | inflight 32g (256s) | buf 40
+#   - robopaint (Stage 1: 200 tasks, 512px):              min 22 / max 34 | inflight 40g (320s) | buf 48
+# Totals: sum(min)=96 (32g elastic), sum(max)=154, sum(inflight)=196 (1568s), sum(buf)=256 <= 256
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - _self_
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage1-5env-160gpu-session-mtp
+  max_steps: 80
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 32768
+  overlap_actor_batch_prep: true
+
+data:
+  sampling_batch_size: 196
+
+env:
+  rpent: ${stage1_5env_160gpu_pools}
+
+stage1_5env_160gpu_pools:
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 128     # min floor: 16 groups x 8 episodes
+    sampling_episodes: 160    # max inflight: 20 groups x 8 episodes
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/stage1_train.jsonl
+    rollout_episodes: 176     # min floor: 22 groups x 8 episodes
+    sampling_episodes: 448    # max inflight: 56 groups x 8 episodes
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/stage1_singlearm_train.jsonl
+    rollout_episodes: 176     # min floor: 22 groups x 8 episodes
+    sampling_episodes: 384    # max inflight: 48 groups x 8 episodes
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 112     # min floor: 14 groups x 8 episodes
+    sampling_episodes: 256    # max inflight: 32 groups x 8 episodes
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage1/train.jsonl
+    rollout_episodes: 176     # min floor: 22 groups x 8 episodes
+    sampling_episodes: 320    # max inflight: 40 groups x 8 episodes
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+
+rollout_buffer:
+  max_inflight_groups: 196
+  max_buffered_groups: 256
+  min_groups_per_task:
+    robolab: 16
+    libero: 22
+    maniskill: 22
+    metaworld: 14
+    robopaint: 22
+  max_groups_per_task:
+    robolab: 28
+    libero: 34
+    maniskill: 34
+    metaworld: 24
+    robopaint: 34
+  max_inflight_per_task:
+    robolab: 20
+    libero: 56
+    maniskill: 48
+    metaworld: 32
+    robopaint: 40
+  max_buffered_per_task:
+    robolab: 48
+    libero: 64
+    maniskill: 56
+    metaworld: 40
+    robopaint: 48
+  difficulty_sampler:
+    enabled: false
+
+tools:
+  rpent:
+    store_images_on_disk: false   # SessionServer streams deduplicated aligned multimodal tensors in memory
+
+rollout:
+  gpu_memory_utilization: 0.82    # Reserve ~5-7 GiB headroom on GPU 0 for collocated Actor + SessionServer CUDA contexts
+  sglang:
+    backend_type: server
+    align_multimodal_inputs: true
+    attention_backend: fa4        # Requires Driver 580+ / CUDA 13 / SGLang 0.5.22 (override to fa3 on Driver 570)
+    mm_attention_backend: fa3
+    disable_overlap_schedule: false
+    disable_fast_image_processor: false
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    mamba_radix_cache_strategy: extra_buffer
+    env:
+      SGLANG_ENABLE_SPEC_V2: "1"
+      SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+  router:
+    type: sglang
+    policy: manual
+    assignment_mode: min_load
+    disable_retries: true
+    disable_health_check: true
+    request_timeout_secs: 3600
+    max_idle_secs: 600
+    max_concurrent_requests: -1
+    log_level: warn
+  env_vars:
+    SGLANG_ENABLE_SPEC_V2: "1"
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+
+session_server:
+  enable: true
+  group_name: SessionServer
+  host: 0.0.0.0
+  port: 8030
+  num_servers: 16                 # 1 SessionServer per rollout node
+  payload_shards: 4
+  routing_granularity: half_group
+  fold_continuous_turns: true
+  verify_assembly: false
+  early_close_trajectories: false
+  notify_trajectory_finished: false
+  generate_timeout_s: 3600.0
+  payload_put_timeout_s: 600.0
+  max_pending_payload_bytes: 2147483648
+  keep_alive_s: 15
+  engine_keep_alive_s: 120
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+
+actor:
+  response_only_logits: true
+  enable_dp_load_balance: true
+  multimodal:
+    prefetch_batches: 0
+  model:
+    override_transformer_config:
+      bias_activation_fusion: true
+      masked_softmax_fusion: true
+      persist_layer_norm: true
+      bias_dropout_fusion: true
+      apply_rope_fusion: false
+    override_ddp_config:
+      overlap_grad_reduce: true
+      overlap_param_gather: true

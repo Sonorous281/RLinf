@@ -101,7 +101,7 @@ class RolloutBuffer:
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
         self.rollout_batch_size = cfg.data.rollout_batch_size
-        self.group_size = int(cfg.algorithm.group_size)
+        self.group_size = int(cfg.algorithm.get("group_size", 1))
         self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
         raw_max_ep = cfg.rollout_buffer.get("max_inflight_episodes", None)
@@ -487,10 +487,10 @@ class RolloutBuffer:
 
     def active_episodes(self) -> int:
         """Unfinished trajectories across all currently in-flight groups."""
-        return sum(task["active_episodes"] for task in self.tasks.values())
+        return sum(task.get("active_episodes", 0) for task in self.tasks.values())
 
     def _task_active_episodes(self, task_name: Optional[str]) -> int:
-        return self._task(task_name)["active_episodes"]
+        return self._task(task_name).get("active_episodes", 0)
 
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
@@ -1134,7 +1134,7 @@ class RolloutBuffer:
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
-        if self.max_inflight_episodes is not None:
+        if getattr(self, "max_inflight_episodes", None) is not None:
             metrics["max_inflight_episodes"] = self.max_inflight_episodes
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count

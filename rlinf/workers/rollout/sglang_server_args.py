@@ -61,7 +61,6 @@ _FIRST_CLASS_OWNERS: dict[str, str] = {
     "mem_fraction_static": "rollout.gpu_memory_utilization",
     "max_running_requests": "rollout.max_running_requests",
     "disable_cuda_graph": "rollout.enforce_eager",
-    "enable_memory_saver": "rollout.enforce_eager",
     "cuda_graph_max_bs": "rollout.cuda_graph_max_bs",
     "cuda_graph_max_bs_decode": "rollout.cuda_graph_max_bs",
     "enable_torch_compile": "rollout.sglang.use_torch_compile",
@@ -380,18 +379,20 @@ def build_server_args(
         key: value for key, value in plain_cfg.items() if key not in _RLINF_CONTROL_KEYS
     }
     # SGLang 0.5.22 renamed mamba_scheduler_strategy -> mamba_radix_cache_strategy.
-    if (
-        valid_fields
-        and "mamba_scheduler_strategy" in passthrough_items
-        and "mamba_scheduler_strategy" not in valid_fields
-        and "mamba_radix_cache_strategy" in valid_fields
+    # Support both directions so configs work seamlessly on both 0.5.12.post1 and 0.5.22.
+    for old_key, new_key in (
+        ("mamba_scheduler_strategy", "mamba_radix_cache_strategy"),
+        ("mamba_radix_cache_strategy", "mamba_scheduler_strategy"),
     ):
-        migrated = passthrough_items.pop("mamba_scheduler_strategy")
         if (
-            migrated is not None
-            and passthrough_items.get("mamba_radix_cache_strategy") is None
+            valid_fields
+            and old_key in passthrough_items
+            and old_key not in valid_fields
+            and new_key in valid_fields
         ):
-            passthrough_items["mamba_radix_cache_strategy"] = migrated
+            migrated = passthrough_items.pop(old_key)
+            if migrated is not None and passthrough_items.get(new_key) is None:
+                passthrough_items[new_key] = migrated
     if valid_fields:
         unknown_keys = sorted(
             key for key in passthrough_items if key not in valid_fields
