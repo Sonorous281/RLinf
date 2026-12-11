@@ -6,7 +6,7 @@
 #   - 32x H100 (4 external SimPool env nodes)
 #
 # Pure-infra stack (ZERO algorithm drift vs train_qwen3.8_27b_rpent_async_base):
-#   - SGLang 0.5.22 + FA4 (override rollout.sglang.attention_backend=fa3 if on Driver 570 / SGLang 0.5.12.post1)
+#   - SGLang 0.5.22 + FA3 + max_mamba_cache_size=384 + cuDNN FusedAttention (CP=2)
 #   - Unbiased NEXTN MTP speculative decoding (3 steps / topk=1 / 4 draft tokens + SGLANG_ENABLE_SPEC_V2=1)
 #   - Overlap scheduler + fast image processor enabled
 #   - SessionServer (16 servers, 1 per rollout node, half_group routing, single colocate forward gate)
@@ -114,18 +114,23 @@ rollout:
   sglang:
     backend_type: server
     align_multimodal_inputs: true
-    attention_backend: fa4        # Requires Driver 580+ / CUDA 13 / SGLang 0.5.22 (override to fa3 on Driver 570)
+    attention_backend: fa3        # Verified on H100 SM90 + SGLang 0.5.22 + NEXTN MTP (behav_approx_kl < 0.001)
     mm_attention_backend: fa3
     disable_overlap_schedule: false
     disable_fast_image_processor: false
+    enable_dynamic_batch_tokenizer: false
     speculative_algorithm: NEXTN
     speculative_num_steps: 3
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4
     mamba_radix_cache_strategy: extra_buffer
+    max_mamba_cache_size: 384     # Unlocks full max_running_requests=64 + bs=64 CUDA graph + 128 prefix slots (vs 295 cap->59)
+    decode_log_interval: 200      # Live MTP accept len & Mamba usage telemetry during long RL runs
     env:
       SGLANG_ENABLE_SPEC_V2: "1"
       SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
+      SGLANG_MM_BUFFER_SIZE_MB: "0"
   router:
     type: sglang
     policy: manual
@@ -133,12 +138,14 @@ rollout:
     disable_retries: true
     disable_health_check: true
     request_timeout_secs: 3600
-    max_idle_secs: 600
+    max_idle_secs: 3600           # Aligned with request_timeout_secs to survive train + checkpoint (>600s) pauses
     max_concurrent_requests: -1
     log_level: warn
   env_vars:
     SGLANG_ENABLE_SPEC_V2: "1"
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+    SGLANG_MM_PRECOMPUTE_HASH: "1"
+    SGLANG_MM_BUFFER_SIZE_MB: "0"
 
 session_server:
   enable: true
@@ -169,11 +176,16 @@ actor:
   multimodal:
     prefetch_batches: 0
   model:
+    attention_backend: fused      # cuDNN 9.24 Hopper FusedAttention (supports head_dim=256 + CP=2 + thd; TE disables FA4 under CP)
     bias_activation_fusion: true
     masked_softmax_fusion: true
     persist_layer_norm: true
-    bias_dropout_fusion: true
+    bias_dropout_fusion: false
     apply_rope_fusion: false
+    gradient_accumulation_fusion: false
   optim:
     overlap_grad_reduce: true
     overlap_param_gather: true
+    optimizer_enable_pin: true
+  megatron:
+    ddp_pad_buckets_for_high_nccl_busbw: true
