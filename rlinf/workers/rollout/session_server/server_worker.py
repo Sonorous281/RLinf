@@ -27,7 +27,9 @@ cover every trajectory is finalized: its payload is completed, then its
 """
 
 import asyncio
+import contextvars
 import copy
+import math
 import os
 import time
 import uuid
@@ -38,19 +40,24 @@ import aiohttp
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupMetadata,
     PayloadRef,
+    TrajectoryFinished,
 )
 from rlinf.scheduler import Channel, Worker
-from rlinf.utils.http_client import InferenceHTTPClient
+from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
+)
+from rlinf.workers.rollout.session_server.multimodal import (
+    MultimodalSessionContext,
+    attach_multimodal_forward_params,
 )
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
@@ -101,12 +108,15 @@ class _SessionState:
     last_output: Optional[list[int]] = None
     extra_fields_train: dict = field(default_factory=dict)
     not_training_turns: set = field(default_factory=set)
+    masked_turns: set = field(default_factory=set)
+    rewritten_turns: set = field(default_factory=set)
     # "chat" once this session is driven through the chat entry; None for
     # sessions only the generate entry has served. The turn classification
     # differs between the two entries.
     entry: Optional[str] = None
     # The chat entry's server-side conversation.
     chat: Optional[ChatConversation] = None
+    image_history: Optional[dict] = None
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
@@ -157,6 +167,21 @@ class _GroupState:
     reported: bool = False
     write_failed: bool = False
     pending_settles: list[asyncio.Task] = field(default_factory=list)
+    sent_image_digests: set[str] = field(default_factory=set)
+
+
+class _ForwardGateAborted(Exception):
+    """Raised internally when a request waiting on the forward gate must abort."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+_ACTIVE_FORWARD_GATE_CTX: contextvars.ContextVar[Optional[dict[str, Any]]] = (
+    contextvars.ContextVar("_ACTIVE_FORWARD_GATE_CTX", default=None)
+)
 
 
 class SessionServerWorker(Worker):
@@ -203,6 +228,12 @@ class SessionServerWorker(Worker):
         # result, the generate responses carry logprobs, and the finalize
         # part carries both sides' sampling params.
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
+        self._routing_granularity = str(
+            session_server_cfg.get("routing_granularity", "group")
+        )
+        self._notify_trajectory_finished = bool(
+            session_server_cfg.get("notify_trajectory_finished", False)
+        )
 
         self._groups: dict[int, _GroupState] = {}
         self._sessions: dict[str, _SessionState] = {}
@@ -232,10 +263,23 @@ class SessionServerWorker(Worker):
         self._reported_sessions: dict[str, int] = {}
         self._fatal_error: Optional[RuntimeError] = None
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
+        self._minimum_output_tokens = int(
+            session_server_cfg.get("minimum_output_tokens", 0)
+        )
+        self._max_seq_length = int(
+            OmegaConf.select(cfg, "runner.seq_length", default=0) or 0
+        )
+        self._multimodal_ctx: Optional[MultimodalSessionContext] = None
         # The chat route's format converter, built by _setup_chat when the
         # config names an agentic tokenizer family; None serves the
         # generate entry only.
         self._chat_entry: Optional[ChatCompletions] = None
+        # Colocate forwarding gate: closed during SGLang pause/offload/training
+        # so new multimodal /generate bursts cannot pile into SGLang's
+        # TokenizerManager while it releases GPU memory, and re-opened only
+        # after set_loaded_versions updates the post-sync policy version.
+        self._forward_gate: asyncio.Event = asyncio.Event()
+        self._forward_gate.set()
         self._metrics = {
             "session_server/chat_tool_call_parse_failed": 0,
             "session_server/chat_tool_call_responses": 0,
@@ -245,7 +289,11 @@ class SessionServerWorker(Worker):
             "session_server/prefix_rewritten": 0,
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
+            "session_server/prompt_tokens_total": 0,
+            "session_server/cached_tokens_total": 0,
+            "session_server/output_tokens_total": 0,
             "session_server/payload_write_failed": 0,
+            "session_server/gated_wait_count": 0,
         }
         self._setup_http_routes()
 
@@ -274,6 +322,10 @@ class SessionServerWorker(Worker):
         async def handle_close(sid: str, raw_request: Request):
             body = await raw_request.json()
             return await self._close_session(sid, body)
+
+        @app.post("/sessions/{sid}/abandon_turns")
+        async def handle_abandon_turns(sid: str):
+            return await self._abandon_turns(sid)
 
         @app.post("/sessions/{sid}/reward")
         async def handle_reward(sid: str, raw_request: Request):
@@ -346,6 +398,27 @@ class SessionServerWorker(Worker):
             f"Session server {self._server_index} chat entry ready (family {family})"
         )
 
+    def _setup_multimodal(self) -> None:
+        """Configure aligned multimodal preprocessing when enabled on SGLang rollout."""
+        from rlinf.config import rollout_aligns_multimodal_inputs
+
+        if not rollout_aligns_multimodal_inputs(self._cfg):
+            self._multimodal_ctx = None
+            return
+        model_cfg = self._cfg.rollout.model
+        precision = OmegaConf.select(self._cfg, "actor.model.precision", default=None)
+        if precision is None:
+            precision = model_cfg.get("precision", None)
+        self._multimodal_ctx = MultimodalSessionContext(
+            model_path=str(model_cfg.model_path),
+            trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
+            precision=precision,
+        )
+        self.log_info(
+            f"Session server {self._server_index} multimodal alignment ready "
+            f"(image_pad_id={self._multimodal_ctx.image_pad_id})"
+        )
+
     async def serve(
         self,
         router_url: str,
@@ -376,6 +449,7 @@ class SessionServerWorker(Worker):
             # Load the chat entry's tokenizer now, so a bad model path or chat
             # template fails at startup instead of on the first chat request.
             self._setup_chat()
+            self._setup_multimodal()
             self._router_client = InferenceHTTPClient(router_url, keepalive_timeout=4.0)
             self._agent_output_channel = agent_output_channel
             self._payload_writer = PayloadWriter(
@@ -422,18 +496,39 @@ class SessionServerWorker(Worker):
                 f"{self._host}:{self._port} (see the uvicorn error above)"
             ) from exc
 
-    async def stop(self) -> None:
-        """Stop the HTTP server and the background put settlements."""
+    async def stop(self, *, shutdown_timeout_s: float = 5.0) -> None:
+        """Stop the HTTP server and the background put settlements.
+
+        Closes the upstream router HTTP client before awaiting uvicorn so any
+        in-flight ``/generate`` request parked on a paused collocated engine
+        aborts immediately instead of blocking shutdown for the full generate
+        timeout. If active handlers still do not drain within
+        ``shutdown_timeout_s``, escalates to ``force_exit`` so shutdown stays
+        bounded.
+        """
+        self._stopping = True
+        if self._router_client is not None:
+            await self._router_client.aclose()
+            self._router_client = None
+        gate = getattr(self, "_forward_gate", None)
+        if gate is not None:
+            gate.set()
         if self._http_server_task is not None:
+            task = self._http_server_task
             self._http_server.should_exit = True
-            await self._http_server_task
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=shutdown_timeout_s)
+            except asyncio.TimeoutError:
+                self.log_warning(
+                    f"Session server {self._server_index} still had active HTTP "
+                    f"handlers after {shutdown_timeout_s:.1f}s; forcing exit."
+                )
+                self._http_server.force_exit = True
+                await task
             self._http_server_task = None
             self._serve_ended = True
         if self._payload_writer is not None:
             await self._payload_writer.aclose()
-        if self._router_client is not None:
-            await self._router_client.aclose()
-            self._router_client = None
 
     async def wait_until_serving(self) -> None:
         """Wait until the HTTP server accepts connections.
@@ -468,6 +563,50 @@ class SessionServerWorker(Worker):
         ``version_start`` lower bound of every later generate.
         """
         self._loaded_versions = list(versions.values())
+
+    async def pause_forwarding(self) -> None:
+        """Suspend forwarding new /generate calls to the router during pause/offload."""
+        self._forward_gate.clear()
+
+    async def resume_forwarding(self) -> None:
+        """Re-open forwarding after weight sync and version update complete."""
+        self._forward_gate.set()
+
+    async def _wait_for_forward_gate(
+        self, group_id: Optional[int] = None
+    ) -> float:
+        """Wait while forwarding is paused, returning elapsed wait seconds."""
+        waited_s = 0.0
+        gate = getattr(self, "_forward_gate", None)
+        while gate is not None and not gate.is_set():
+            if "session_server/gated_wait_count" in self._metrics:
+                self._metrics["session_server/gated_wait_count"] += 1
+            t0 = asyncio.get_running_loop().time()
+            await gate.wait()
+            waited_s += max(0.0, asyncio.get_running_loop().time() - t0)
+            if getattr(self, "_stopping", False):
+                raise _ForwardGateAborted(503, "session server is shutting down")
+            if group_id is not None:
+                group = self._groups.get(group_id)
+                if group is None or group.discard_reason is not None:
+                    raise _ForwardGateAborted(410, f"group {group_id} was discarded")
+        if getattr(self, "_stopping", False):
+            raise _ForwardGateAborted(503, "session server is shutting down")
+        if group_id is not None:
+            group = self._groups.get(group_id)
+            if group is None or group.discard_reason is not None:
+                raise _ForwardGateAborted(410, f"group {group_id} was discarded")
+        return waited_s
+
+    async def _before_router_post(self) -> None:
+        """Enforce the forward gate and stamp ``version_start`` right before dispatch."""
+        ctx = _ACTIVE_FORWARD_GATE_CTX.get()
+        group_id = ctx["group_id"] if ctx is not None else None
+        waited_s = await self._wait_for_forward_gate(group_id)
+        if ctx is not None:
+            ctx["gate_wait_s"] += waited_s
+            if self._loaded_versions:
+                ctx["version_start"] = min(self._loaded_versions)
 
     async def get_metrics(self) -> dict:
         """Drain the per-step counters under the ``session_server/`` prefix.
@@ -566,7 +705,9 @@ class SessionServerWorker(Worker):
             )
 
         session = _SessionState(
-            session_id=None, group_id=group_id, traj_index=traj_index
+            session_id=None,
+            group_id=group_id,
+            traj_index=traj_index,
         )
         session_id = uuid.uuid4().hex[:12]
         session.session_id = session_id
@@ -679,8 +820,14 @@ class SessionServerWorker(Worker):
                 "output_ids": list(result["output_ids"]),
                 "finish_reason": dict(result["finish_reason"]),
                 "weight_version": result["weight_version"],
+                "version_start": result["version_start"],
+                "version_end": result["version_end"],
                 "cached_tokens": result["cached_tokens"],
             }
+            if result.get("weight_versions") is not None:
+                content["weight_versions"] = result["weight_versions"]
+            if result.get("gate_wait_s", 0.0) > 0:
+                content["gate_wait_s"] = result["gate_wait_s"]
             if self._verify_assembly:
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
@@ -696,6 +843,7 @@ class SessionServerWorker(Worker):
         sampling_overrides: Any,
         prev_kept_len: Optional[int],
         body_fields: Optional[dict] = None,
+        image_info: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
         """Run one generation turn for ``session``; both entries share it.
 
@@ -733,26 +881,80 @@ class SessionServerWorker(Worker):
             )
 
         group = self._groups[session.group_id]
-        version_start = min(self._loaded_versions)
-        turn = new_turn_record(
-            input_ids, session.last_input, session.last_output, prev_kept_len
-        )
 
         forwarded = dict(body_fields or {})
         forwarded["input_ids"] = input_ids
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
         forwarded["return_logprob"] = self._return_logprob
 
-        try:
-            result = await self._forward_generate(
-                forwarded, routing_key_for(session.group_id), group.task_name
+        if self._max_seq_length and self._minimum_output_tokens > 0:
+            remaining = self._max_seq_length - len(input_ids)
+            if remaining < self._minimum_output_tokens:
+                return None, (
+                    400,
+                    f"the prompt has {len(input_ids)} tokens and the training "
+                    f"sequence length is {self._max_seq_length}, leaving {remaining} "
+                    f"tokens < minimum_output_tokens={self._minimum_output_tokens}",
+                )
+            requested = forwarded["sampling_params"].get("max_new_tokens")
+            forwarded["sampling_params"]["max_new_tokens"] = (
+                remaining if requested is None else min(int(requested), remaining)
             )
+
+        if image_info is not None:
+            attach_multimodal_forward_params(
+                forwarded, image_info["spans"], image_info["raw_images"]
+            )
+        elif "image_data" in forwarded or "image_spans" in forwarded:
+            if self._multimodal_ctx is None:
+                return None, (
+                    400,
+                    "multimodal /generate inputs require "
+                    "rollout.sglang.align_multimodal_inputs=True",
+                )
+            if self._verify_assembly:
+                return None, (
+                    400,
+                    "verify_assembly=True does not support multimodal requests",
+                )
+            try:
+                image_info = await asyncio.to_thread(
+                    self._multimodal_ctx.prepare_generate_turn, forwarded
+                )
+            except ValueError as exc:
+                return None, (400, str(exc))
+
+        gate_ctx: dict[str, Any] = {
+            "group_id": session.group_id,
+            "gate_wait_s": 0.0,
+            "version_start": None,
+        }
+        ctx_token = _ACTIVE_FORWARD_GATE_CTX.set(gate_ctx)
+        try:
+            await self._before_router_post()
+            group = self._groups[session.group_id]
+            result = await self._forward_generate(
+                forwarded,
+                routing_key_for(
+                    session.group_id,
+                    session.traj_index,
+                    group.group_size,
+                    self._routing_granularity,
+                ),
+                group.task_name,
+            )
+        except _ForwardGateAborted as exc:
+            return None, (exc.status, exc.detail)
         except Exception as exc:
             self.log_error(
                 f"Session server generate forward failed (group "
                 f"{session.group_id}, traj {session.traj_index}): {exc!r}"
             )
             return None, (500, f"forwarding to the router failed: {exc!r}")
+        finally:
+            _ACTIVE_FORWARD_GATE_CTX.reset(ctx_token)
+        version_start = gate_ctx["version_start"]
+        gate_wait_s = gate_ctx["gate_wait_s"]
 
         meta_info = result.get("meta_info") or {}
         output_ids = result.get("output_ids")
@@ -785,6 +987,22 @@ class SessionServerWorker(Worker):
                 f"the engine reported a non-integer weight_version {weight_version!r}",
             )
 
+        record_token_versions = bool(
+            self._cfg.rollout.get("record_token_weight_versions", False)
+        )
+        token_versions = None
+        if record_token_versions:
+            versions = meta_info.get("rollout_weight_versions") or []
+            if len(versions) != len(output_ids) or any(
+                type(version) is not int or not 0 <= version <= weight_version
+                for version in versions
+            ):
+                return None, (
+                    500,
+                    "the engine must return one installed policy version per sampled token",
+                )
+            token_versions = list(versions)
+
         # The group may have been discarded while this request was in
         # flight; a late response writes neither payload nor state.
         group = self._groups.get(session.group_id)
@@ -796,11 +1014,37 @@ class SessionServerWorker(Worker):
             return None, (410, f"group {session.group_id} was discarded")
 
         logprobs = None
+        strict_logprobs = image_info is not None or record_token_versions
         if self._return_logprob:
             token_logprobs = meta_info.get("output_token_logprobs") or []
+            if (strict_logprobs and len(token_logprobs) != len(output_ids)) or not all(
+                math.isfinite(float(item[0])) for item in token_logprobs
+            ):
+                return None, (
+                    500,
+                    "the engine must return one finite logprob per sampled token",
+                )
             logprobs = [float(item[0]) for item in token_logprobs]
 
+        part_image_input = None
+        if image_info is not None:
+            new_images = {
+                digest: tensors
+                for digest, tensors in image_info["tensors"].items()
+                if digest not in group.sent_image_digests
+            }
+            part_image_input = {
+                "digests": list(image_info["digests"]),
+                "image_spans": [list(span) for span in image_info["spans"]],
+                "new_images": new_images,
+            }
+            group.sent_image_digests.update(new_images)
+
+        turn = new_turn_record(
+            input_ids, session.last_input, session.last_output, prev_kept_len
+        )
         turn.output_len = len(output_ids)
+        turn.stopped_normally = finish_reason.get("type") == "stop"
         part = PayloadPart(
             group_id=session.group_id,
             traj_index=session.traj_index,
@@ -812,6 +1056,8 @@ class SessionServerWorker(Worker):
             weight_version=weight_version,
             finish_reason=dict(finish_reason),
             prev_kept_len=prev_kept_len,
+            image_input=part_image_input,
+            token_weight_versions=token_versions,
         )
         await self._emit_part(session, part)
         if group.discard_reason is not None:
@@ -828,6 +1074,7 @@ class SessionServerWorker(Worker):
             self._metrics["session_server/prefix_rewritten"] += 1
         session.last_input = list(input_ids)
         session.last_output = list(output_ids)
+        session.image_history = image_info
         if self._verify_assembly:
             turn.merged_sampling_params = forwarded["sampling_params"]
         group.num_gen_tokens += len(output_ids)
@@ -841,7 +1088,11 @@ class SessionServerWorker(Worker):
                 "output_ids": list(output_ids),
                 "finish_reason": dict(finish_reason),
                 "weight_version": weight_version,
+                "version_start": version_start,
+                "version_end": weight_version,
+                "weight_versions": token_versions,
                 "cached_tokens": meta_info.get("cached_tokens", 0),
+                "gate_wait_s": gate_wait_s,
                 "logprobs": logprobs if self._verify_assembly else None,
             },
             None,
@@ -855,17 +1106,37 @@ class SessionServerWorker(Worker):
             params.update(overrides)
         return params
 
+    @staticmethod
+    def _is_transient_upstream_send_error(exc: Exception) -> bool:
+        """Return whether ``exc`` failed before reaching the upstream engine.
+
+        Covers direct router connect errors and ``sglang_router`` HTTP 500
+        ``call_upstream_request_error`` responses caused by reusing a stale
+        pooled keep-alive socket that the upstream uvicorn server already
+        closed. In both cases no generation started, so retrying draws no
+        duplicate sample.
+        """
+        if isinstance(exc, aiohttp.ClientConnectorError):
+            return True
+        if isinstance(exc, HTTPStatusError) and exc.status == 500:
+            detail = exc.body or str(exc)
+            return (
+                "call_upstream_request_error" in detail
+                and "error sending request for url" in detail
+            )
+        return False
+
     async def _forward_generate(
         self, body: dict, routing_key: int, task_name: str
     ) -> dict:
-        """POST to the router's /generate; connect failures are retried.
+        """POST to the router's /generate; transient send failures are retried.
 
-        Only ``ClientConnectorError`` is retried: the connection was never
-        established, so the request was never sent and resending draws no new
-        sample. Timeouts and every other error raise without a retry — a
-        read timeout means the request may already have been sampled, so
-        resending would re-roll the turn, and the failure goes back to the
-        agent instead.
+        Only pre-dispatch transport failures (router connect failures and
+        ``sglang_router`` ``call_upstream_request_error`` send errors on stale
+        keep-alive sockets) are retried. Timeouts and every other error raise
+        without a retry — a read timeout means the request may already have
+        been sampled, so resending would re-roll the turn, and the failure goes
+        back to the agent instead.
         """
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
@@ -874,14 +1145,18 @@ class SessionServerWorker(Worker):
         max_retries = 3
         for attempt in range(max_retries):
             try:
+                await self._before_router_post()
                 return await self._post_generate(body, headers, timeout_s)
-            except aiohttp.ClientConnectorError as exc:
+            except (aiohttp.ClientConnectorError, HTTPStatusError) as exc:
+                if not self._is_transient_upstream_send_error(exc):
+                    raise
                 self.log_warning(
-                    f"Router connection error on generate attempt "
+                    f"Transient router send error on generate attempt "
                     f"{attempt + 1}/{max_retries + 1} "
                     f"({type(exc).__name__}: {exc}), retrying"
                 )
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.2 * (attempt + 1))
+        await self._before_router_post()
         return await self._post_generate(body, headers, timeout_s)
 
     async def _post_generate(
@@ -895,6 +1170,17 @@ class SessionServerWorker(Worker):
         elapsed = asyncio.get_running_loop().time() - started
         self._metrics["session_server/forward_count"] += 1
         self._metrics["session_server/forward_time_total_s"] += elapsed
+        prompt_ids = body.get("input_ids")
+        if isinstance(prompt_ids, list):
+            self._metrics["session_server/prompt_tokens_total"] += len(prompt_ids)
+        if isinstance(result, dict):
+            out_ids = result.get("output_ids")
+            if isinstance(out_ids, list):
+                self._metrics["session_server/output_tokens_total"] += len(out_ids)
+            meta = result.get("meta_info") or {}
+            cached = meta.get("cached_tokens")
+            if isinstance(cached, (int, float)) and cached > 0:
+                self._metrics["session_server/cached_tokens_total"] += int(cached)
         return result
 
     # ------------------------------------------------------------------
@@ -943,19 +1229,49 @@ class SessionServerWorker(Worker):
                 session.entry = "chat"
             messages = body["messages"]
             tools = body.get("tools")
-            rendered = self._chat_entry.render(
-                session.chat,
-                (session.last_input or []) + (session.last_output or []),
-                messages,
-                tools,
-            )
+            try:
+                if self._multimodal_ctx is not None:
+                    rendered, image_info = self._multimodal_ctx.render_chat(
+                        self._chat_entry,
+                        session.chat,
+                        (session.last_input or []) + (session.last_output or []),
+                        messages,
+                        tools,
+                        session.image_history,
+                    )
+                else:
+                    if any(
+                        isinstance(part, dict) and part.get("type") == "image_url"
+                        for msg in messages
+                        for part in (
+                            msg.get("content")
+                            if isinstance(msg.get("content"), list)
+                            else ()
+                        )
+                    ):
+                        return self._openai_error(
+                            400,
+                            "image_url chat inputs require "
+                            "rollout.sglang.align_multimodal_inputs=True",
+                            "multimodal_not_enabled",
+                        )
+                    rendered = self._chat_entry.render(
+                        session.chat,
+                        (session.last_input or []) + (session.last_output or []),
+                        messages,
+                        tools,
+                    )
+                    image_info = None
+            except ValueError as exc:
+                return self._openai_error(400, str(exc), "invalid_request")
             # A turn's prompt and answer together have to fit in the length
             # the actor trains on. A chat client cannot know that limit, so
             # the entry holds it: the answer gets whatever room the prompt
             # leaves, and a prompt that does not fit is refused before
             # anything is recorded.
             max_len = self._session_max_len(session)
-            if len(rendered.input_ids) >= max_len:
+            required_room = max(1, self._minimum_output_tokens)
+            if len(rendered.input_ids) > max_len - required_room:
                 return self._openai_error(
                     400,
                     f"the prompt has {len(rendered.input_ids)} tokens and the "
@@ -978,15 +1294,18 @@ class SessionServerWorker(Worker):
                 last_input=session.last_input,
                 last_output=session.last_output,
                 tools=session.chat.tools if session.chat is not None else tools,
+                image_history=session.image_history,
             )
             result, error = await self._generate_core(
                 session,
                 list(rendered.input_ids),
                 overrides,
                 None,
+                image_info=image_info,
             )
             if error is not None:
                 return self._openai_error(*error, "generation_failed")
+            prompt_ids = session.last_input
             text = result.get("text")
             if text is None:
                 # The engines were started without a tokenizer
@@ -998,7 +1317,7 @@ class SessionServerWorker(Worker):
                 )
             parsed = self._chat_entry.parse(
                 text,
-                rendered.input_ids,
+                prompt_ids,
                 tools,
                 body.get("tool_choice") or "auto",
             )
@@ -1013,9 +1332,7 @@ class SessionServerWorker(Worker):
                 tools=tools,
                 checkpoint=checkpoint,
             )
-            response = self._chat_entry.response_body(
-                body, parsed, result, rendered.input_ids
-            )
+            response = self._chat_entry.response_body(body, parsed, result, prompt_ids)
             if body.get("stream"):
                 return Response(
                     content=self._chat_entry.stream_body(response),
@@ -1059,6 +1376,7 @@ class SessionServerWorker(Worker):
             tools=checkpoint.tools,
             checkpoint=None,
         )
+        session.image_history = checkpoint.image_history
         session.last_input = (
             None if checkpoint.last_input is None else list(checkpoint.last_input)
         )
@@ -1111,6 +1429,35 @@ class SessionServerWorker(Worker):
     # ------------------------------------------------------------------
     # Lifecycle routes
     # ------------------------------------------------------------------
+    async def _abandon_turns(self, sid: str) -> JSONResponse:
+        if sid in self._reported_sessions:
+            return JSONResponse(content={"abandoned": 0})
+        session, error = self._session(sid)
+        if error is not None:
+            return self._error(*error)
+        if session.inflight:
+            return self._error(409, _SESSION_BUSY)
+        group, error = self._live_group(session)
+        if group is None:
+            status, message = error
+            if status < 400:
+                return JSONResponse(content={"abandoned": 0})
+            return self._error(status, message)
+        if group.finalized or session.traj_index in group.closed:
+            return self._error(
+                410,
+                f"trajectory {session.traj_index} of group {session.group_id} is already closed",
+            )
+        newly_abandoned = [
+            i for i in range(len(session.turns)) if i not in session.not_training_turns
+        ]
+        session.not_training_turns.update(newly_abandoned)
+        session.last_input = None
+        session.last_output = None
+        session.image_history = None
+        session.chat = None
+        return JSONResponse(content={"abandoned": len(newly_abandoned)})
+
     async def _close_session(self, sid: str, body: dict) -> JSONResponse:
         if sid in self._reported_sessions:
             # A close resent after its response was lost: the group it
@@ -1159,6 +1506,18 @@ class SessionServerWorker(Worker):
                 f"trajectory {session.traj_index} of group {session.group_id} "
                 f"has no trained turn; abort the group instead of closing it",
             )
+        loss_scales = (
+            OmegaConf.select(self._cfg, "algorithm.loss_scales", default=None) or ()
+        )
+        if (
+            session.entry == "chat"
+            and "agent_level" in loss_scales
+            and "idx_to_sub_traj" not in extra_fields_train
+        ):
+            extra_fields_train = {
+                **extra_fields_train,
+                "idx_to_sub_traj": [0] * trained_turn_count,
+            }
         for name, values in extra_fields_train.items():
             if (
                 not isinstance(values, list)
@@ -1182,6 +1541,19 @@ class SessionServerWorker(Worker):
                 return self._error(
                     400, f"is_end[{turn_index}] must be a bool, got {value!r}"
                 )
+        raw_masked = body.get("masked_turns") or []
+        if not isinstance(raw_masked, list) or any(
+            isinstance(item, bool) or not isinstance(item, int) for item in raw_masked
+        ):
+            return self._error(400, "masked_turns must be a list of int turn indexes")
+        raw_rewritten = body.get("rewritten_turns") or []
+        if not isinstance(raw_rewritten, list) or any(
+            isinstance(item, bool) or not isinstance(item, int)
+            for item in raw_rewritten
+        ):
+            return self._error(
+                400, "rewritten_turns must be a list of int turn indexes"
+            )
         replay_dirs_raw = body.get("replay_dirs")
         if replay_dirs_raw is not None:
             if not isinstance(replay_dirs_raw, list) or any(
@@ -1210,6 +1582,7 @@ class SessionServerWorker(Worker):
                 session.entry,
                 session.traj_index,
                 session.group_id,
+                rewritten_turns=set(raw_rewritten),
             )
         except UnderreportedTruncation as exc:
             self._metrics["session_server/prefix_underreported"] += 1
@@ -1226,14 +1599,26 @@ class SessionServerWorker(Worker):
             turn.kept_len = kept[turn_index]
             turn.continues_prev = continues[turn_index]
             # JSON keys arrive as strings, so look up both forms, as kept_len
-            # does; a turn the agent declares nothing about did not end.
-            turn.is_end = is_end.get(turn_index, is_end.get(str(turn_index), False))
+            # does; chat sessions default to normal-stop unless explicitly overridden.
+            default_is_end = turn.stopped_normally if session.entry == "chat" else False
+            turn.is_end = is_end.get(
+                turn_index, is_end.get(str(turn_index), default_is_end)
+            )
         session.extra_fields_train = extra_fields_train
+        session.masked_turns.update(raw_masked)
+        session.rewritten_turns.update(raw_rewritten)
         if replay_dirs_raw:
             session.replay_dirs.update(replay_dirs_raw)
 
         group.closed.add(session.traj_index)
-        await self._maybe_finalize(group)
+        completed = await self._maybe_finalize(group)
+        if (
+            getattr(self, "_notify_trajectory_finished", False)
+            and not completed
+            and not group.finalized
+            and group.discard_reason is None
+        ):
+            await self._report_trajectory_finished(group.group_id, session.traj_index)
         return JSONResponse(content={})
 
     async def _reward(self, sid: str, body: dict) -> JSONResponse:
@@ -1357,6 +1742,7 @@ class SessionServerWorker(Worker):
                     for turn_index, turn in enumerate(session.turns)
                 },
                 "not_training": dict.fromkeys(session.not_training_turns, True),
+                "masked_turns": dict.fromkeys(session.masked_turns, True),
                 "extra_fields_train": dict(session.extra_fields_train),
             }
             for traj_index, session in group.sessions.items()
@@ -1460,11 +1846,14 @@ class SessionServerWorker(Worker):
             voided_replay_dirs.update(session.replay_dirs)
             session.replay_dirs.clear()
             session.turns.clear()
+            session.image_history = None
             session.last_input = None
             session.last_output = None
             session.chat = None
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
+            session.masked_turns.clear()
+            session.rewritten_turns.clear()
         if group.verify_result is not None:
             from rlinf.utils.image_replay import collect_result_replay_dirs
 
@@ -1472,6 +1861,7 @@ class SessionServerWorker(Worker):
                 str(p) for p in collect_result_replay_dirs(group.verify_result)
             )
         group.verify_result = None
+        group.sent_image_digests.clear()
         if voided_replay_dirs:
             from rlinf.utils.image_replay import cleanup_replay_dirs
 
@@ -1505,6 +1895,26 @@ class SessionServerWorker(Worker):
             # The admission slot this record would have released leaks, and
             # so will every later group's: the agent_output_channel is dead.
             self._fail_serving(f"DiscardedGroup put for group {group_id}", exc)
+
+    async def _report_trajectory_finished(
+        self, group_id: int, traj_index: int
+    ) -> None:
+        """Report one finished trajectory so the buffer can release its episode slot."""
+        if self._agent_output_channel is None:
+            return
+        try:
+            work = self._agent_output_channel.put(
+                TrajectoryFinished(group_id=group_id, traj_index=traj_index),
+                async_op=True,
+            )
+            await asyncio.wait_for(
+                work.async_wait(), timeout=self._payload_put_timeout_s
+            )
+        except BaseException as exc:
+            self._fail_serving(
+                f"TrajectoryFinished put for group {group_id} traj {traj_index}",
+                exc,
+            )
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the HTTP server.

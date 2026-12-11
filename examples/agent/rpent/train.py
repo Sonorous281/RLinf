@@ -40,6 +40,8 @@ from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWork
 
 
 def _env_vars(section) -> dict[str, str] | None:
+    if not section:
+        return None
     raw = section.get("env_vars")
     if not raw:
         return None
@@ -96,12 +98,56 @@ def main(cfg) -> None:
     )
 
     if async_mode:
+        buffer_env = _env_vars(cfg.agentloop)
+        session_server_env = (
+            {
+                **(buffer_env or {}),
+                **(_env_vars(cfg.get("session_server", None)) or {}),
+            }
+            or None
+        )
         rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
             cluster,
             name="RolloutBuffer",
             placement_strategy=NodePlacementStrategy([0]),
-            env_vars=_env_vars(cfg.agentloop),
+            env_vars=buffer_env,
         )
+        session_servers = None
+        session_router = None
+        if OmegaConf.select(cfg, "session_server.enable", default=False):
+            from rlinf.workers.rollout.session_server.server_worker import (
+                SessionServerWorker,
+            )
+            from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
+
+            rollout_placements = placement.get_strategy("rollout").get_placement(cluster)
+            rollout_node_ranks = list(
+                dict.fromkeys(p.cluster_node_rank for p in rollout_placements)
+            )
+            num_servers = int(cfg.session_server.num_servers)
+            session_servers = [
+                SessionServerWorker.create_group(cfg, server_index).launch(
+                    cluster,
+                    name=(
+                        cfg.session_server.group_name
+                        if num_servers == 1
+                        else f"{cfg.session_server.group_name}_{server_index}"
+                    ),
+                    placement_strategy=NodePlacementStrategy(
+                        [rollout_node_ranks[server_index % len(rollout_node_ranks)]]
+                    ),
+                    env_vars=session_server_env,
+                )
+                for server_index in range(num_servers)
+            ]
+            session_router = SGLangRouterWorker.create_group(
+                cfg, cfg.rollout.router
+            ).launch(
+                cluster,
+                name="SessionServerRouter",
+                placement_strategy=NodePlacementStrategy([rollout_node_ranks[0]]),
+                env_vars=buffer_env,
+            )
         runner = RPentAsyncGRPORunner(
             simulators=simulators,
             cfg=cfg,
@@ -114,6 +160,8 @@ def main(cfg) -> None:
             reward=None,
             agent_loop=agent_loop,
             rollout_buffer=rollout_buffer,
+            session_servers=session_servers,
+            session_router=session_router,
         )
     else:
         runner = RPentGRPORunner(

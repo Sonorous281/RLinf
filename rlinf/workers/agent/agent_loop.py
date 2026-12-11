@@ -123,6 +123,8 @@ class AgentLoopWorker(Worker):
 
     rollout_request_key = DEFAULT_KEY
     _generation_cohort_id: Optional[str] = None
+    session_server_client: Optional[SessionServerClient] = None
+    _verify_assembly: bool = False
 
     def __init__(
         self,
@@ -280,15 +282,27 @@ class AgentLoopWorker(Worker):
         rollout_name: Optional[str] = None,
         image_data: Optional[list[bytes]] = None,
         capture_images: Optional[dict] = None,
+        image_spans: Optional[list[tuple[int, int]] | list[list[int]]] = None,
     ):
         if rollout_name is not None and image_data is None:
             return await self._generate_on_solid_channel(
                 prompt_ids, sampling_params, rollout_name
             )
         if rollout_name is None and self.session_server_client is not None:
+            multimodal: dict[str, Any] = {}
+            if image_data is not None:
+                multimodal["image_data"] = image_data
+            if image_spans is not None:
+                multimodal["image_spans"] = image_spans
+            if multimodal and getattr(self, "_verify_assembly", False):
+                raise ValueError(
+                    "Aligned image inputs are not supported with session_server.verify_assembly=True."
+                )
             binding = self._session_binding.get()
             assert binding is not None
-            return await self._generate_on_session(binding, prompt_ids, sampling_params)
+            return await self._generate_on_session(
+                binding, prompt_ids, sampling_params, **multimodal
+            )
         request: dict[str, Any] = {
             "prompt_ids": prompt_ids,
             "sampling_params": sampling_params,
@@ -366,10 +380,15 @@ class AgentLoopWorker(Worker):
         binding: SessionBinding,
         prompt_ids: list[int],
         sampling_params: Optional[dict],
+        **multimodal: Any,
     ):
         try:
             result = await self.session_server_client.generate(
-                binding.group_id, binding.session_id, prompt_ids, sampling_params
+                binding.group_id,
+                binding.session_id,
+                prompt_ids,
+                sampling_params,
+                **multimodal,
             )
         except SessionDiscardedError as exc:
             # Same meaning as the channel path's error report: the group
@@ -377,6 +396,21 @@ class AgentLoopWorker(Worker):
             raise GroupDiscarded(exc.reason) from exc
         binding.record_turn(prompt_ids, result["output_ids"], sampling_params)
         return result
+
+    async def roll_back_session_turns(self) -> None:
+        """Abandon previously sampled session turns before retrying an episode."""
+        if self.session_server_client is None:
+            return
+        binding = self._session_binding.get()
+        if binding is None or not binding.active_turn_indices():
+            return
+        try:
+            await self.session_server_client.abandon_turns(
+                binding.group_id, binding.session_id
+            )
+        except SessionDiscardedError as exc:
+            raise GroupDiscarded(exc.reason) from exc
+        binding.abandoned_turns.update(range(len(binding.turns)))
 
     async def state_less_tool_call_with_channel(
         self,
@@ -933,12 +967,48 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             f"buffer worker stamps on its requests; got group_id={group_id!r}, "
             f"task_name={task_name!r}"
         )
-        rollout_tasks = [
-            asyncio.create_task(
-                self._run_session_query(
-                    input_ids, answer, group_id, traj_index, task_name, group_size
-                )
+        session_cfg = self.cfg.get("session_server", None)
+        early_close = bool(
+            session_cfg.get("early_close_trajectories", False)
+            if session_cfg is not None
+            else False
+        ) and not self._verify_assembly
+
+        async def _run_trajectory(
+            traj_index: int,
+        ) -> tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]:
+            binding, output, close_fields, reward = await self._run_session_query(
+                input_ids, answer, group_id, traj_index, task_name, group_size
             )
+            closed_early = False
+            if early_close:
+                if output is None:
+                    traj_extra: Optional[dict] = dict(
+                        close_fields.get("extra_fields_train", {})
+                    )
+                else:
+                    traj_extra = self.get_session_trajectory_extra_fields(
+                        output, answer
+                    )
+                if traj_extra is not None:
+                    await self.session_server_client.close(
+                        group_id,
+                        binding.session_id,
+                        close_fields.get("kept_lens", {}),
+                        traj_extra,
+                        None,
+                        is_end=close_fields.get("is_end", {}),
+                        masked_turns=close_fields.get("masked_turns"),
+                        rewritten_turns=close_fields.get("rewritten_turns"),
+                    )
+                    await self.session_server_client.reward(
+                        group_id, binding.session_id, reward
+                    )
+                    closed_early = True
+            return binding, output, close_fields, reward, closed_early
+
+        rollout_tasks = [
+            asyncio.create_task(_run_trajectory(traj_index))
             for traj_index in range(group_size)
         ]
         try:
@@ -965,81 +1035,136 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 cleanup_replay_dirs(sibling_dirs)
             await self.session_server_client.abort(group_id, exc.reason)
             return {}
-        outputs = [output for _, output, _, _ in trajectories]
+        outputs = [output for _, output, _, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]
         assert all(agent_side) or not any(agent_side), (
             "the trajectories of one group must all produce agent-side "
             f"outputs or none; got {agent_side}"
         )
-        if any(agent_side):
-            task_results = outputs
-            extra_turn, extra_traj, extra_group, extra_train = self.gen_extra_fields(
-                task_results, answer
-            )
-            assert extra_turn is None and extra_traj is None and extra_group is None, (
-                "the session server does not support turn / traj / group "
-                f"extra fields; got turn={extra_turn!r}, traj={extra_traj!r}, "
-                f"group={extra_group!r}"
-            )
-            verify_result = (
-                self._verify_reference(
-                    [(binding, output) for binding, output, _, _ in trajectories],
-                    (extra_turn, extra_traj, extra_group, extra_train),
+        all_closed_early = all(
+            closed_early for _, _, _, _, closed_early in trajectories
+        )
+        task_results = outputs if any(agent_side) else []
+        if not all_closed_early:
+            if any(agent_side):
+                self.prepare_session_group_close(trajectories, answer)
+                extra_turn, extra_traj, extra_group, extra_train = (
+                    self.gen_extra_fields(task_results, answer)
                 )
-                if self._verify_assembly
-                else None
-            )
-            # extra_train values run trajectory-major then turn order; each
-            # trajectory's close carries its own slice of every field.
-            traj_fields_slices: list[dict] = []
-            start = 0
-            for output in task_results:
-                end = start + len(output.single_turn_outputs)
-                traj_fields_slices.append(
-                    {
-                        name: values[start:end]
-                        for name, values in (extra_train or {}).items()
-                    }
+                assert (
+                    extra_turn is None and extra_traj is None and extra_group is None
+                ), (
+                    "the session server does not support turn / traj / group "
+                    f"extra fields; got turn={extra_turn!r}, traj={extra_traj!r}, "
+                    f"group={extra_group!r}"
                 )
-                start = end
-        else:
-            # An agent loop that runs its trajectories itself (over the
-            # chat completions endpoint, for example) produces no agent-side
-            # training data, so each trajectory declares its own training
-            # extra fields with its close fields instead.
-            assert not self._verify_assembly, (
-                "the assembly check needs agent-side outputs; an agent loop "
-                "that runs its own trajectories cannot provide the reference"
-            )
-            traj_fields_slices = [
-                dict(close_fields.get("extra_fields_train", {}))
-                for _, _, close_fields, _ in trajectories
-            ]
-            verify_result = None
-        try:
-            last_index = group_size - 1
-            for index, (binding, _, close_fields, reward) in enumerate(trajectories):
-                verify = verify_result if index == last_index else None
-                await self.session_server_client.close(
-                    group_id,
-                    binding.session_id,
-                    close_fields.get("kept_lens", {}),
-                    traj_fields_slices[index],
-                    verify,
-                    is_end=close_fields.get("is_end", {}),
+                verify_result = (
+                    self._verify_reference(
+                        [
+                            (binding, output)
+                            for binding, output, _, _, _ in trajectories
+                        ],
+                        (extra_turn, extra_traj, extra_group, extra_train),
+                    )
+                    if self._verify_assembly
+                    else None
                 )
-                await self.session_server_client.reward(
-                    group_id, binding.session_id, reward
+                # extra_train values run trajectory-major then turn order; each
+                # trajectory's close carries its own slice of every field.
+                traj_fields_slices: list[dict] = []
+                start = 0
+                for output in task_results:
+                    end = start + len(output.single_turn_outputs)
+                    traj_fields_slices.append(
+                        {
+                            name: values[start:end]
+                            for name, values in (extra_train or {}).items()
+                        }
+                    )
+                    start = end
+            else:
+                # An agent loop that runs its trajectories itself (over the
+                # chat completions endpoint, for example) produces no agent-side
+                # training data, so each trajectory declares its own training
+                # extra fields with its close fields instead.
+                assert not self._verify_assembly, (
+                    "the assembly check needs agent-side outputs; an agent loop "
+                    "that runs its own trajectories cannot provide the reference"
                 )
-        except SessionDiscardedError as exc:
-            # The group was voided server-side (a payload write failed
-            # after the last generate); its discard record is already with
-            # the buffer worker, so this side drops the group quietly.
-            self.log_warning(
-                f"Dropping group {group_id} at close/reward: the session "
-                f"server discarded it ({exc.reason})."
-            )
-            return {}
+                traj_fields_slices = [
+                    dict(close_fields.get("extra_fields_train", {}))
+                    for _, _, close_fields, _, _ in trajectories
+                ]
+                verify_result = None
+            try:
+                last_index = group_size - 1
+                for index, (
+                    binding,
+                    _,
+                    close_fields,
+                    reward,
+                    closed_early,
+                ) in enumerate(trajectories):
+                    if closed_early:
+                        continue
+                    verify = verify_result if index == last_index else None
+                    await self.session_server_client.close(
+                        group_id,
+                        binding.session_id,
+                        close_fields.get("kept_lens", {}),
+                        traj_fields_slices[index],
+                        verify,
+                        is_end=close_fields.get("is_end", {}),
+                        masked_turns=close_fields.get("masked_turns"),
+                        rewritten_turns=close_fields.get("rewritten_turns"),
+                    )
+                    await self.session_server_client.reward(
+                        group_id, binding.session_id, reward
+                    )
+            except SessionDiscardedError as exc:
+                # The group was voided server-side (a payload write failed
+                # after the last generate); its discard record is already with
+                # the buffer worker, so this side drops the group quietly.
+                self.log_warning(
+                    f"Dropping group {group_id} at close/reward: the session "
+                    f"server discarded it ({exc.reason})."
+                )
+                return {}
+        return (
+            self.get_session_group_metrics(task_results, answer)
+            if any(agent_side)
+            else {}
+        )
+
+    def prepare_session_group_close(
+        self,
+        trajectories: list[
+            tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]
+        ],
+        answer: Any,
+    ) -> None:
+        """Hook for subclasses to adjust per-trajectory close fields using group outcomes."""
+        del trajectories, answer
+
+    def get_session_trajectory_extra_fields(
+        self, output: MultiAgentLoopOutput, answer: Any
+    ) -> Optional[dict]:
+        """Hook for subclasses whose per-trajectory ``extra_fields_train`` is independent.
+
+        Returning a dict enables early per-trajectory session close (when
+        ``session_server.early_close_trajectories`` is true and
+        ``verify_assembly`` is false) so finished trajectories release their
+        active-episode slots without waiting for sibling stragglers. Returning
+        ``None`` (the default) defers to group-level :meth:`gen_extra_fields`.
+        """
+        del output, answer
+        return None
+
+    def get_session_group_metrics(
+        self, task_results: list[MultiAgentLoopOutput], answer: Any
+    ) -> dict:
+        """Hook for subclasses to emit group-level metrics on the session path."""
+        del task_results, answer
         return {}
 
     async def _run_session_query(
@@ -1096,13 +1221,36 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             ``algorithm.loss_scales`` includes ``agent_level``.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-        close_fields = {
-            "kept_lens": self._declared_kept_lens(binding, output),
+        outputs = output.single_turn_outputs
+        active_indices = binding.active_turn_indices()
+        kept_lens = self._declared_kept_lens(binding, output)
+        masked_turns = [
+            srv_idx
+            for srv_idx, turn_output in zip(active_indices, outputs)
+            if turn_output.response_mask is not None
+            and not any(turn_output.response_mask)
+        ]
+        rewritten_turns: list[int] = []
+        for local_idx in range(1, len(outputs)):
+            prev_chain = outputs[local_idx - 1].extra_fields.get("chain_id")
+            cur_chain = outputs[local_idx].extra_fields.get("chain_id")
+            if (
+                prev_chain is not None
+                and cur_chain is not None
+                and cur_chain != prev_chain
+            ):
+                rewritten_turns.append(active_indices[local_idx])
+        close_fields: dict[str, Any] = {
+            "kept_lens": kept_lens,
             "is_end": {
-                turn_index: turn_output.is_end
-                for turn_index, turn_output in enumerate(output.single_turn_outputs)
+                srv_idx: turn_output.is_end
+                for srv_idx, turn_output in zip(active_indices, outputs)
             },
         }
+        if masked_turns:
+            close_fields["masked_turns"] = masked_turns
+        if rewritten_turns:
+            close_fields["rewritten_turns"] = rewritten_turns
         return output, close_fields, self._trajectory_reward(output)
 
     def _declared_kept_lens(
@@ -1116,30 +1264,32 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         slices the payload, instead of assembling wrong training data.
         """
         outputs = output.single_turn_outputs
-        assert len(outputs) == len(binding.turns), (
+        active_indices = binding.active_turn_indices()
+        assert len(outputs) == len(active_indices), (
             f"a trajectory closed with {len(outputs)} turn outputs after "
-            f"{len(binding.turns)} generate calls; the session server "
+            f"{len(active_indices)} active generate calls; the session server "
             "requires them to correspond one to one"
         )
         kept_lens: dict[int, int] = {}
-        for turn_index, (turn_output, record) in enumerate(zip(outputs, binding.turns)):
+        for turn_output, srv_idx in zip(outputs, active_indices):
+            record = binding.turns[srv_idx]
             if turn_output.extra_fields.get("not_training", False):
                 raise RuntimeError(
                     "the session server does not support not_training turns"
                 )
             assert turn_output.prompt_ids == record["input_ids"], (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported prompt ids {turn_output.prompt_ids!r} but sent "
                 f"{record['input_ids']!r} to generate"
             )
             kept = len(turn_output.response_ids)
             assert record["output_ids"][:kept] == turn_output.response_ids, (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported a response that is not a prefix of the engine's "
                 f"output; reported {kept} tokens, engine output starts "
                 f"{record['output_ids'][:kept]!r}"
             )
-            kept_lens[turn_index] = kept
+            kept_lens[srv_idx] = kept
         return kept_lens
 
     def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float:
@@ -1173,6 +1323,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         ``caller_sampling_params`` over the config defaults.
         """
         task_results = [output for _, output in bindings_outputs]
+        for binding, _ in bindings_outputs:
+            assert not binding.abandoned_turns, (
+                "verify_assembly=True does not support abandoned retry turns"
+            )
         reference = self.get_rollout_result(task_results, *extra_fields)
         return {
             "result": {
@@ -1189,7 +1343,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             },
             "caller_sampling_params": {
                 binding.traj_index: [
-                    record["sampling_params"] for record in binding.turns
+                    binding.turns[idx]["sampling_params"]
+                    for idx in binding.active_turn_indices()
                 ]
                 for binding, _ in bindings_outputs
             },

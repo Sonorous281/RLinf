@@ -22,12 +22,29 @@ produces one sequence — the layout the agent loop's
 ``get_rollout_result`` produced on the channel path.
 """
 
-from typing import Any
+from dataclasses import replace
+from typing import Any, Optional
 
-from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+from omegaconf import DictConfig, OmegaConf
 
-__all__ = ["assemble_group_payload", "verify_group_assembly"]
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupDelivery,
+    RolloutResult,
+)
+from rlinf.scheduler import Channel
+from rlinf.workers.rollout.session_server.payload import (
+    GroupPayload,
+    PayloadPart,
+    payload_channel_for,
+)
+
+__all__ = [
+    "assemble_group_payload",
+    "fold_continuous_turns",
+    "receive_rollout_result",
+    "verify_group_assembly",
+]
 
 # Compared against the agent-side reference, field by field. The version
 # fields stay out: the reference carries None for them (the agent never saw
@@ -89,9 +106,16 @@ def assemble_group_payload(
         key=lambda part: (part.traj_index, part.turn_index),
     )
     turns_by_traj: dict[int, list[PayloadPart]] = {}
+    group_images: dict[str, tuple[Any, Any]] = {}
     for part in parts:
         turns_by_traj.setdefault(part.traj_index, []).append(part)
+        if part.image_input and "new_images" in part.image_input:
+            group_images.update(part.image_input["new_images"])
 
+    image_inputs = []
+    token_versions = []
+    masked_rows: list[list[bool]] = []
+    has_masked_turns = False
     idx_to_traj: list[int] = []
     prompt_lengths: list[int] = []
     response_lengths: list[int] = []
@@ -120,6 +144,7 @@ def assemble_group_payload(
         continues_prev = verdict["continues_prev"]
         ended = verdict["is_end"]
         dropped = verdict.get("not_training") or {}
+        masked = verdict.get("masked_turns") or {}
         traj_fields = verdict.get("extra_fields_train", {})
         names = set(traj_fields)
         if declared_fields is None:
@@ -163,6 +188,35 @@ def assemble_group_payload(
             previous_kept = kept
 
             response_ids = part.output_ids[:kept]
+            if part.image_input is not None:
+                import torch
+
+                from rlinf.utils.multimodal import build_mm_token_type_ids
+
+                digests = part.image_input["digests"]
+                spans = part.image_input["image_spans"]
+                missing = [d for d in digests if d not in group_images]
+                if missing:
+                    raise ValueError(
+                        f"Missing deduplicated image payload for group {payload.group_id}: {missing}"
+                    )
+                image_entry = {
+                    "pixel_values": [group_images[d][0] for d in digests],
+                    "image_grid_thw": torch.cat(
+                        [group_images[d][1] for d in digests], dim=0
+                    ),
+                    "mm_token_type_ids": build_mm_token_type_ids(
+                        len(part.input_ids) + kept, spans
+                    ),
+                }
+            else:
+                image_entry = None
+            image_inputs.append(image_entry)
+            token_versions.append(
+                part.token_weight_versions[:kept]
+                if part.token_weight_versions is not None
+                else None
+            )
             idx_to_traj.append(traj_index)
             input_ids.append(part.input_ids + response_ids)
             prompt_lengths.append(len(part.input_ids))
@@ -178,18 +232,37 @@ def assemble_group_payload(
             rewards.append(finalize.rewards[traj_index])
             version_start.append(part.version_start)
             version_end.append(part.weight_version)
+            if isinstance(masked, dict):
+                is_masked_turn = bool(
+                    masked.get(part.turn_index, masked.get(str(part.turn_index), False))
+                )
+            else:
+                is_masked_turn = part.turn_index in (masked or ())
+            if is_masked_turn:
+                has_masked_turns = True
+            masked_rows.append([not is_masked_turn] * kept)
 
     for name, values in extra_fields_train.items():
         assert len(values) == len(idx_to_traj), (
             f"extra_fields_train {name!r} of group {payload.group_id} covers "
             f"{len(values)} sequences, the payload holds {len(idx_to_traj)}"
         )
+    extra_turn = None
+    if any(row is not None for row in token_versions):
+        if any(row is None for row in token_versions):
+            raise ValueError("Missing sampled token versions on one or more turns")
+        extra_turn = {"rollout_weight_versions": token_versions}
     return DynamicRolloutResult(
+        extra_fields_turn=extra_turn,
+        multi_modal_inputs=image_inputs
+        if any(x is not None for x in image_inputs)
+        else None,
         num_sequence=len(idx_to_traj),
         group_size=len(verdicts),
         idx_to_traj=idx_to_traj,
         prompt_lengths=prompt_lengths,
         response_lengths=response_lengths,
+        response_mask=masked_rows if has_masked_turns else None,
         input_ids=input_ids,
         rollout_logprobs=rollout_logprobs,
         is_end=is_end,
@@ -261,3 +334,190 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
                 f"with the caller's override: forwarded {got!r}, expected "
                 f"{expected!r}"
             )
+
+
+def _mm_prefix_continuous(prev_image: Any, cur_image: Any, prev_len: int) -> bool:
+    """Return whether ``cur_image`` preserves ``prev_image`` across ``prev_len`` tokens."""
+    if cur_image is None:
+        return prev_image is None
+    if prev_image is None:
+        cur_types = cur_image.get("mm_token_type_ids")
+        return (
+            cur_types is not None
+            and len(cur_types) >= prev_len
+            and not bool(cur_types[:prev_len].any())
+        )
+
+    import torch
+
+    from rlinf.utils.multimodal import _normalize_tensor_list
+
+    prev_types = prev_image.get("mm_token_type_ids")
+    cur_types = cur_image.get("mm_token_type_ids")
+    if (
+        prev_types is None
+        or cur_types is None
+        or len(cur_types) < prev_len
+        or not torch.equal(prev_types[:prev_len], cur_types[:prev_len])
+    ):
+        return False
+    prev_grid = prev_image.get("image_grid_thw")
+    cur_grid = cur_image.get("image_grid_thw")
+    if (
+        prev_grid is None
+        or cur_grid is None
+        or cur_grid.shape[0] < prev_grid.shape[0]
+        or not torch.equal(prev_grid, cur_grid[: prev_grid.shape[0]])
+    ):
+        return False
+    prev_pixels = _normalize_tensor_list(prev_image["pixel_values"])
+    cur_pixels = _normalize_tensor_list(cur_image["pixel_values"])
+    if len(cur_pixels) < len(prev_pixels):
+        return False
+    return all(a is b or torch.equal(a, b) for a, b in zip(prev_pixels, cur_pixels))
+
+
+def fold_continuous_turns(
+    result: DynamicRolloutResult, max_seq_length: Optional[int] = None
+) -> DynamicRolloutResult:
+    """Fold same-version turns when token prefix and image history match up to ``max_seq_length``."""
+    if max_seq_length is not None and max_seq_length <= 0:
+        raise ValueError(f"max_seq_length must be positive, got {max_seq_length}")
+    has_versions = result.version_start is not None and result.version_end is not None
+    groups = []
+    for i, _length in enumerate(result.response_lengths):
+        image = result.multi_modal_inputs[i] if result.multi_modal_inputs else None
+        prev_image = (
+            result.multi_modal_inputs[i - 1]
+            if (i and result.multi_modal_inputs is not None)
+            else None
+        )
+        prev = result.input_ids[i - 1] if i else []
+        image_continuous = i > 0 and _mm_prefix_continuous(prev_image, image, len(prev))
+        same_version = not has_versions or (
+            result.version_start[i]
+            == result.version_end[i]
+            == result.version_start[i - 1]
+            == result.version_end[i - 1]
+        )
+        if (
+            i
+            and result.idx_to_traj[i] == result.idx_to_traj[i - 1]
+            and same_version
+            and image_continuous
+            and len(prev) <= result.prompt_lengths[i]
+            and result.input_ids[i][: len(prev)] == prev
+            and (max_seq_length is None or len(result.input_ids[i]) <= max_seq_length)
+        ):
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    if len(groups) == result.num_sequence:
+        return result
+
+    token_versions = (result.extra_fields_turn or {}).get("rollout_weight_versions")
+    masks, logprobs, versions = [], [], []
+    for group in groups:
+        start = result.prompt_lengths[group[0]]
+        mask = [False] * (len(result.input_ids[group[-1]]) - start)
+        scores = [0.0] * len(mask)
+        sampled = []
+        for i in group:
+            offset = result.prompt_lengths[i] - start
+            end = offset + result.response_lengths[i]
+            turn_mask = (
+                [bool(v) for v in result.response_mask[i]]
+                if result.response_mask is not None
+                else [True] * result.response_lengths[i]
+            )
+            mask[offset:end] = turn_mask
+            if result.rollout_logprobs is not None:
+                scores[offset:end] = result.rollout_logprobs[i]
+            if token_versions is not None:
+                sampled.extend(
+                    version
+                    for version, valid in zip(token_versions[i], turn_mask, strict=True)
+                    if valid
+                )
+        masks.append(mask)
+        logprobs.append(scores)
+        versions.append(sampled)
+
+    def last(rows):
+        return [rows[group[-1]] for group in groups]
+
+    return replace(
+        result,
+        num_sequence=len(groups),
+        idx_to_traj=last(result.idx_to_traj),
+        input_ids=last(result.input_ids),
+        prompt_lengths=[result.prompt_lengths[g[0]] for g in groups],
+        response_lengths=[len(mask) for mask in masks],
+        response_mask=masks,
+        rollout_logprobs=logprobs if result.rollout_logprobs is not None else None,
+        multi_modal_inputs=(
+            last(result.multi_modal_inputs)
+            if result.multi_modal_inputs is not None
+            else None
+        ),
+        rewards=last(result.rewards) if result.rewards is not None else None,
+        is_end=last(result.is_end),
+        version_start=(
+            [result.version_start[g[0]] for g in groups]
+            if result.version_start is not None
+            else None
+        ),
+        version_end=(
+            last(result.version_end) if result.version_end is not None else None
+        ),
+        extra_fields_turn={
+            **(
+                {"rollout_weight_versions": versions}
+                if token_versions is not None
+                else {}
+            ),
+            "generate_calls": [len(g) for g in groups],
+        },
+        extra_fields_train={
+            key: last(rows) for key, rows in result.extra_fields_train.items()
+        },
+    )
+
+
+def receive_rollout_result(
+    channel: Channel,
+    payload_channels: Optional[list[Channel]],
+    cfg: DictConfig,
+) -> RolloutResult | DynamicRolloutResult:
+    """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
+
+    Inline results pass through unchanged. For a :class:`GroupDelivery`, the
+    payload is fetched from its payload channel, removed from that key,
+    assembled into a :class:`DynamicRolloutResult`, and verified when the
+    finalize part carries a verify record (or folded when
+    ``session_server.fold_continuous_turns`` is enabled).
+    """
+    result = channel.get()
+    if not isinstance(result, GroupDelivery):
+        return result
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery but no payload channels were "
+        "passed to run_training: run_training must receive them when the "
+        "session server is enabled."
+    )
+    payload_channel = payload_channel_for(result.payload_ref.locator, payload_channels)
+    payload = payload_channel.get(key=result.payload_ref.key)
+    # Remove the now-empty keyed queue; the synchronous get above has already
+    # consumed the single delivery for this group.
+    payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
+    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
+    assembled.group_id = result.group_id
+    assembled.task_name = result.task_name
+    verify = next(part.verify for part in payload.parts if part.last)
+    if verify is not None:
+        verify_group_assembly(assembled, verify, cfg)
+    elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
+        assembled = fold_continuous_turns(
+            assembled, max_seq_length=int(cfg.runner.seq_length)
+        )
+    return assembled

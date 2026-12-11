@@ -169,6 +169,13 @@ class SGLangRouterWorker(Worker):
         # `port: null` in the config must also grab a free port, and the
         # grab must only happen when no usable port was configured.
         self._port = router_cfg.pop("port", None) or self.acquire_free_port()
+        # Reserve an unused metrics port when unset so sglang_router does not
+        # collide on its default port 29000 across shared nodes or multi-job runs.
+        if (
+            "prometheus_port" in _valid_router_fields()
+            and router_cfg.get("prometheus_port") is None
+        ):
+            router_cfg["prometheus_port"] = self.acquire_free_port()
         # RLinf-side selector of whether a router runs at all; not a
         # RouterArgs field, so it never reaches the CLI.
         router_cfg.pop("type", None)
@@ -421,7 +428,7 @@ class SGLangRouterWorker(Worker):
         (already removed / never registered through this worker).
         """
         assert self._router_url is not None, "init_router() has not been called."
-        worker_id = self._registered.pop(server_url, None)
+        worker_id = self._registered.get(server_url)
         if worker_id is None:
             return {}
         self.log_info(
@@ -433,8 +440,10 @@ class SGLangRouterWorker(Worker):
             proxies={"http": None, "https": None},
         )
         if resp.status_code == 404:
+            self._registered.pop(server_url)
             return {}
         resp.raise_for_status()
+        self._registered.pop(server_url)
         return resp.json() if resp.content else {}
 
     # ------------------------------------------------------------------

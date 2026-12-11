@@ -1495,6 +1495,21 @@ class DynamicMegatronBatchMixin:
 
     def ragged_model_inputs(self, batch, model, input_ids, position_ids, packed_params):
         if "multi_modal_inputs" in batch:
+            from rlinf.utils.multimodal import has_aligned_mm_token_type_ids
+
+            if has_aligned_mm_token_type_ids(batch.get("multi_modal_inputs")):
+                from rlinf.hybrid_engines.megatron.multimodal_inputs import (
+                    ragged_multimodal_inputs,
+                )
+
+                rows = (
+                    [row.to(input_ids.device) for row in batch["input_ids"]]
+                    if not torch.is_tensor(batch["input_ids"])
+                    else [batch["input_ids"].to(input_ids.device)]
+                )
+                return nullcontext(
+                    ragged_multimodal_inputs(batch, model, rows, aligned_mode=True)
+                )
             from rlinf.hybrid_engines.megatron.qwen_vl_inputs import (
                 ragged_qwen_vl_inputs,
             )

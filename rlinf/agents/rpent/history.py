@@ -217,20 +217,25 @@ class AppendOnlyHistory:
         messages: Sequence[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         images: Sequence[bytes] | None = None,
+        *,
+        processor: Any | None = None,
+        pixel_dtype: Any | None = None,
+        image_cache: dict | None = None,
     ) -> RenderedTurn:
-        """Render prompt IDs with compact <|image_pad|> spans for SGLang expansion.
+        """Render prompt IDs with compact or processor-expanded <|image_pad|> spans.
 
         When ``images`` is provided, raw PNG bytes are reused directly by reference
-        without Base64 encoding/decoding or deep copying.
+        without Base64 encoding/decoding or deep copying. When ``processor`` is
+        supplied (used by aligned SessionServer rollouts), each
+        ``<|vision_start|><|image_pad|><|vision_end|>`` marker is expanded into
+        exact processor token spans so SGLang and Megatron share identical IDs.
         """
         continues = self._continues(messages, tools)
         delta_msgs = template_messages(
             messages[len(self._messages) + 1 :] if continues else messages
         )
         if continues:
-            increment = self.tokenizer.render_incremental(delta_msgs)
-            ids = self.tokenizer.join_increment(self._ids, increment)
-            offset = len(ids) - len(increment)
+            raw_increment = self.tokenizer.render_incremental(delta_msgs)
             old_images = self._rendered.images if self._rendered is not None else []
             old_spans = self._rendered.image_spans if self._rendered is not None else []
             prefix_length = len(self._ids)
@@ -244,22 +249,75 @@ class AppendOnlyHistory:
             text = self.tokenizer.apply_chat_template(
                 delta_msgs, tools=tools, tokenize=False, add_generation_prompt=True
             )
-            ids = self.tokenizer.tokenizer(text, add_special_tokens=False)["input_ids"]
-            increment, offset = ids, 0
+            raw_increment = self.tokenizer.tokenizer(
+                text, add_special_tokens=False
+            )["input_ids"]
             old_images, old_spans, prefix_length = [], [], 0
             delta_images = (
                 list(images) if images is not None else message_images(delta_msgs)
             )
 
-        spans = [
-            (offset + i, offset + i + 1)
-            for i, tok in enumerate(increment)
-            if tok == self._image_pad_id
+        marker_positions = [
+            i for i, tok in enumerate(raw_increment) if tok == self._image_pad_id
         ]
-        if len(spans) != len(delta_images):
+        if len(marker_positions) != len(delta_images):
             raise ValueError(
-                f"Structured images ({len(delta_images)}) and <|image_pad|> markers ({len(spans)}) disagree"
+                f"Structured images ({len(delta_images)}) and <|image_pad|> markers ({len(marker_positions)}) disagree"
             )
+
+        if processor is not None and delta_images:
+            from rlinf.hybrid_engines.sglang.multimodal.aligned import (
+                process_single_image,
+            )
+
+            vision_start_id = self.tokenizer.tokenizer.convert_tokens_to_ids(
+                "<|vision_start|>"
+            )
+            vision_end_id = self.tokenizer.tokenizer.convert_tokens_to_ids(
+                "<|vision_end|>"
+            )
+            expanded_inc: list[int] = []
+            rel_spans: list[tuple[int, int]] = []
+            img_iter = iter(delta_images)
+            for pos, tok in enumerate(raw_increment):
+                if tok != self._image_pad_id:
+                    expanded_inc.append(tok)
+                    continue
+                if (
+                    pos == 0
+                    or pos + 1 >= len(raw_increment)
+                    or raw_increment[pos - 1] != vision_start_id
+                    or raw_increment[pos + 1] != vision_end_id
+                ):
+                    raise ValueError(
+                        "Each <|image_pad|> marker must be wrapped by <|vision_start|> and <|vision_end|>"
+                    )
+                _, _, num_tokens = process_single_image(
+                    next(img_iter),
+                    processor,
+                    dtype=pixel_dtype,
+                    cache=image_cache,
+                )
+                start = len(expanded_inc)
+                expanded_inc.extend([self._image_pad_id] * num_tokens)
+                end = len(expanded_inc)
+                rel_spans.append((start, end))
+            ids = (
+                self.tokenizer.join_increment(self._ids, expanded_inc)
+                if continues
+                else expanded_inc
+            )
+            offset = len(ids) - len(expanded_inc)
+            spans = [(offset + s, offset + e) for s, e in rel_spans]
+        else:
+            ids = (
+                self.tokenizer.join_increment(self._ids, raw_increment)
+                if continues
+                else raw_increment
+            )
+            offset = len(ids) - len(raw_increment)
+            spans = [(offset + i, offset + i + 1) for i in marker_positions]
+
         self._rendered = RenderedTurn(
             input_ids=ids,
             images=old_images + delta_images,

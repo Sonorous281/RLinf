@@ -353,11 +353,27 @@ def test_config_and_runner_allow_collocated_async_recompute_without_session_serv
     # Valid collocated async TIS config passes
     cfg_mod.validate_rpent_async_cfg(cfg)
 
-    # Session server + recompute_logprobs still rejected
-    bad_ss = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
-    bad_ss.session_server = {"enable": True}
+    # Collocated session_server + recompute_logprobs is now supported via in-place
+    # actor recomputation; disaggregated session_server + recompute_logprobs stays rejected.
+    collocated_ss = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    collocated_ss.session_server = {"enable": True}
+    cfg_mod.validate_rpent_async_cfg(collocated_ss)
+
+    disagg_placement = SimpleNamespace(
+        is_collocated=False,
+        is_disaggregated=True,
+        placement_mode=SimpleNamespace(name="DISAGGREGATED"),
+        rollout_num_model_instances=32,
+        actor_dp_size=8,
+    )
+    monkeypatch.setattr(
+        cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: disagg_placement
+    )
     with pytest.raises(ValueError, match="session_server"):
-        cfg_mod.validate_rpent_async_cfg(bad_ss)
+        cfg_mod.validate_rpent_async_cfg(collocated_ss)
+    monkeypatch.setattr(
+        cfg_mod, "ModelParallelComponentPlacement", lambda *a, **k: fake_placement
+    )
 
     # Invalid max_turns_per_env rejected
     bad_turns = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))

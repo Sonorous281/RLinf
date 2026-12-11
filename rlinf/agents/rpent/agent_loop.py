@@ -49,15 +49,20 @@ from rlinf.agents.rpent.history import (
 )
 from rlinf.agents.rpent.simulators import episode_task, mixed_simulators
 from rlinf.agents.tokenization import get_agentic_tokenizer
-from rlinf.config import release_image_replay_enabled
+from rlinf.config import (
+    release_image_replay_enabled,
+    rollout_aligns_multimodal_inputs,
+)
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     apply_group_invalid_tool_mask,
 )
 from rlinf.scheduler import Channel
+from rlinf.utils.http_client import HTTPStatusError
 from rlinf.utils.image_replay import cleanup_replay_dirs
 from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
     GroupDiscarded,
@@ -234,6 +239,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self._http: httpx.AsyncClient | None = None
         self._latest_rollout_version: int = 0
         self._cohort_coord = SyncCohortCoordinator(self)
+        self._mm_processor: Any | None = None
+        self._mm_pixel_dtype = torch_dtype_from_precision(
+            cfg.rollout.model.precision
+        )
+        self._image_cache: dict[str, Any] = {}
 
         self.extra_keys_turn = [
             "turn_id",
@@ -708,8 +718,14 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         """Render prompt tokens, run SGLang generation with image capture, and parse."""
         max_new = int(self.cfg.algorithm.sampling_params.max_new_tokens)
         seq_limit = int(self.cfg.runner.seq_length)
-        release_capture = release_image_replay_enabled(self.cfg.rollout)
-        if store_dir is None:
+        use_session_align = (
+            self.session_server_client is not None
+            and rollout_aligns_multimodal_inputs(self.cfg)
+        )
+        release_capture = (not use_session_align) and release_image_replay_enabled(
+            self.cfg.rollout
+        )
+        if store_dir is None and not use_session_align:
             store_dir = (
                 str(
                     Path(self.cfg.tools.rpent.output_dir)
@@ -725,9 +741,21 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             messages = conv.wire_messages()
             conv_images = conv.images()
             with history.request() as commit_history:
-                rendered = await asyncio.to_thread(
-                    history.render_turn, messages, conv.tools, conv_images
-                )
+                if use_session_align:
+                    mm_processor = self._get_mm_processor()
+                    rendered = await asyncio.to_thread(
+                        history.render_turn,
+                        messages,
+                        conv.tools,
+                        conv_images,
+                        processor=mm_processor,
+                        pixel_dtype=self._mm_pixel_dtype,
+                        image_cache=self._image_cache,
+                    )
+                else:
+                    rendered = await asyncio.to_thread(
+                        history.render_turn, messages, conv.tools, conv_images
+                    )
                 prompt_ids, images = rendered.input_ids, rendered.images
                 budget = self._output_budget(len(prompt_ids))
                 if budget < max_new:
@@ -758,18 +786,27 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         sampling_params=sampling_params,
                         image_data=images or None,
                         capture_images=capture_images,
+                        image_spans=rendered.image_spans
+                        if (use_session_align and images)
+                        else None,
                     )
-                except RuntimeError as exc:
+                except (RuntimeError, HTTPStatusError) as exc:
                     msg = str(exc)
                     if "synchronous_oversample_drop" in msg:
                         raise asyncio.CancelledError(msg) from exc
                     if (
-                        "context_length_exceeded" in msg
+                        (
+                            "context_length_exceeded" in msg
+                            or "minimum_output_tokens" in msg
+                        )
                         and overflow_attempt == 0
                         and conv.maybe_compact(current_tokens=seq_limit, force=True)
                     ):
                         continue
-                    if "context_length_exceeded" in msg:
+                    if (
+                        "context_length_exceeded" in msg
+                        or "minimum_output_tokens" in msg
+                    ):
                         return None, [], {}, "context_length_exceeded", weight_version
                     raise RPentEpisodeError(
                         f"Rollout generate failed: {msg}", kind="model_transport"
@@ -809,8 +846,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         turn_version_start = min(weight_versions)
                         turn_version_end = max(weight_versions)
                     else:
-                        turn_version_start = generated.get("version_start")
-                        turn_version_end = generated.get("version_end")
+                        turn_version_start = generated.get(
+                            "version_start", generated.get("weight_version")
+                        )
+                        turn_version_end = generated.get(
+                            "version_end", generated.get("weight_version")
+                        )
 
                 response_ids = generated["output_ids"]
                 (
@@ -824,6 +865,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 history.record(messages, conv.tools, prompt_ids, response_ids, message)
                 commit_history()
 
+                raw_finish = generated.get("finish_reason", "stop")
+                finish = (
+                    str(raw_finish.get("type", "stop"))
+                    if isinstance(raw_finish, dict)
+                    else str(raw_finish)
+                )
                 turn_output = AgentLoopOutput(
                     prompt_ids=prompt_ids,
                     response_ids=response_ids,
@@ -833,12 +880,15 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     response_images=multimodal,
                     version_start=turn_version_start,
                     version_end=turn_version_end,
-                    is_end=generated.get("finish_reason") == "stop",
+                    is_end=(finish == "stop"),
                     extra_fields={
                         "turn_id": turn_idx,
                         "tool_names": [call["name"] for call in calls],
                         "chain_id": history.chain_id,
                         "generate_calls": 1,
+                        "gate_wait_s": max(
+                            0.0, float(generated.get("gate_wait_s", 0.0) or 0.0)
+                        ),
                         "invalid_tool_call": False,
                         "invalid_response_mask": [0] * len(response_ids),
                         "invalid_tool_turns": 0,
@@ -850,7 +900,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         ),
                     },
                 )
-                finish = generated.get("finish_reason", "stop")
                 return turn_output, calls, message, finish, weight_version
 
         return None, [], {}, "context_length_exceeded", weight_version
@@ -869,13 +918,17 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         queue_timeout_s = float(rpent_cfg.get("queue_timeout_s", open_timeout_s))
         store_dir = (
             str(Path(rpent_cfg.output_dir) / episode_id / "training_images")
-            if rpent_cfg.get("store_images_on_disk", False)
+            if self.session_server_client is None
+            and rpent_cfg.get("store_images_on_disk", False)
             and rpent_cfg.get("output_dir")
             else None
         )
         output_turns: list[AgentLoopOutput] = []
         turn_response_lengths: list[int] = []
-        do_merge_prefix = bool(self.cfg.agentloop.get("merge_prefix_turns", True))
+        do_merge_prefix = (
+            self.session_server_client is None
+            and bool(self.cfg.agentloop.get("merge_prefix_turns", True))
+        )
         max_scored = int(
             OmegaConf.select(self.cfg, "agentloop.max_scored_tokens", default=None)
             or OmegaConf.select(
@@ -1036,11 +1089,21 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         ) from None
                     sample_dt = max(0.0, time.monotonic() - gen_started)
                     # Exclude collocated training pause time from episode active timeout:
-                    # a generate call that slept across a rollout pause / weight sync
-                    # either splits mid-turn (version_end > version_start) or resumes
-                    # cleanly at the bumped version (version_end > last_seen_version).
-                    # Cap its active charge in both cases so training pauses never
-                    # trigger spurious episode_timeout retries.
+                    # subtract explicit SessionServer gate wait time first (preserving
+                    # exact single-version stamps), then cap active charge across clean
+                    # or mid-turn weight version bumps so training pauses never trigger
+                    # spurious episode_timeout retries.
+                    gate_wait_s = (
+                        max(
+                            0.0,
+                            float(
+                                turn_output.extra_fields.get("gate_wait_s", 0.0) or 0.0
+                            ),
+                        )
+                        if turn_output is not None and turn_output.extra_fields
+                        else 0.0
+                    )
+                    sample_dt = max(0.0, sample_dt - gate_wait_s)
                     v_start = (
                         turn_output.version_start if turn_output is not None else None
                     )
@@ -1429,6 +1492,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"kind={exc.kind}); propagating error: {exc!r}"
                         )
                     raise
+                await self.roll_back_session_turns()
                 delay = (
                     min(base_backoff * (2**attempt), 30.0) * random.uniform(0.8, 1.2)
                     if base_backoff > 0.0
@@ -1486,7 +1550,72 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     # Metrics and training metadata
     # ------------------------------------------------------------------
 
+    def _get_mm_processor(self) -> Any:
+        if self._mm_processor is None:
+            from transformers import AutoProcessor
+
+            self._mm_processor = AutoProcessor.from_pretrained(
+                self.cfg.rollout.model.model_path,
+                trust_remote_code=self.cfg.rollout.model.trust_remote_code,
+            )
+        return self._mm_processor
+
+    def get_session_trajectory_extra_fields(
+        self, output: MultiAgentLoopOutput, answer: Any
+    ) -> dict | None:
+        del answer
+        # Trajectories with invalid tool turns must wait for group rewards so
+        # continuous advantage-gated masking (Spec v2.0) runs identically to
+        # apply_group_invalid_tool_mask.
+        if int((output.extra_fields or {}).get("invalid_tool_turns", 0) or 0) > 0:
+            return None
+        return {"idx_to_sub_traj": [0] * len(output.single_turn_outputs)}
+
+    def prepare_session_group_close(
+        self,
+        trajectories: list[
+            tuple[Any, MultiAgentLoopOutput | None, dict, float, bool]
+        ],
+        answer: Any,
+    ) -> None:
+        del answer
+        if len(trajectories) <= 1:
+            return
+        rewards = [float(r) for _, _, _, r, _ in trajectories]
+        mean_r = sum(rewards) / len(rewards)
+        is_non_negative_adv = [r >= mean_r - 1e-12 for r in rewards]
+        for idx, (binding, output, close_fields, _reward, closed_early) in enumerate(
+            trajectories
+        ):
+            if output is None:
+                continue
+            active_indices = binding.active_turn_indices()
+            outputs = output.single_turn_outputs
+            inv_srv_indices: list[int] = []
+            inv_turn_count = 0
+            for srv_idx, turn_output in zip(active_indices, outputs):
+                if bool(turn_output.extra_fields.get("invalid_tool_call", False)):
+                    inv_srv_indices.append(srv_idx)
+                    inv_turn_count += int(
+                        turn_output.extra_fields.get("invalid_tool_turns", 1) or 1
+                    )
+            if is_non_negative_adv[idx]:
+                if inv_srv_indices and not closed_early:
+                    existing = set(close_fields.get("masked_turns") or ())
+                    existing.update(inv_srv_indices)
+                    close_fields["masked_turns"] = sorted(existing)
+                output.extra_fields["invalid_tool_turns_masked_pos"] = inv_turn_count
+                output.extra_fields["invalid_tool_turns_kept_neg"] = 0
+            else:
+                output.extra_fields["invalid_tool_turns_masked_pos"] = 0
+                output.extra_fields["invalid_tool_turns_kept_neg"] = inv_turn_count
+
     def gen_extra_fields(self, task_results, answer):
+        idx_to_sub_traj = [
+            0 for result in task_results for _ in result.single_turn_outputs
+        ]
+        if self.session_server_client is not None:
+            return None, None, None, {"idx_to_sub_traj": idx_to_sub_traj}
         turn, traj, _group, train = super().gen_extra_fields(task_results, answer)
         if turn:
             if "rollout_weight_versions" in turn:
@@ -1571,8 +1700,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             apply_group_invalid_tool_mask(rollout_result)
         return rollout_result
 
-    def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
-        traj = rollout_result.extra_fields_traj
+    def _compute_rpent_metrics(
+        self, traj: dict[str, Any], num_sequence: int
+    ) -> dict[str, Any]:
         successes = traj["success"]
         rewards = traj["reward"]
         envs = traj["environment"]
@@ -1587,7 +1717,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "__mean__/rpent/mean_reward": (sum(rewards), episodes),
             "__sum__/rpent/episodes": episodes,
             "__mean__/rpent/turns": (sum(traj["turns"]), episodes),
-            "__mean__/rpent/rows": (rollout_result.num_sequence, episodes),
+            "__mean__/rpent/rows": (num_sequence, episodes),
         }
         for phase in ("queue_s", "open_s", "tool_s", "gen_s"):
             if phase in traj:
@@ -1721,6 +1851,32 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         for kind in sorted(set(_RETRY_KINDS) | counts.keys()):
             metrics[f"__mean__/rpent/infra_retries/{kind}"] = (counts[kind], episodes)
         return metrics
+
+    def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
+        return self._compute_rpent_metrics(
+            rollout_result.extra_fields_traj, rollout_result.num_sequence
+        )
+
+    def get_session_group_metrics(
+        self, task_results: list[MultiAgentLoopOutput], answer: Any
+    ) -> dict:
+        del answer
+        if not task_results:
+            return {}
+        traj: dict[str, list[Any]] = {}
+        keys = set()
+        for res in task_results:
+            keys.update((res.extra_fields or {}).keys())
+        for key in keys:
+            traj[key] = [
+                (res.extra_fields or {}).get(key) for res in task_results
+            ]
+        traj.setdefault("infra_retry_errors", [[] for _ in task_results])
+        traj["infra_retry_errors"] = [
+            list(errs or ()) for errs in traj["infra_retry_errors"]
+        ]
+        num_rows = sum(len(res.single_turn_outputs) for res in task_results)
+        return self._compute_rpent_metrics(traj, num_rows)
 
     def post_process_metric(
         self, agent_metrics_list: list[dict], *, gather_workers: bool = True

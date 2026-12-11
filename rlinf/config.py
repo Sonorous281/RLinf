@@ -328,6 +328,29 @@ def _inherit_rollout_model_path(
                 rollout_model.model_path = actor_model_path
 
 
+def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
+    """Read the opt-in flag for aligned multi-turn multimodal rollout/training."""
+    if cfg is None:
+        return False
+    key = "align_multimodal_inputs"
+    enabled = cfg.get(key, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"rollout.sglang.{key} must be a boolean, got {enabled!r}.")
+    return enabled
+
+
+def rollout_aligns_multimodal_inputs(cfg: DictConfig | dict | None) -> bool:
+    """Whether the rollout config enables aligned multi-turn multimodal inputs."""
+    if cfg is None:
+        return False
+    rollout = cfg.get("rollout")
+    if rollout is None:
+        return False
+    if rollout.get("rollout_backend", "sglang") != "sglang":
+        return False
+    return align_multimodal_inputs_enabled(rollout.get("sglang"))
+
+
 def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     if cfg.model.get("model_type") != SupportedModel.QWEN3_5.value:
         return
@@ -372,6 +395,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        if cfg.get("env", None) is not None:
+            from rlinf.workers.rollout.sglang_server_args import validate_env
+
+            validate_env(cfg.get("env", None), backend_type=backend_type)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -2533,11 +2560,13 @@ def _validate_async_agent_cfg(
         )
     if cfg.actor.training_backend != "megatron":
         raise ValueError(f"{label} training currently requires a Megatron actor.")
-    if cfg.algorithm.recompute_logprobs and OmegaConf.select(
-        cfg, "session_server.enable", default=False
+    if (
+        cfg.algorithm.recompute_logprobs
+        and OmegaConf.select(cfg, "session_server.enable", default=False)
+        and not component_placement.is_collocated
     ):
         raise ValueError(
-            f"{label} training with session_server.enable=True requires "
+            f"{label} disaggregated training with session_server.enable=True requires "
             "recompute_logprobs=False."
         )
     if component_placement.is_collocated:
@@ -2977,6 +3006,41 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.fold_continuous_turns = bool(
+            session_cfg.get("fold_continuous_turns", False)
+        )
+        session_cfg.routing_granularity = str(
+            session_cfg.get("routing_granularity", "group")
+        )
+        session_cfg.minimum_output_tokens = int(
+            session_cfg.get("minimum_output_tokens", 0)
+        )
+        active_ep_slots_configured = (
+            OmegaConf.select(cfg, "rollout_buffer.max_inflight_episodes", default=None)
+            is not None
+            or bool(
+                OmegaConf.select(
+                    cfg, "rollout_buffer.max_inflight_episodes_per_task", default=None
+                )
+            )
+        )
+        default_early_close = bool(
+            session_cfg.enable
+            and active_ep_slots_configured
+            and not session_cfg.verify_assembly
+        )
+        if session_cfg.get("early_close_trajectories", None) is None:
+            session_cfg.early_close_trajectories = default_early_close
+        else:
+            session_cfg.early_close_trajectories = bool(
+                session_cfg.early_close_trajectories
+            )
+        if session_cfg.get("notify_trajectory_finished", None) is None:
+            session_cfg.notify_trajectory_finished = default_early_close
+        else:
+            session_cfg.notify_trajectory_finished = bool(
+                session_cfg.notify_trajectory_finished
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -2992,13 +3056,28 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
 
     reward_cfg = cfg.get("reward", None)
-    reward_type = (
-        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
-    )
-    if reward_type != "searchr1":
+    if reward_cfg is not None and reward_cfg.get("use_reward_model", False):
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
-            f"found {reward_type!r}."
+            "session_server.enable does not support reward.use_reward_model=True."
+        )
+    if cfg.session_server.routing_granularity not in (
+        "group",
+        "half_group",
+        "trajectory",
+    ):
+        raise ValueError(
+            "session_server.routing_granularity must be 'group', 'half_group', or "
+            f"'trajectory', found {cfg.session_server.routing_granularity!r}."
+        )
+    if cfg.session_server.minimum_output_tokens < 0:
+        raise ValueError(
+            "session_server.minimum_output_tokens must be >= 0, found "
+            f"{cfg.session_server.minimum_output_tokens}."
+        )
+    if cfg.session_server.verify_assembly and cfg.session_server.fold_continuous_turns:
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.fold_continuous_turns=True."
         )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -3131,6 +3210,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3145,6 +3233,18 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"{cfg.session_server.payload_shards}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if getattr(component_placement, "is_collocated", False) and (
+        min(generate_timeouts) < 1800.0
+        or float(cfg.rollout.router.request_timeout_secs) < 1800.0
+    ):
+        raise ValueError(
+            "Collocated async training with session_server.enable=True requires "
+            "session_server.generate_timeout_s (and every per_task timeout) >= 1800 "
+            "and rollout.router.request_timeout_secs >= 1800 so in-flight HTTP "
+            "/generate requests survive pause/offload, actor training, and weight sync "
+            f"(found min(generate_timeouts)={min(generate_timeouts)}, "
+            f"request_timeout_secs={cfg.rollout.router.request_timeout_secs})."
+        )
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "

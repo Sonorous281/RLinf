@@ -115,6 +115,17 @@ class AgenticTokenizer:
             )
         return think_start_id, think_end_id
 
+    @property
+    def clears_thinking_on_user_turn(self) -> bool:
+        """Whether appending a user turn drops reasoning from earlier assistant turns."""
+        return False
+
+    def clears_thinking_for(self, messages: list[dict]) -> bool:
+        """Whether appending ``messages`` drops reasoning from earlier assistant turns."""
+        return self.clears_thinking_on_user_turn and any(
+            message.get("role") == "user" for message in messages
+        )
+
     def apply_chat_template(self, messages: list[dict], **kwargs: Any):
         merged = {**self.chat_template_kwargs, **kwargs}
         return self.tokenizer.apply_chat_template(messages, **merged)
@@ -286,6 +297,10 @@ class GLMAgenticTokenizer(AgenticTokenizer):
         self.user_token_id = self.require_token_id("<|user|>")
         self.ambiguous_token_ids = {self.observation_token_id, self.user_token_id}
 
+    @property
+    def clears_thinking_on_user_turn(self) -> bool:
+        return bool(self.chat_template_kwargs.get("clear_thinking", False))
+
     def build_native_tool_response(
         self, prefix_ids: list[int], tool_messages: list[dict]
     ) -> list[int]:
@@ -313,23 +328,58 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
         {"role": "user", "content": "."},
         {"role": "assistant", "content": _ANCHOR},
     )
+    _THINKING_PROBE_TURNS = (
+        {"role": "user", "content": "."},
+        {"role": "assistant", "reasoning_content": ".", "content": _ANCHOR},
+    )
 
     def __init__(
         self,
         tokenizer,
         chat_template_kwargs: dict[str, Any] | None = None,
     ):
-        super().__init__(tokenizer, chat_template_kwargs)
+        merged = {"preserve_thinking": True, **(chat_template_kwargs or {})}
+        super().__init__(tokenizer, merged)
         rendered = self.apply_chat_template(
             list(self._ANCHOR_TURNS), tokenize=False, add_generation_prompt=False
         )
-        # Text the template writes after an assistant message's content.
-        self._end_of_turn = rendered[
-            rendered.rindex(self._ANCHOR) + len(self._ANCHOR) :
-        ]
+        # Text the template writes up through and after the anchor assistant content.
+        anchor_end = rendered.rindex(self._ANCHOR) + len(self._ANCHOR)
+        self._anchor_prefix = rendered[:anchor_end]
+        self._end_of_turn = rendered[anchor_end:]
         self._end_of_turn_ids = self.tokenizer(
             self._end_of_turn, add_special_tokens=False
         )["input_ids"]
+        # Probe actual template behavior on a reasoning-bearing anchor turn instead
+        # of trusting preserve_thinking, which Qwen3.5's chat_template.jinja ignores.
+        probe_base = self.apply_chat_template(
+            list(self._THINKING_PROBE_TURNS), tokenize=False, add_generation_prompt=False
+        )
+        probe_end = probe_base.rindex(self._ANCHOR) + len(self._ANCHOR)
+        probe_anchor_end = probe_base[probe_end:]
+        self._thinking_probe_prefix = probe_base[:probe_end] + probe_anchor_end
+        probe = self.apply_chat_template(
+            [*self._THINKING_PROBE_TURNS, {"role": "user", "content": "."}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        self._clears_thinking_on_user_turn = not probe.startswith(
+            self._thinking_probe_prefix
+        )
+
+    @property
+    def clears_thinking_on_user_turn(self) -> bool:
+        return self._clears_thinking_on_user_turn
+
+    def clears_thinking_for(self, messages: list[dict]) -> bool:
+        if not super().clears_thinking_for(messages):
+            return False
+        rendered = self.apply_chat_template(
+            [*self._THINKING_PROBE_TURNS, *messages],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        return not rendered.startswith(self._thinking_probe_prefix)
 
     def render_incremental_text(self, tool_messages: list[dict]) -> str:
         """Chat-template text the appended messages add after the anchor turn.
@@ -343,10 +393,17 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
             tokenize=False,
             add_generation_prompt=True,
         )
-        _, found, increment = text.partition(self._ANCHOR + self._end_of_turn)
-        if not found:
-            raise ValueError("the chat template rewrote the anchor assistant turn")
-        return increment
+        prefix = self._anchor_prefix + self._end_of_turn
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+        if self.clears_thinking_for(tool_messages):
+            # When a template strips an empty <think> block from _ANCHOR_TURNS
+            # upon appending a user turn, the suffix after _ANCHOR+_end_of_turn
+            # remains exact for AppendOnlyHistory continuation.
+            _, found, increment = text.partition(self._ANCHOR + self._end_of_turn)
+            if found:
+                return increment
+        raise ValueError("the chat template rewrote the anchor assistant turn")
 
     def render_incremental(self, tool_messages: list[dict]) -> list[int]:
         return self.tokenizer(
