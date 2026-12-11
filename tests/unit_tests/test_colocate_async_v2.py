@@ -748,3 +748,220 @@ def test_agent_runner_registers_session_servers_before_collocated_offload():
         "rollout_offload",
         "agent_loop_init",
     ]
+
+
+def test_assemble_delivery_folds_continuous_turns_and_preserves_rollout_logprobs():
+    """Both MAMegatronActor._assemble_delivery and receive_rollout_result must fold continuous
+    turns when session_server.fold_continuous_turns=True and keep rollout_logprobs when
+    rollout.return_logprobs=True + algorithm.recompute_logprobs=True (3-policy TIS)."""
+    from omegaconf import OmegaConf
+    from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+    from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    p0 = PayloadPart(
+        group_id=7,
+        traj_index=0,
+        turn_index=0,
+        input_ids=[10, 11],
+        output_ids=[20, 21],
+        logprobs=[-0.1, -0.2],
+        version_start=3,
+        weight_version=3,
+        finish_reason={"type": "stop"},
+        last=False,
+    )
+    # Turn 1 extends turn 0's full prefix [10, 11, 20, 21] + tool observation [30, 31]
+    p1 = PayloadPart(
+        group_id=7,
+        traj_index=0,
+        turn_index=1,
+        input_ids=[10, 11, 20, 21, 30, 31],
+        output_ids=[40, 41, 42],
+        logprobs=[-0.3, -0.4, -0.5],
+        version_start=3,
+        weight_version=3,
+        finish_reason={"type": "stop"},
+        last=False,
+    )
+    fin = PayloadPart(
+        group_id=7,
+        traj_index=-1,
+        turn_index=-1,
+        input_ids=[],
+        output_ids=[],
+        logprobs=None,
+        version_start=None,
+        weight_version=None,
+        finish_reason={},
+        last=True,
+        rewards=[1.0],
+        verdicts={
+            0: {
+                "kept_lens": {0: 2, 1: 3},
+                "continues_prev": {0: False, 1: True},
+                "is_end": {0: False, 1: True},
+                "extra_fields_train": {"idx_to_sub_traj": [0, 0]},
+            }
+        },
+        verify=None,
+    )
+    payload = GroupPayload(group_id=7, parts=[p0, p1, fin])
+    delivery = GroupDelivery(
+        group_id=7,
+        task_name="libero",
+        payload_ref=PayloadRef(locator="channel://payload_0", key="g7"),
+    )
+
+    class _FakePayloadChannel:
+        def __init__(self):
+            self.name = "payload_0"
+            self.removed = []
+
+        def get(self, key=None):
+            assert key == "g7"
+            return payload
+
+        def remove_key(self, key=None, async_op=False):
+            self.removed.append((key, async_op))
+
+    class _FakeInputChannel:
+        def get(self):
+            return delivery
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"seq_length": 64},
+            "algorithm": {"recompute_logprobs": True},
+            "rollout": {"return_logprobs": True},
+            "session_server": {"fold_continuous_turns": True},
+        }
+    )
+
+    # 1. MAMegatronActor._assemble_delivery path
+    actor = MAMegatronActor.__new__(MAMegatronActor)
+    actor.cfg = cfg
+    pch1 = _FakePayloadChannel()
+    actor._payload_channels = [pch1]
+    res1 = actor._assemble_delivery(delivery)
+    assert res1.num_sequence == 1
+    assert res1.input_ids == [[10, 11, 20, 21, 30, 31, 40, 41, 42]]
+    assert res1.prompt_lengths == [2]
+    assert res1.response_lengths == [7]
+    assert res1.response_mask == [[True, True, False, False, True, True, True]]
+    assert res1.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3, -0.4, -0.5]]
+    assert pch1.removed == [("g7", True)]
+
+    # 2. assembly.receive_rollout_result path must match identically
+    pch2 = _FakePayloadChannel()
+    res2 = receive_rollout_result(_FakeInputChannel(), [pch2], cfg)
+    assert res2.num_sequence == 1
+    assert res2.input_ids == res1.input_ids
+    assert res2.response_mask == res1.response_mask
+    assert res2.rollout_logprobs == res1.rollout_logprobs
+
+
+def test_ragged_model_inputs_keeps_aligned_mode_for_dummy_only_microbatch(monkeypatch):
+    """Dummy-only microbatches (multi_modal_inputs=[None, None]) under aligned mode must stay
+    on ragged_multimodal_inputs rather than falling back to REPLAY_FORMAT ragged_qwen_vl_inputs."""
+    from omegaconf import OmegaConf
+    import rlinf.hybrid_engines.megatron.multimodal_inputs as mm_in_mod
+    from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
+
+    called = {}
+
+    def _fake_ragged_mm(batch, model, rows, *, aligned_mode=True):
+        called["aligned_mode"] = aligned_mode
+        called["num_rows"] = len(rows)
+        return {"input_ids": rows[0].unsqueeze(0), "mm_token_type_ids": None}
+
+    monkeypatch.setattr(mm_in_mod, "ragged_multimodal_inputs", _fake_ragged_mm)
+
+    worker = DynamicMegatronBatchMixin()
+    worker.cfg = OmegaConf.create(
+        {"rollout": {"rollout_backend": "sglang", "sglang": {"align_multimodal_inputs": True}}}
+    )
+    batch = {
+        "input_ids": [torch.zeros(16, dtype=torch.long), torch.zeros(16, dtype=torch.long)],
+        "multi_modal_inputs": [None, None],
+    }
+    with worker.ragged_model_inputs(
+        batch,
+        model=object(),
+        input_ids=torch.zeros((1, 32), dtype=torch.long),
+        position_ids=None,
+        packed_params=object(),
+    ) as inputs:
+        assert "mm_token_type_ids" in inputs
+
+    assert called == {"aligned_mode": True, "num_rows": 2}
+
+
+def test_160gpu_yaml_megatron_fusion_and_ddp_overrides_wired():
+    """Verify 160-GPU Stage-1 YAML places Megatron fusion under actor.model and DDP overlap under actor.optim."""
+    from pathlib import Path
+    from omegaconf import OmegaConf
+
+    cfg_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_160gpu_session_mtp.yaml"
+    )
+    raw = OmegaConf.load(cfg_path)
+    assert "override_transformer_config" not in raw.actor.model
+    assert "override_ddp_config" not in raw.actor.model
+    assert raw.actor.model.bias_activation_fusion is True
+    assert raw.actor.model.masked_softmax_fusion is True
+    assert raw.actor.model.persist_layer_norm is True
+    assert raw.actor.model.bias_dropout_fusion is True
+    assert raw.actor.model.apply_rope_fusion is False
+    assert raw.actor.optim.overlap_grad_reduce is True
+    assert raw.actor.optim.overlap_param_gather is True
+
+
+def test_dynamic_batch_size_passes_balance_by_flops(monkeypatch):
+    """DynamicMegatronBatchMixin.run_forward_backward must enable FLOP-weighted dynamic packing."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import rlinf.workers.megatron_worker as mw_mod
+
+    captured = {}
+
+    def _fake_split(**kwargs):
+        captured.update(kwargs)
+        return iter([{"input_ids": [torch.zeros(8, dtype=torch.long)]}]), 64, 1, [[0]]
+
+    monkeypatch.setattr(mw_mod, "clear_memory", lambda: None)
+    monkeypatch.setattr(mw_mod, "split_dynamic_batch_size", _fake_split)
+    monkeypatch.setattr(
+        mw_mod,
+        "get_forward_backward_func",
+        lambda: (lambda **kwargs: [{"actor/final_loss": torch.tensor(0.0)}]),
+    )
+    monkeypatch.setattr(mw_mod.parallel_state, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(mw_mod.parallel_state, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mw_mod.parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: None)
+
+    worker = mw_mod.DynamicMegatronBatchMixin()
+    worker.enable_dynamic_batch_size = True
+    worker.max_tokens_per_mbs = 32768
+    worker.transformer_config = SimpleNamespace(
+        microbatch_group_size_per_vp_stage=1,
+        hidden_size=5120,
+        ffn_hidden_size=17408,
+        num_attention_heads=24,
+        kv_channels=256,
+        linear_attention_freq=4,
+    )
+    worker.cfg = SimpleNamespace(actor={"model": {"model_type": "qwen3_5"}})
+    worker.use_profiler = False
+    worker.model = [object()]
+    worker.log_debug = lambda _msg: None
+    worker.data_iterator_context = lambda it: nullcontext(it)
+    worker.get_forward_step_func = lambda: (lambda *_a, **_kw: None)
+    worker._process_fwd_bwd_outputs = lambda out, _fo: out
+
+    worker.run_forward_backward(
+        {"input_ids": [torch.zeros(16, dtype=torch.long)]}, forward_only=False
+    )
+    assert captured["balance_by_flops"] is True
+    assert captured["flop_hidden_coeff"] == worker._flop_hidden_coeff()

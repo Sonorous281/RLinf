@@ -1510,9 +1510,12 @@ class DynamicMegatronBatchMixin:
 
     def ragged_model_inputs(self, batch, model, input_ids, position_ids, packed_params):
         if "multi_modal_inputs" in batch:
+            from rlinf.config import rollout_aligns_multimodal_inputs
             from rlinf.utils.multimodal import has_aligned_mm_token_type_ids
 
-            if has_aligned_mm_token_type_ids(batch.get("multi_modal_inputs")):
+            if has_aligned_mm_token_type_ids(
+                batch.get("multi_modal_inputs")
+            ) or rollout_aligns_multimodal_inputs(getattr(self, "cfg", None)):
                 from rlinf.hybrid_engines.megatron.multimodal_inputs import (
                     ragged_multimodal_inputs,
                 )
@@ -1719,6 +1722,8 @@ class DynamicMegatronBatchMixin:
                         // alignment
                         * alignment
                     ),
+                    balance_by_flops=True,
+                    flop_hidden_coeff=self._flop_hidden_coeff(),
                 )
             )
         else:

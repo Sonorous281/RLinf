@@ -418,6 +418,7 @@ class MegatronModelManager:
                 "recompute_modules",
                 "persist_layer_norm",
                 "bias_activation_fusion",
+                "bias_dropout_fusion",
                 "masked_softmax_fusion",
                 "apply_rope_fusion",
                 "fp8",

@@ -169,12 +169,11 @@ actor:
   multimodal:
     prefetch_batches: 0
   model:
-    override_transformer_config:
-      bias_activation_fusion: true
-      masked_softmax_fusion: true
-      persist_layer_norm: true
-      bias_dropout_fusion: true
-      apply_rope_fusion: false
-    override_ddp_config:
-      overlap_grad_reduce: true
-      overlap_param_gather: true
+    bias_activation_fusion: true
+    masked_softmax_fusion: true
+    persist_layer_norm: true
+    bias_dropout_fusion: true
+    apply_rope_fusion: false
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
