@@ -2671,6 +2671,39 @@ def _validate_async_agent_cfg(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
         )
+    group_size = int(cfg.algorithm.get("group_size", 1))
+    max_inflight_episodes = cfg.rollout_buffer.get("max_inflight_episodes", None)
+    if max_inflight_episodes is not None:
+        if isinstance(max_inflight_episodes, bool) or not isinstance(
+            max_inflight_episodes, int
+        ):
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes must be an int or null, "
+                f"found {max_inflight_episodes!r}."
+            )
+        if max_inflight_episodes < group_size:
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes ({max_inflight_episodes}) "
+                f"must be >= algorithm.group_size ({group_size})."
+            )
+    raw_ep_per_task = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+    if raw_ep_per_task is not None:
+        if not isinstance(raw_ep_per_task, (dict, DictConfig)):
+            raise ValueError(
+                "rollout_buffer.max_inflight_episodes_per_task must be a mapping "
+                f"of task -> int, found {type(raw_ep_per_task).__name__}."
+            )
+        for task_k, ep_cap in raw_ep_per_task.items():
+            if isinstance(ep_cap, bool) or not isinstance(ep_cap, int):
+                raise ValueError(
+                    f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}] "
+                    f"must be an int, found {ep_cap!r}."
+                )
+            if ep_cap < group_size:
+                raise ValueError(
+                    f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}]="
+                    f"{ep_cap} must be >= algorithm.group_size ({group_size})."
+                )
     rollout_batch_size = cfg.data.get("rollout_batch_size", None)
     if rollout_batch_size is not None and (
         cfg.rollout_buffer.max_buffered_groups < rollout_batch_size

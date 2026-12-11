@@ -52,6 +52,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
 )
 from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
+    DEFAULT_FLOP_HIDDEN_COEFF,
     get_iterator_k_split,
     get_last_rank,
     get_reverse_idx,
@@ -467,6 +468,11 @@ class MegatronWorker(MegatronModelManager, Worker):
         clear_memory()
         if self.enable_dynamic_batch_size:
             # Enable dynamic batch sizing
+            flop_coeff = (
+                self._flop_hidden_coeff()
+                if hasattr(self, "_flop_hidden_coeff")
+                else DEFAULT_FLOP_HIDDEN_COEFF
+            )
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
@@ -474,6 +480,8 @@ class MegatronWorker(MegatronModelManager, Worker):
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
                     max_tokens_per_mbs=self.max_tokens_per_mbs,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
+                    balance_by_flops=True,
+                    flop_hidden_coeff=flop_coeff,
                 )
             )
         else:
@@ -1569,7 +1577,11 @@ class DynamicMegatronBatchMixin:
                     result.extra_fields_train["source_dp"] = [
                         parallel_state.get_data_parallel_rank()
                     ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
+            if (
+                not channel.is_local
+                and self.enable_dp_load_balance
+                and getattr(self, "_balance_groups_in_get_step_batch", True)
+            ):
                 with self.worker_timer("ragged_dp_balance"):
                     results = balance_rollout_groups(
                         results, parallel_state.get_data_parallel_group()
@@ -1596,6 +1608,44 @@ class DynamicMegatronBatchMixin:
             self.cfg.algorithm.group_size,
         )
         return batch, results
+
+    def _flop_hidden_coeff(self) -> int:
+        """Estimate linear-to-quadratic crossover ``a`` in ``a * S + S^2``.
+
+        For dense causal Transformers, per-layer dense FLOPs scale as
+        ``2 * h * (4 * h + 3 * ffn) * S`` while causal attention scales as
+        ``2 * q_dim * S^2``, giving ``a = h * (4 * h + 3 * ffn) / q_dim``.
+        Hybrid linear-attention models (e.g. Qwen3.5/3.8 3:1 GDN + FullAttn)
+        have sparser full-attention layers, scaling ``a`` proportionally so
+        quadratic cost is not over-weighted relative to linear MLP/GDN layers.
+        """
+        tc = getattr(self, "transformer_config", None)
+        if tc is None:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        h = int(getattr(tc, "hidden_size", 0) or 0)
+        ffn = int(getattr(tc, "ffn_hidden_size", 0) or 0)
+        n_heads = int(getattr(tc, "num_attention_heads", 0) or 0)
+        kv_ch = int(getattr(tc, "kv_channels", 0) or 0)
+        q_dim = (n_heads * kv_ch) if (n_heads > 0 and kv_ch > 0) else h
+        if h <= 0 or q_dim <= 0:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        if ffn <= 0:
+            ffn = 4 * h
+        base_a = (h * (4 * h + 3 * ffn)) / q_dim
+        is_hybrid = bool(
+            getattr(tc, "linear_num_value_heads", None)
+            or getattr(tc, "linear_attention_freq", None)
+            or str(
+                getattr(
+                    getattr(self, "cfg", None), "actor", {}
+                ).get("model", {}).get("model_type", "")
+            )
+            == "qwen3_5"
+        )
+        if is_hybrid:
+            freq = int(getattr(tc, "linear_attention_freq", 4) or 4)
+            base_a *= max(freq, 1)
+        return max(int(base_a), 1)
 
     def _dummy_row_len(self) -> int:
         cp_size = parallel_state.get_context_parallel_world_size()

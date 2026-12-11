@@ -928,6 +928,19 @@ class DiscardedGroup:
 
 
 @dataclass(kw_only=True)
+class TrajectoryFinished:
+    """Notification that one trajectory in an in-flight group has finished.
+
+    Emitted by the session server on early per-trajectory close so the rollout
+    buffer can release its active-episode admission slot without waiting for
+    straggler trajectories in the same group.
+    """
+
+    group_id: int
+    traj_index: int
+
+
+@dataclass(kw_only=True)
 class GroupDelivery:
     """Message the rollout buffer puts on the actor's channel when the
     session server is enabled.

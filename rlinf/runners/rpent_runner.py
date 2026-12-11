@@ -114,6 +114,8 @@ def validate_sim_pool_capacity(
     group_size: int,
     num_agent_workers: int,
     episodes_per_worker: int | None,
+    max_inflight_episodes: int | None = None,
+    max_inflight_episodes_per_task: dict[str, int] | None = None,
     fetch_health=None,
 ) -> dict[str, dict[str, Any]]:
     """Fail fast if resident simulator workers or client concurrency throttle oversampling."""
@@ -129,13 +131,36 @@ def validate_sim_pool_capacity(
     demands: list[tuple[str, str, int]] = []
     if simulators:
         for name, spec in simulators.items():
-            demands.append((name, spec.endpoint, spec.sampling_groups * group_size))
+            nominal = spec.sampling_groups * group_size
+            cap = None
+            if (
+                max_inflight_episodes_per_task
+                and name in max_inflight_episodes_per_task
+            ):
+                cap = int(max_inflight_episodes_per_task[name])
+            if max_inflight_episodes is not None:
+                cap = (
+                    int(max_inflight_episodes)
+                    if cap is None
+                    else min(cap, int(max_inflight_episodes))
+                )
+            required = min(nominal, cap) if cap is not None else nominal
+            demands.append((name, spec.endpoint, required))
     elif default_endpoint:
-        demands.append(
-            ("default", default_endpoint.rstrip("/"), sampling_groups * group_size)
+        nominal = sampling_groups * group_size
+        required = (
+            min(nominal, int(max_inflight_episodes))
+            if max_inflight_episodes is not None
+            else nominal
         )
+        demands.append(("default", default_endpoint.rstrip("/"), required))
 
-    total_required = sampling_groups * group_size
+    total_nominal = sampling_groups * group_size
+    total_required = (
+        min(total_nominal, int(max_inflight_episodes))
+        if max_inflight_episodes is not None
+        else total_nominal
+    )
     if episodes_per_worker is not None and episodes_per_worker > 0:
         max_groups_per_worker = math.ceil(sampling_groups / max(num_agent_workers, 1))
         per_worker_required = max_groups_per_worker * group_size
@@ -792,6 +817,13 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
             )
         else:
             sampling_groups = max_inflight
+        rb = self.cfg.get("rollout_buffer") or {}
+        max_inflight_episodes = rb.get("max_inflight_episodes")
+        max_inflight_episodes_per_task = rb.get("max_inflight_episodes_per_task")
+        if max_inflight_episodes_per_task is not None:
+            max_inflight_episodes_per_task = {
+                str(k): int(v) for k, v in dict(max_inflight_episodes_per_task).items()
+            }
         validate_sim_pool_capacity(
             simulators=self.simulators,
             default_endpoint=rpent.get("remote_toolkit_endpoint"),
@@ -801,6 +833,12 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
                 self.component_placement.get_hardware_ranks("agentloop")
             ),
             episodes_per_worker=int(ep_limit) if ep_limit is not None else None,
+            max_inflight_episodes=(
+                int(max_inflight_episodes)
+                if max_inflight_episodes is not None
+                else None
+            ),
+            max_inflight_episodes_per_task=max_inflight_episodes_per_task,
         )
 
     def _on_step_logged(
