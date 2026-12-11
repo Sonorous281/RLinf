@@ -641,14 +641,6 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/admission_wait_inflight_limit"] = (
                     buffer_metrics["admission_wait_inflight_limit"]
                 )
-                if "admission_wait_age_guard" in buffer_metrics:
-                    rollout_metrics["rollout/buffer/admission_wait_age_guard"] = (
-                        buffer_metrics["admission_wait_age_guard"]
-                    )
-                if "aging_inflight_groups" in buffer_metrics:
-                    rollout_metrics["rollout/buffer/aging_inflight_groups"] = (
-                        buffer_metrics["aging_inflight_groups"]
-                    )
                 rollout_metrics["rollout/buffer/dropped_groups"] = buffer_metrics[
                     "dropped_groups"
                 ]

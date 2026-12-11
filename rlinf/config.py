@@ -3038,28 +3038,6 @@ def _validate_async_agent_cfg(
             f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
         )
-    max_inflight_age = cfg.rollout_buffer.get("max_inflight_age", None)
-    if max_inflight_age is not None:
-        if (
-            isinstance(max_inflight_age, bool)
-            or not isinstance(max_inflight_age, int)
-            or max_inflight_age < 1
-        ):
-            raise ValueError(
-                "rollout_buffer.max_inflight_age must be an int >= 1 "
-                f"or null, found {max_inflight_age!r}."
-            )
-    max_token_staleness = cfg.algorithm.get("max_token_staleness", None)
-    if max_token_staleness is not None:
-        if (
-            isinstance(max_token_staleness, bool)
-            or not isinstance(max_token_staleness, int)
-            or max_token_staleness < 0
-        ):
-            raise ValueError(
-                "algorithm.max_token_staleness must be an int >= 0 or null, "
-                f"found {max_token_staleness!r}."
-            )
     if (
         max_actor_accept_staleness is not None
         and rollout_batch_size is not None

@@ -365,77 +365,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         return forward_output_and_loss_func
 
-    @staticmethod
-    def _apply_max_token_staleness_mask(
-        batch: DynamicActorBatch,
-        rollout_results: list[DynamicRolloutResult],
-        version: Optional[int],
-        max_token_staleness: Optional[int],
-    ) -> tuple[int, int]:
-        """Mask response tokens whose generating policy version exceeds ``max_token_staleness``.
-
-        Supports both exact per-token ``rollout_weight_versions`` (when
-        ``rollout.record_token_weight_versions=True``) and per-row
-        ``version_end`` fallback. Tokens remain in ``input_ids`` as context
-        while their ``response_mask`` entries are zeroed so stale off-policy
-        prefixes contribute no gradient.
-        """
-        if version is None or max_token_staleness is None:
-            return 0, 0
-        response_masks = batch.get("response_mask")
-        if not response_masks:
-            return 0, 0
-        masked_tokens = 0
-        total_tokens = 0
-        row_idx = 0
-        for res in rollout_results:
-            if res is None:
-                continue
-            extra_turn = getattr(res, "extra_fields_turn", None) or {}
-            token_versions_rows = extra_turn.get("rollout_weight_versions")
-            version_ends = getattr(res, "version_end", None)
-            for turn_idx in range(res.num_sequence):
-                if row_idx >= len(response_masks):
-                    break
-                mask = response_masks[row_idx]
-                row_idx += 1
-                active_positions = mask.nonzero(as_tuple=True)[0]
-                n_active = int(active_positions.numel())
-                total_tokens += n_active
-                if n_active == 0:
-                    continue
-                if token_versions_rows is not None and token_versions_rows[turn_idx] is not None:
-                    tok_vers = token_versions_rows[turn_idx]
-                    if len(tok_vers) == n_active:
-                        stale = torch.tensor(
-                            [version - int(v) > max_token_staleness for v in tok_vers],
-                            dtype=torch.bool,
-                            device=mask.device,
-                        )
-                        if stale.any():
-                            masked_tokens += int(stale.sum().item())
-                            mask[active_positions[stale]] = False
-                        continue
-                    prompt_len = int(res.prompt_lengths[turn_idx])
-                    resp_len = int(res.response_lengths[turn_idx])
-                    if len(tok_vers) == resp_len:
-                        stale_span = torch.tensor(
-                            [version - int(v) > max_token_staleness for v in tok_vers],
-                            dtype=torch.bool,
-                            device=mask.device,
-                        )
-                        before = int(mask[prompt_len : prompt_len + resp_len].sum().item())
-                        mask[prompt_len : prompt_len + resp_len] &= ~stale_span
-                        after = int(mask[prompt_len : prompt_len + resp_len].sum().item())
-                        masked_tokens += before - after
-                        continue
-                if version_ends is not None and turn_idx < len(version_ends):
-                    v_end = version_ends[turn_idx]
-                    if v_end is not None and version - int(v_end) > max_token_staleness:
-                        masked_tokens += n_active
-                        mask.fill_(False)
-        return masked_tokens, total_tokens
-
     def prepare_step_batch(
         self,
         input_channel: Channel,
@@ -498,10 +427,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
-        max_token_staleness = self.cfg.algorithm.get("max_token_staleness", None)
-        _stale_masked, _stale_total = self._apply_max_token_staleness_mask(
-            batch, rollout_results, version, max_token_staleness
-        )
         batch["loss_scales"] = [
             mask.to(dtype=torch.float32) for mask in batch["response_mask"]
         ]
@@ -702,13 +627,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 device=_phase_device,
             )
             _tok_sums = torch.tensor(
-                [
-                    _local_tok_sum,
-                    _local_quad_sum,
-                    _local_resp_tok_sum,
-                    float(_stale_masked),
-                    float(_stale_total),
-                ],
+                [_local_tok_sum, _local_quad_sum, _local_resp_tok_sum],
                 dtype=torch.float64,
                 device=_phase_device,
             )
@@ -723,23 +642,17 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 torch.distributed.all_reduce(
                     _tok_sums, op=torch.distributed.ReduceOp.SUM, group=dp_group
                 )
-            extra_step_metrics = {
-                f"{role}/phase/get_batch_s": _phase_max[0].item(),
-                f"{role}/phase/prep_adv_s": _phase_max[1].item(),
-                f"{role}/phase/onload_s": _phase_max[2].item(),
-                f"{role}/phase/gather_weights_s": _phase_max[3].item(),
-                f"{role}/train_total_tokens": _tok_sums[0].item(),
-                f"{role}/train_quad_seqlen_sum": _tok_sums[1].item(),
-                f"{role}/train_resp_tokens": _tok_sums[2].item(),
-            }
-            if max_token_staleness is not None:
-                stale_total_global = _tok_sums[4].item()
-                extra_step_metrics[f"{role}/stale_token_masked_ratio"] = (
-                    _tok_sums[3].item() / stale_total_global
-                    if stale_total_global > 0
-                    else 0.0
-                )
-            training_metrics_list[-1].update(extra_step_metrics)
+            training_metrics_list[-1].update(
+                {
+                    f"{role}/phase/get_batch_s": _phase_max[0].item(),
+                    f"{role}/phase/prep_adv_s": _phase_max[1].item(),
+                    f"{role}/phase/onload_s": _phase_max[2].item(),
+                    f"{role}/phase/gather_weights_s": _phase_max[3].item(),
+                    f"{role}/train_total_tokens": _tok_sums[0].item(),
+                    f"{role}/train_quad_seqlen_sum": _tok_sums[1].item(),
+                    f"{role}/train_resp_tokens": _tok_sums[2].item(),
+                }
+            )
 
         if fixed_ppo_targets:
             clear_memory()

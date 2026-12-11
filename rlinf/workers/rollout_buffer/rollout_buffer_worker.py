@@ -111,10 +111,6 @@ class RolloutBuffer:
         self.max_inflight_episodes: Optional[int] = (
             None if raw_max_ep is None else int(raw_max_ep)
         )
-        raw_max_age = cfg.rollout_buffer.get("max_inflight_age", None)
-        self.max_inflight_age: Optional[int] = (
-            None if raw_max_age is None else int(raw_max_age)
-        )
         if (
             self.max_inflight_episodes is not None
             and self.max_inflight_episodes < self.group_size
@@ -164,7 +160,6 @@ class RolloutBuffer:
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
-            "age_guard": 0.0,
         }
         # The wait currently in progress (start time and block reason),
         # None while admission is not suspended. get_step_metrics charges
@@ -432,12 +427,10 @@ class RolloutBuffer:
     def set_loaded_versions(self, versions: dict[int, int]):
         """Record the version each rollout instance has loaded.
 
-        Used by release-time staleness checks, age-guard admission control,
-        and the loaded-version metrics.
+        Used by release-time staleness checks and the loaded-version
+        metrics; admission does not depend on the loaded versions.
         """
         self.loaded_versions = dict(versions)
-        if self.max_inflight_age is not None:
-            self._admission_event.set()
 
     def _min_loaded_version(self) -> int:
         return min(self.loaded_versions.values())
@@ -472,56 +465,6 @@ class RolloutBuffer:
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
 
-    def _all_task_floors_covered(self) -> bool:
-        """Return whether every task's min_groups_per_task is covered in-flight or buffered."""
-        for task_name, floor in self.min_groups_per_task.items():
-            if floor > 0 and (
-                self._task_buffered(task_name) + self._task_inflight(task_name) < floor
-            ):
-                return False
-        return True
-
-    def _live_capacity_covers_batch(self) -> bool:
-        """Return whether buffered + in-flight groups can fill a batch under task caps.
-
-        Mirrors :meth:`can_release` so the age guard never pauses admission
-        when the remaining capacity needed for the next batch belongs to tasks
-        whose per-task quota is not yet covered.
-        """
-        if not self._all_task_floors_covered():
-            return False
-        if self.max_groups_per_task:
-            capped_live = sum(
-                min(
-                    self._task_buffered(task_name) + self._task_inflight(task_name),
-                    self.max_groups_per_task.get(task_name, self.rollout_batch_size),
-                )
-                for task_name in self.tasks
-            )
-            return capped_live >= self.rollout_batch_size
-        return (
-            self.inflight_groups() + self._buffered_groups()
-            >= self.rollout_batch_size
-        )
-
-    def aging_inflight_groups(self, min_age: int = 1) -> int:
-        """Count in-flight groups issued at least ``min_age`` versions behind min loaded."""
-        if not self.loaded_versions:
-            return 0
-        current_version = self._min_loaded_version()
-        aging = 0
-        for group_id, task_name in self.group_tasks.items():
-            task = self.tasks.get(task_name)
-            if task is None:
-                continue
-            issue_version = task["issue_versions"].get(group_id)
-            if (
-                issue_version is not None
-                and current_version - issue_version >= min_age
-            ):
-                aging += 1
-        return aging
-
     def _admission_block_reason(self) -> Optional[str]:
         """Why admission is blocked right now, or None when it is not.
 
@@ -531,12 +474,6 @@ class RolloutBuffer:
         in-flight groups too: they enter the buffer on completion, so
         `buffer_full` means the buffer would be full once every in-flight
         group finishes.
-
-        When ``max_inflight_age`` is configured, admission pauses whenever any
-        in-flight group lags at least ``max_inflight_age`` versions behind the
-        loaded policy — only while the current live pool can already satisfy a
-        full batch under ``min_groups_per_task`` and ``max_groups_per_task``
-        quotas (same quota math as :meth:`can_release`).
         """
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
@@ -545,15 +482,10 @@ class RolloutBuffer:
             and self.active_episodes() + self.group_size > self.max_inflight_episodes
         ):
             return "inflight_limit"
-        total_live = self.inflight_groups() + self._buffered_groups()
-        if total_live >= self.max_buffered_groups:
-            return "buffer_full"
-        if (
-            self.max_inflight_age is not None
-            and self._live_capacity_covers_batch()
-            and self.aging_inflight_groups(self.max_inflight_age) > 0
+        if self.inflight_groups() + self._buffered_groups() >= (
+            self.max_buffered_groups
         ):
-            return "age_guard"
+            return "buffer_full"
         return None
 
     async def wait_for_admission_slot(self):
@@ -1027,10 +959,6 @@ class RolloutBuffer:
                 if window > 0
                 else 0.0
             ),
-            "admission_wait_age_guard": (
-                self._step_admission_wait["age_guard"] / window if window > 0 else 0.0
-            ),
-            "aging_inflight_groups": self.aging_inflight_groups(1),
             "repeatedly_dropped_prompts": sum(
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
@@ -1056,7 +984,6 @@ class RolloutBuffer:
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
-            "age_guard": 0.0,
         }
         self._step_batch_issue_versions = 0
         self._step_batch_oldest_issue_version_ratio = 0.0
