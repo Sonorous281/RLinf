@@ -131,6 +131,8 @@ def _resolve_output_layer(module: torch.nn.Module) -> torch.nn.Module:
     A vision-language wrapper keeps its language model -- and that model's
     output layer -- one level down.
     """
+    while hasattr(module, "module"):
+        module = module.module
     layer = getattr(module, "output_layer", None)
     if layer is None:
         layer = getattr(getattr(module, "language_model", None), "output_layer", None)

@@ -124,6 +124,105 @@ def extract_selected_fields(cfg: DictConfig) -> DictConfig:
     return OmegaConf.create(result)
 
 
+def _init_megatron_run_config(args) -> None:
+    """Register Megatron-LM >=0.22 ``PretrainConfigContainer`` when supported.
+
+    Megatron-LM 0.22 migrated timers, checkpointing, RNG, and scheduler helpers
+    from ``get_args()`` to ``get_run_config()``. Legacy Megatron-LM (<0.22)
+    does not expose ``set_run_config`` and is unaffected.
+    """
+    try:
+        from megatron.training import global_vars as _mg_gv
+    except ImportError:
+        return
+    set_run_config = getattr(_mg_gv, "set_run_config", None)
+    if set_run_config is None:
+        return
+    if getattr(_mg_gv, "_GLOBAL_RUN_CONFIG", None) is not None:
+        return
+
+    import dataclasses
+
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig
+    from megatron.training.config import (
+        CheckpointConfig,
+        DistributedInitConfig,
+        LoggerConfig,
+        PretrainConfigContainer,
+        ProfilingConfig,
+        RerunStateMachineConfig,
+        RLConfig,
+        RNGConfig,
+        SchedulerConfig,
+        TokenizerConfig,
+        TrainingConfig,
+    )
+    from omegaconf.listconfig import ListConfig
+
+    def _from_args(cls):
+        kwargs = {}
+        for f in dataclasses.fields(cls):
+            if not f.init:
+                continue
+            if hasattr(args, f.name):
+                val = getattr(args, f.name)
+                if val is not None:
+                    if isinstance(val, (DictConfig, ListConfig)):
+                        val = OmegaConf.to_container(val, resolve=True)
+                    kwargs[f.name] = val
+        return cls(**kwargs)
+
+    train_cfg = _from_args(TrainingConfig)
+    gbs = int(getattr(args, "global_batch_size", None) or 1)
+    if train_cfg.train_iters is None and train_cfg.train_samples is None:
+        train_cfg.train_iters = int(
+            getattr(args, "lr_decay_iters", None)
+            or getattr(args, "train_iters", None)
+            or 1000
+        )
+
+    optim_cfg = _from_args(OptimizerConfig)
+    sched_cfg = _from_args(SchedulerConfig)
+    decay_iters = int(
+        getattr(args, "lr_decay_iters", None) or train_cfg.train_iters or 1000
+    )
+    warmup_iters = int(getattr(args, "lr_warmup_iters", None) or 0)
+    if getattr(sched_cfg, "lr_decay_steps", None) is None:
+        sched_cfg.lr_decay_steps = decay_iters * gbs
+    if getattr(sched_cfg, "lr_warmup_steps", None) is None:
+        sched_cfg.lr_warmup_steps = warmup_iters * gbs
+    if getattr(sched_cfg, "start_weight_decay", None) is None:
+        sched_cfg.start_weight_decay = float(getattr(args, "weight_decay", 0.0) or 0.0)
+    if getattr(sched_cfg, "end_weight_decay", None) is None:
+        sched_cfg.end_weight_decay = float(getattr(args, "weight_decay", 0.0) or 0.0)
+    if getattr(sched_cfg, "wd_incr_steps", None) is None:
+        sched_cfg.wd_incr_steps = max(1, int(sched_cfg.lr_decay_steps or decay_iters * gbs))
+
+    run_cfg = PretrainConfigContainer(
+        train=train_cfg,
+        model=None,  # populated with bridge.get_model_config() during model setup
+        optimizer=optim_cfg,
+        scheduler=sched_cfg,
+        ddp=_from_args(DistributedDataParallelConfig),
+        dist=_from_args(DistributedInitConfig),
+        rng=_from_args(RNGConfig),
+        logger=_from_args(LoggerConfig),
+        checkpoint=_from_args(CheckpointConfig),
+        profiling=_from_args(ProfilingConfig),
+        tokenizer=_from_args(TokenizerConfig),
+        rl=_from_args(RLConfig),
+        rerun_state_machine=_from_args(RerunStateMachineConfig),
+    )
+    set_run_config(run_cfg)
+    set_train_state = getattr(_mg_gv, "_set_train_state", None)
+    if (
+        callable(set_train_state)
+        and getattr(_mg_gv, "_GLOBAL_TRAIN_STATE", None) is None
+    ):
+        set_train_state()
+
+
 def set_megatron_args(cfg):
     args = extract_selected_fields(cfg)
 
@@ -151,6 +250,7 @@ def set_megatron_args(cfg):
     args.perform_rl_step = True
 
     set_args(args)
+    _init_megatron_run_config(args)
 
     return args
 

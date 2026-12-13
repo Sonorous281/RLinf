@@ -236,10 +236,14 @@ class SGLangWorker(Worker):
                 self._cfg_rollout.sglang.get("speculative_algorithm") is not None
                 and not self._cfg_rollout.get("sync_mtp", False)
             )
+            has_unsynced_frozen_weights = (
+                self._cfg_rollout.model.get("model_type") == "qwen4_moe"
+            )
             if (
                 self._cfg_rollout.validate_weight
                 or validate_weight_first_sync
                 or independent_draft
+                or has_unsynced_frozen_weights
             ):
                 load_format = "auto"
         else:
@@ -257,12 +261,20 @@ class SGLangWorker(Worker):
         if enable_weights_cpu_backup:
             load_format = "auto"
 
+        import secrets
+
         version_dependent_defaults: dict[str, Any] = {
             "moe_dp_size": sglang_cfg.get("moe_dp_size", 1),
             "moe_a2a_backend": sglang_cfg.get("moe_a2a_backend", None),
             "enable_deterministic_inference": sglang_cfg.get(
                 "enable_deterministic_inference", False
             ),
+            "enable_dp_attention": sglang_cfg.get("enable_dp_attention", False),
+            # SGLang >= 0.5.23 gates /update_weight_version and other control routes
+            # behind ADMIN_FORCE auth (requiring --admin-api-key). Generate a per-worker
+            # ephemeral Bearer key when unset; NORMAL routes (/generate, /health) stay open.
+            "admin_api_key": sglang_cfg.get("admin_api_key", None)
+            or secrets.token_urlsafe(24),
             "nccl_port": self.acquire_free_port(),
         }
 
@@ -285,7 +297,6 @@ class SGLangWorker(Worker):
             # dense MLP layers. All fall back to sglang's own defaults, so
             # non-DPA configs are unaffected.
             "dp_size": sglang_cfg.get("dp_size", 1),
-            "enable_dp_attention": sglang_cfg.get("enable_dp_attention", False),
             "enable_dp_lm_head": sglang_cfg.get("enable_dp_lm_head", False),
             "moe_dense_tp_size": sglang_cfg.get("moe_dense_tp_size", None),
             "mem_fraction_static": self._cfg_rollout.gpu_memory_utilization,

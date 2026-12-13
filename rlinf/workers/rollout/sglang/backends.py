@@ -322,8 +322,14 @@ class SGLangServerBackend(RolloutBackend):
         # advertises its node IP, and a client connecting to that IP
         # presents it as the TCP peer, which the whitelist rejects on
         # the /rlinf/* control routes.
+        admin_api_key = self._server_args.get("admin_api_key")
+        default_headers = (
+            {"Authorization": f"Bearer {admin_api_key}"} if admin_api_key else None
+        )
         self._client = InferenceHTTPClient(
-            self._process.get_control_url(), keepalive_timeout=4.0
+            self._process.get_control_url(),
+            keepalive_timeout=4.0,
+            default_headers=default_headers,
         )
         await self._client.async_run_task_method(
             io_struct.TaskMethodInput(

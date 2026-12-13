@@ -1014,16 +1014,20 @@ class AsyncAgentRunner(AgentRunner):
             str(model_cfg.get("model_type", "")) if model_cfg is not None else ""
         )
         hf_mt = str(hf_text.get("model_type", ""))
-        is_qwen35 = actor_mt == "qwen3_5" or hf_mt.startswith("qwen3_5")
+        is_qwen_hybrid = (
+            actor_mt in ("qwen3_5", "qwen4_moe")
+            or hf_mt.startswith("qwen3_5")
+            or hf_mt.startswith("qwen4")
+        )
         layer_types = hf_text.get("layer_types")
         if isinstance(layer_types, list) and len(layer_types) == L:
             l_full_attn = sum(1 for lt in layer_types if lt == "full_attention")
-        elif is_qwen35:
+        elif is_qwen_hybrid:
             interval = int(hf_text.get("full_attention_interval", 4) or 4)
             l_full_attn = L // max(interval, 1)
         else:
             l_full_attn = L
-        dims = (L, H, I, V, n_h, n_kv, head_dim, is_qwen35, l_full_attn)
+        dims = (L, H, I, V, n_h, n_kv, head_dim, is_qwen_hybrid, l_full_attn)
         self._cached_mfu_model_dims = dims
         return dims
 

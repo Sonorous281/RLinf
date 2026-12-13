@@ -36,6 +36,11 @@ class AgenticTokenizer:
 
     reasoning_parser: str | None = None
     tool_call_parser: str | None = None
+    # Whether detokenization for ChatCompletions parsing strips special tokens.
+    # Qwen4 marks <think>, </think>, <tool_call>, and </tool_call> as special
+    # tokens, so subclasses that rely on special-token delimiters override this
+    # to False (matching SGLang's OpenAI serving behavior).
+    skip_special_tokens_on_decode: bool = True
 
     def __init__(
         self,
@@ -428,12 +433,163 @@ class Qwen35AgenticTokenizer(AgenticTokenizer):
         return self.join_increment(prefix_ids, self.render_incremental(tool_messages))
 
 
+class Qwen4AgenticTokenizer(AgenticTokenizer):
+    """Qwen4 subclass (``Qwen4Tokenizer``, tiktoken-based with anti-injection).
+
+    Unlike Qwen3.5's Jinja template, ``Qwen4Tokenizer`` encodes literal control
+    strings (such as ``<think>``, ``</think>``, ``<|image_pad|>``, and
+    ``<|im_start|>``) inside message text as ordinary BPE tokens while encoding
+    protocol boundaries as special token IDs. Re-encoding the string returned
+    by ``apply_chat_template(..., tokenize=False)`` breaks that invariant and
+    causes token drift. Therefore every anchor probe and incremental render
+    operates directly on token IDs produced by ``apply_chat_template(...,
+    tokenize=True, return_dict=False)``.
+
+    In addition, Qwen4 marks ``<think>``, ``</think>``, ``<tool_call>``, and
+    ``</tool_call>`` as ``special=True``, so output decoding preserves special
+    tokens (``skip_special_tokens_on_decode = False``) to match SGLang's
+    ``qwen4`` reasoning and tool-call parsers.
+    """
+
+    reasoning_parser = "qwen4"
+    tool_call_parser = "qwen4"
+    skip_special_tokens_on_decode = False
+    _ANCHOR = "\x00rlinf-anchor\x00"
+    _ANCHOR_TURNS = (
+        {"role": "user", "content": "."},
+        {"role": "assistant", "content": _ANCHOR},
+    )
+    _THINKING_PROBE_TURNS = (
+        {"role": "user", "content": "."},
+        {"role": "assistant", "reasoning_content": ".", "content": _ANCHOR},
+    )
+
+    def __init__(
+        self,
+        tokenizer,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ):
+        merged = {"preserve_thinking": True, **(chat_template_kwargs or {})}
+        super().__init__(tokenizer, merged)
+        self._im_end_token_id = self.require_token_id("<|im_end|>")
+        self._anchor_ids = list(
+            self.apply_chat_template(
+                list(self._ANCHOR_TURNS),
+                tokenize=True,
+                add_generation_prompt=False,
+                return_dict=False,
+            )
+        )
+        # Locate the anchor turn's closing `<|im_end|>\n` purely in token-ID
+        # space so we never re-encode rendered text.
+        try:
+            im_end_pos = (
+                len(self._anchor_ids)
+                - 1
+                - self._anchor_ids[::-1].index(self._im_end_token_id)
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "Qwen4 chat template did not emit <|im_end|> in anchor turn."
+            ) from exc
+        self._end_of_turn_ids = self._anchor_ids[im_end_pos:]
+        self._anchor_content_tail = self._anchor_ids[max(0, im_end_pos - 4) :]
+
+        self._thinking_probe_ids = list(
+            self.apply_chat_template(
+                list(self._THINKING_PROBE_TURNS),
+                tokenize=True,
+                add_generation_prompt=False,
+                return_dict=False,
+            )
+        )
+        probe_user_ids = list(
+            self.apply_chat_template(
+                [*self._THINKING_PROBE_TURNS, {"role": "user", "content": "."}],
+                tokenize=True,
+                add_generation_prompt=False,
+                return_dict=False,
+            )
+        )
+        self._clears_thinking_on_user_turn = (
+            probe_user_ids[: len(self._thinking_probe_ids)] != self._thinking_probe_ids
+        )
+
+    @property
+    def clears_thinking_on_user_turn(self) -> bool:
+        return self._clears_thinking_on_user_turn
+
+    def clears_thinking_for(self, messages: list[dict]) -> bool:
+        if not super().clears_thinking_for(messages):
+            return False
+        rendered = list(
+            self.apply_chat_template(
+                [*self._THINKING_PROBE_TURNS, *messages],
+                tokenize=True,
+                add_generation_prompt=False,
+                return_dict=False,
+            )
+        )
+        return rendered[: len(self._thinking_probe_ids)] != self._thinking_probe_ids
+
+    def content_start_offset(
+        self, response_ids: list[int], prompt_ids: list[int] | None = None
+    ) -> int:
+        """Return index right after ``</think>`` when prompt opened reasoning.
+
+        Matches SGLang's ``Qwen4ReasoningDetector``: when thinking is off the
+        prompt closes ``<think></think>`` itself, so the response never opens a
+        reasoning block and content begins at offset 0.
+        """
+        if self.reasoning_end_token_id is None or not self.prompt_ends_in_reasoning(
+            prompt_ids
+        ):
+            return 0
+        try:
+            return response_ids.index(self.reasoning_end_token_id) + 1
+        except ValueError:
+            return 0
+
+    def render_incremental(self, tool_messages: list[dict]) -> list[int]:
+        """Render ``tool_messages`` + next assistant prompt directly as token IDs."""
+        full_ids = list(
+            self.apply_chat_template(
+                [*self._ANCHOR_TURNS, *tool_messages],
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=False,
+            )
+        )
+        if full_ids[: len(self._anchor_ids)] == self._anchor_ids:
+            return full_ids[len(self._anchor_ids) :]
+        if self.clears_thinking_for(tool_messages):
+            tail = self._anchor_content_tail
+            tail_len = len(tail)
+            for idx in range(len(full_ids) - tail_len + 1):
+                if full_ids[idx : idx + tail_len] == tail:
+                    return full_ids[idx + tail_len :]
+        raise ValueError("the chat template rewrote the anchor assistant turn")
+
+    def join_increment(
+        self, prefix_ids: list[int], increment_ids: list[int]
+    ) -> list[int]:
+        """Append an already-rendered increment over Qwen4's ``<|im_end|>\\n`` boundary."""
+        overlap = int(bool(prefix_ids) and prefix_ids[-1] == self._end_of_turn_ids[0])
+        return [*prefix_ids, *self._end_of_turn_ids[overlap:], *increment_ids]
+
+    def build_native_tool_response(
+        self, prefix_ids: list[int], tool_messages: list[dict]
+    ) -> list[int]:
+        return self.join_increment(prefix_ids, self.render_incremental(tool_messages))
+
+
 class AgenticTokenizerType(str, Enum):
     """Registry keys for get_agentic_tokenizer."""
 
     DEFAULT = "default"
     QWEN = "qwen"
     QWEN3_5 = "qwen3_5"
+    QWEN4 = "qwen4"
     GLM47 = "glm47"
 
 
@@ -441,6 +597,7 @@ AGENTIC_TOKENIZER_REGISTRY: dict[AgenticTokenizerType, type[AgenticTokenizer]] =
     AgenticTokenizerType.DEFAULT: AgenticTokenizer,
     AgenticTokenizerType.QWEN: QwenAgenticTokenizer,
     AgenticTokenizerType.QWEN3_5: Qwen35AgenticTokenizer,
+    AgenticTokenizerType.QWEN4: Qwen4AgenticTokenizer,
     AgenticTokenizerType.GLM47: GLMAgenticTokenizer,
 }
 
@@ -476,6 +633,7 @@ __all__ = [
     "AgenticTokenizer",
     "QwenAgenticTokenizer",
     "Qwen35AgenticTokenizer",
+    "Qwen4AgenticTokenizer",
     "GLMAgenticTokenizer",
     "AgenticTokenizerType",
     "get_agentic_tokenizer",

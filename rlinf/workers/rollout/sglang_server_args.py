@@ -393,6 +393,19 @@ def build_server_args(
             migrated = passthrough_items.pop(old_key)
             if migrated is not None and passthrough_items.get(new_key) is None:
                 passthrough_items[new_key] = migrated
+    # SGLang >= 0.5.23 (qwen4 / transformers 5.x) removed legacy image-processor toggles.
+    # Drop known removed fields when absent from the installed ServerArgs so inherited
+    # RPent configs stay portable across SGLang 0.5.12..0.6.0.
+    for removed_key in ("disable_fast_image_processor",):
+        if (
+            valid_fields
+            and removed_key in passthrough_items
+            and removed_key not in valid_fields
+        ):
+            passthrough_items.pop(removed_key)
+            log_info(
+                f"Ignoring rollout.sglang.{removed_key}: removed in installed SGLang ServerArgs."
+            )
     if valid_fields:
         unknown_keys = sorted(
             key for key in passthrough_items if key not in valid_fields

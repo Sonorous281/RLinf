@@ -98,6 +98,11 @@ class ReshardConfig:
     mm_enable_dp_encoder: bool = False
     """Whether each rollout vision encoder holds a full copy of its weights."""
 
+    skip_frozen_ple_weights: bool = False
+    """Whether to omit frozen PLE n-gram table weights and hash buffers during
+    Actor->Rollout resharding (e.g., Qwen4-MoE ~20B frozen PLE loaded directly
+    from HF disk by SGLang)."""
+
     @property
     def rollout_vision_tp_size(self) -> int:
         """Vision TP is one for DP encoders, otherwise it follows attention TP."""
@@ -121,6 +126,11 @@ class ReshardConfig:
             raise ValueError(
                 "Please specify the model_type, valid options are `qwen2.5` and `llama2`."
             )
+
+        if isinstance(self.vision_config, dict):
+            from types import SimpleNamespace
+
+            self.vision_config = SimpleNamespace(**self.vision_config)
 
         if self.convert_fn is None and self.reshard_weights_format != "mcore":
             self._convertor = get_mg2hf_convertor(self.model_type, self, strict=True)

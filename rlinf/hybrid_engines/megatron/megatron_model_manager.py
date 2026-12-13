@@ -366,15 +366,25 @@ class MegatronModelManager:
     def setup_mbridge_model_and_optimizer(self):
         # Init megatron bridge
         from megatron.bridge import AutoBridge
+
         try:
             from megatron.bridge.training.config import DistributedDataParallelConfig
         except ImportError:
             from megatron.core.distributed import DistributedDataParallelConfig
 
+        from .qwen4_bridge import register_qwen4_moe_bridge
+
+        register_qwen4_moe_bridge()
         self.bridge = AutoBridge.from_hf_pretrained(
             self._cfg.megatron.load,
             trust_remote_code=True,
         )
+        if not hasattr(self.bridge, "to_megatron_provider") and hasattr(
+            self.bridge, "get_model_config"
+        ):
+            return self._setup_mbridge_v2_model_and_optimizer(
+                DistributedDataParallelConfig
+            )
         provider = self.bridge.to_megatron_provider(load_weights=True)
         from dataclasses import fields
 
@@ -526,6 +536,179 @@ class MegatronModelManager:
         # Get Megatron Optimizer Param Scheduler
         lr_scheduler = get_optimizer_param_scheduler(optimizer)
 
+        return model, optimizer, lr_scheduler
+
+    def _setup_mbridge_v2_model_and_optimizer(self, ddp_config_cls):
+        """Setup model and optimizer using Megatron-LM >= 0.22 declarative AutoBridge."""
+        from megatron.core.process_groups_config import ProcessGroupCollection
+
+        model_config = self.bridge.get_model_config()
+        tcfg = getattr(model_config, "transformer", model_config)
+        _model_type = getattr(self._cfg.model, "model_type", None)
+        self.trains_mtp = False
+
+        _runtime_override_fields = (
+            "fp16",
+            "bf16",
+            "params_dtype",
+            "recompute_granularity",
+            "recompute_method",
+            "recompute_num_layers",
+            "sequence_parallel",
+            "tensor_model_parallel_size",
+            "pipeline_model_parallel_size",
+            "virtual_pipeline_model_parallel_size",
+            "expert_model_parallel_size",
+            "expert_tensor_parallel_size",
+            "context_parallel_size",
+            "gradient_accumulation_fusion",
+            "attention_backend",
+            "moe_aux_loss_coeff",
+            "moe_router_bias_update_rate",
+        )
+        for name in _runtime_override_fields:
+            if hasattr(tcfg, name) and hasattr(self.transformer_config, name):
+                setattr(tcfg, name, getattr(self.transformer_config, name))
+        for name in (
+            "recompute_modules",
+            "persist_layer_norm",
+            "bias_activation_fusion",
+            "bias_dropout_fusion",
+            "masked_softmax_fusion",
+            "apply_rope_fusion",
+            "fp8",
+            "fp8_recipe",
+            "fp8_param",
+        ):
+            if (
+                hasattr(tcfg, name)
+                and self._cfg.model.get(name, None) is not None
+                and hasattr(self.transformer_config, name)
+            ):
+                setattr(tcfg, name, getattr(self.transformer_config, name))
+
+        if _model_type == "qwen4_moe":
+            if hasattr(tcfg, "ple_freeze_ngram_embeddings"):
+                tcfg.ple_freeze_ngram_embeddings = bool(
+                    self._cfg.model.get("freeze_ple_embedding", True)
+                )
+            if hasattr(tcfg, "ple_embedding_sharding"):
+                tcfg.ple_embedding_sharding = str(
+                    self._cfg.model.get("ple_embedding_sharding", "ep")
+                )
+
+        if (
+            getattr(self._cfg.model, "decoder_first_pipeline_num_layers", None)
+            is not None
+            and hasattr(tcfg, "num_layers_in_first_pipeline_stage")
+        ):
+            tcfg.num_layers_in_first_pipeline_stage = (
+                self._cfg.model.decoder_first_pipeline_num_layers
+            )
+        if (
+            getattr(self._cfg.model, "decoder_last_pipeline_num_layers", None)
+            is not None
+            and hasattr(tcfg, "num_layers_in_last_pipeline_stage")
+        ):
+            tcfg.num_layers_in_last_pipeline_stage = (
+                self._cfg.model.decoder_last_pipeline_num_layers
+            )
+
+        if self._rank == 0:
+            self._logger.info(f"Mbridge v2 ModelConfig: {model_config}")
+
+        self.provider = model_config
+        ddp_kwargs = {
+            "use_distributed_optimizer": self._cfg.optim.use_distributed_optimizer,
+            "overlap_grad_reduce": self._cfg.optim.get("overlap_grad_reduce", False),
+            "overlap_param_gather": self._cfg.optim.get("overlap_param_gather", False),
+            "check_for_nan_in_grad": True,
+            "grad_reduce_in_fp32": True,
+        }
+        if self._cfg.megatron.get("ddp_pad_buckets_for_high_nccl_busbw", False):
+            ddp_kwargs["pad_buckets_for_high_nccl_busbw"] = True
+        if self._cfg.megatron.get("ddp_average_in_collective", False):
+            ddp_kwargs["average_in_collective"] = True
+        if self._cfg.megatron.get("ddp_bucket_size", None) is not None:
+            ddp_kwargs["bucket_size"] = self._cfg.megatron.ddp_bucket_size
+        ddp_config = ddp_config_cls(**ddp_kwargs)
+        if hasattr(ddp_config, "finalize"):
+            ddp_config.finalize()
+
+        freeze_lm = bool(getattr(self._cfg.model, "freeze_language_model", False))
+        freeze_vis = bool(getattr(self._cfg.model, "freeze_vision_model", False))
+        freeze_proj = bool(getattr(self._cfg.model, "freeze_vision_projection", False))
+
+        def _apply_freeze(models):
+            for chunk in models:
+                unwrapped = unwrap_model(chunk)
+                if freeze_lm and hasattr(unwrapped, "language_model"):
+                    for p in unwrapped.language_model.parameters():
+                        p.requires_grad_(False)
+                if freeze_vis and hasattr(unwrapped, "vision_model"):
+                    for name, p in unwrapped.vision_model.named_parameters():
+                        if not freeze_proj and name.startswith("merger."):
+                            continue
+                        p.requires_grad_(False)
+                elif freeze_proj and hasattr(
+                    getattr(unwrapped, "vision_model", None), "merger"
+                ):
+                    for p in unwrapped.vision_model.merger.parameters():
+                        p.requires_grad_(False)
+            return models
+
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        # Freeze parameters via Megatron-Bridge's official pre_wrap_hooks BEFORE DDP
+        # allocates grad buffers so DistributedOptimizer never sees frozen params in gbuf_ranges.
+        orig_pre_wrap_hooks = list(getattr(model_config, "pre_wrap_hooks", []) or [])
+        if (freeze_lm or freeze_vis or freeze_proj) and hasattr(
+            model_config, "pre_wrap_hooks"
+        ):
+            model_config.pre_wrap_hooks.append(_apply_freeze)
+        try:
+            model = self.bridge.get_model(
+                model_config=model_config,
+                load_weights=True,
+                pg_collection=pg_collection,
+                ddp_config=ddp_config,
+            )
+        finally:
+            if hasattr(model_config, "pre_wrap_hooks"):
+                model_config.pre_wrap_hooks[:] = orig_pre_wrap_hooks
+
+        if (freeze_lm or freeze_vis or freeze_proj) and not hasattr(
+            model_config, "pre_wrap_hooks"
+        ):
+            _apply_freeze(model)
+
+        args = get_args()
+        try:
+            from megatron.training.global_vars import get_run_config, get_timers
+
+            run_cfg = get_run_config()
+        except (ImportError, AssertionError):
+            run_cfg = None
+
+        if run_cfg is not None:
+            run_cfg.model = model_config
+            run_cfg.ddp = ddp_config
+            from megatron.core.optimizer import get_standard_config_overrides
+
+            config = run_cfg.optimizer
+            config.timers = get_timers()
+            config_overrides = get_standard_config_overrides(config)
+        else:
+            from megatron.training.training import get_megatron_optimizer_config
+
+            config, config_overrides = get_megatron_optimizer_config(args)
+
+        optimizer = get_megatron_optimizer(
+            config,
+            model,
+            config_overrides=config_overrides,
+            use_gloo_process_groups=args.enable_gloo_process_groups,
+        )
+        lr_scheduler = get_optimizer_param_scheduler(optimizer)
         return model, optimizer, lr_scheduler
 
     def model_provider_func(self, pre_process, post_process, config=None, **kwargs):
@@ -765,6 +948,12 @@ class MegatronModelManager:
 
             args = get_args()
             args.save = save_path
+            try:
+                from megatron.training.global_vars import get_run_config
+
+                get_run_config().checkpoint.save = save_path
+            except (ImportError, AssertionError):
+                pass
             save_checkpoint(
                 iteration=step,
                 model=self.model,
@@ -932,6 +1121,12 @@ class MegatronModelManager:
         with self.ensure_onloaded_and_then_offload():
             args = get_args()
             args.load = load_path
+            try:
+                from megatron.training.global_vars import get_run_config
+
+                get_run_config().checkpoint.load = load_path
+            except (ImportError, AssertionError):
+                pass
             if self.mbridge:
                 args.phase_transition_iterations = None
             # [torch>=2.6 defaults torch.load to weights_only=True

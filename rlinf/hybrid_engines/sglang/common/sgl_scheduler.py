@@ -409,6 +409,22 @@ class Scheduler(_Scheduler):
             return set(GPU_MEMORY_ALL_TYPES)
         return set(recv_req.tags)
 
+    def flush_cache(self, *args, **kwargs):
+        if getattr(self, "_suppress_post_kv_pause_flush", False) or self.offloaded_tags.get(
+            "kv_cache", False
+        ):
+            # KV/Mamba/HiSparse pools are currently unmapped by torch_memory_saver
+            # (either inside weight_updater.release_memory_occupation right after
+            # pause(KV_CACHE), or during weights-only collocated sync before
+            # onload_kv_cudagraph remaps KV). Writing to unmapped GPU pool index
+            # buffers raises cudaErrorIllegalAddress; pools were already flushed
+            # prior to pause and are re-initialized in resume_memory_occupation.
+            empty_cache = args[0] if args else kwargs.get("empty_cache", True)
+            if empty_cache:
+                self._rlinf_worker.torch_platform.empty_cache()
+            return True
+        return super().flush_cache(*args, **kwargs)
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         if getattr(self, "_engine_paused", False):
             if not self.is_fully_idle():
@@ -429,7 +445,20 @@ class Scheduler(_Scheduler):
         if sync_draft is not None and "weights" in requested_tags:
             _export_static_state, _ = self._load_static_state_helpers()
             self._draft_static_state = _export_static_state(sync_draft)
-        result = self._invoke_memory_occupation("release_memory_occupation", recv_req)
+        releasing_kv = "kv_cache" in requested_tags
+        if releasing_kv:
+            # Flush KV/Mamba/HiSparse pools while their CUDA virtual memory is
+            # still mapped, then skip the redundant post-unmap pool clear inside
+            # upstream weight_updater.release_memory_occupation().
+            self.flush_cache(empty_cache=False)
+            self._rlinf_worker.torch_platform.synchronize()
+            self._suppress_post_kv_pause_flush = True
+        try:
+            result = self._invoke_memory_occupation(
+                "release_memory_occupation", recv_req
+            )
+        finally:
+            self._suppress_post_kv_pause_flush = False
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
@@ -449,6 +478,10 @@ class Scheduler(_Scheduler):
         for tag in requested_tags:
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
+        if "kv_cache" in requested_tags:
+            # Re-initialize KV/Mamba/HiSparse index tables in the newly mapped
+            # physical pages returned by torch_memory_saver.resume().
+            self.flush_cache(empty_cache=False)
         sync_draft = getattr(self, "_sync_draft_model", None)
         if sync_draft is not None and "weights" in requested_tags:
             _, _import_static_state = self._load_static_state_helpers()
@@ -643,8 +676,8 @@ class Scheduler(_Scheduler):
             weight_version=getattr(self, "_rlinf_weight_version", None)
         )
 
-    def maybe_collect_customized_info(self, i, req, logits_output):
-        super().maybe_collect_customized_info(i, req, logits_output)
+    def maybe_collect_customized_info(self, i, req, logits_output, *args, **kwargs):
+        super().maybe_collect_customized_info(i, req, logits_output, *args, **kwargs)
         self._stamp_generated_weight_versions(req)
 
     def init_batch_result_processor(self) -> None:
@@ -654,8 +687,12 @@ class Scheduler(_Scheduler):
         stamp_versions = self._stamp_generated_weight_versions
 
         class VersionedBatchResultProcessor(type(processor)):
-            def _maybe_collect_customized_info(self, i, req, logits_output):
-                super()._maybe_collect_customized_info(i, req, logits_output)
+            def _maybe_collect_customized_info(
+                self, i, req, logits_output, *args, **kwargs
+            ):
+                super()._maybe_collect_customized_info(
+                    i, req, logits_output, *args, **kwargs
+                )
                 stamp_versions(req)
 
         self.batch_result_processor = VersionedBatchResultProcessor(
@@ -804,7 +841,7 @@ class Scheduler(_Scheduler):
             )
             model = self.tp_worker.worker.model_runner.model
             if (
-                self.cfg.rollout.model.model_type == "qwen3_5"
+                self.cfg.rollout.model.model_type in ("qwen3_5", "qwen4_moe")
                 and self.cfg.actor.training_backend == "megatron"
             ):
                 patch_sglang_presharded_weights(model)

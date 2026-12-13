@@ -1285,6 +1285,8 @@ class SessionServerWorker(Worker):
                     "context_length_exceeded",
                 )
             overrides = self._chat_entry.sampling_overrides(body)
+            if not self._chat_entry._tokenizer.skip_special_tokens_on_decode:
+                overrides.setdefault("skip_special_tokens", False)
             overrides["max_new_tokens"] = min(
                 int(self._merged_sampling_params(overrides)["max_new_tokens"]),
                 max_len - len(rendered.input_ids),

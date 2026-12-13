@@ -29,6 +29,17 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
+_TOKENIZED_QWEN_VL_MODELS: list[type] = [
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5MoeForConditionalGeneration,
+]
+try:
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    _TOKENIZED_QWEN_VL_MODELS.append(Qwen4ExpForConditionalGeneration)
+except ImportError:
+    pass
+
 from .replay import CAPTURE_KEY, capture_file, save_capture
 
 _IMAGE_CACHE_MAX_ITEMS = 512
@@ -50,7 +61,7 @@ class TokenizedQwenVLProcessor(QwenVLImageProcessor):
     from the per-process LRU cache (reducing preprocessing from O(T) to O(1)).
     """
 
-    models = [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration]
+    models = _TOKENIZED_QWEN_VL_MODELS
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

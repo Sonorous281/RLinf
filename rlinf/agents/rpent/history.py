@@ -54,7 +54,7 @@ from robots.rl.protocol.conversation import (
 )
 from robots.rl.protocol.validation import argument_hint as _argument_hint
 
-from rlinf.agents.tokenization import AgenticTokenizer
+from rlinf.agents.tokenization import AgenticTokenizer, Qwen4AgenticTokenizer
 from rlinf.workers.agent.agent_loop import AgentLoopOutput
 
 IMAGE_DATA_PREFIX = "data:"
@@ -246,12 +246,26 @@ class AppendOnlyHistory:
             )
         else:
             self._begin_chain()
-            text = self.tokenizer.apply_chat_template(
-                delta_msgs, tools=tools, tokenize=False, add_generation_prompt=True
-            )
-            raw_increment = self.tokenizer.tokenizer(
-                text, add_special_tokens=False
-            )["input_ids"]
+            if isinstance(self.tokenizer, Qwen4AgenticTokenizer):
+                raw_increment = list(
+                    self.tokenizer.apply_chat_template(
+                        delta_msgs,
+                        tools=tools,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_dict=False,
+                    )
+                )
+            else:
+                text = self.tokenizer.apply_chat_template(
+                    delta_msgs,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                raw_increment = self.tokenizer.tokenizer(
+                    text, add_special_tokens=False
+                )["input_ids"]
             old_images, old_spans, prefix_length = [], [], 0
             delta_images = (
                 list(images) if images is not None else message_images(delta_msgs)

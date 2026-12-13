@@ -281,7 +281,7 @@ class ChatCompletions:
             output_ids = output_ids[:-1]
         text = self._tokenizer.tokenizer.decode(
             output_ids,
-            skip_special_tokens=True,
+            skip_special_tokens=self._tokenizer.skip_special_tokens_on_decode,
             spaces_between_special_tokens=True,
         )
         if isinstance(matched_stop, str) and matched_stop:

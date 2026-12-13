@@ -45,15 +45,19 @@ def qwen_image_processor_policy(
     merge_size = int(getattr(image_processor, "merge_size", 2))
     factor = patch_size * merge_size
     size = getattr(image_processor, "size", None) or {}
+    shortest_edge = size["shortest_edge"] if "shortest_edge" in size else None
+    longest_edge = size["longest_edge"] if "longest_edge" in size else None
+    min_pixels_fallback = getattr(image_processor, "min_pixels", None)
+    max_pixels_fallback = getattr(image_processor, "max_pixels", None)
     min_pixels = int(
-        size["shortest_edge"]
-        if "shortest_edge" in size
-        else getattr(image_processor, "min_pixels", 56 * 56)
+        shortest_edge
+        if shortest_edge is not None
+        else (min_pixels_fallback if min_pixels_fallback is not None else 56 * 56)
     )
     max_pixels = int(
-        size["longest_edge"]
-        if "longest_edge" in size
-        else getattr(image_processor, "max_pixels", 28 * 28 * 1280)
+        longest_edge
+        if longest_edge is not None
+        else (max_pixels_fallback if max_pixels_fallback is not None else 28 * 28 * 1280)
     )
     if factor <= 0 or not 0 < min_pixels <= max_pixels:
         raise ValueError(

@@ -119,16 +119,23 @@ class MegatronActor(MegatronWorker):
         _enable_dp_lm_head = _sglang.get("enable_dp_lm_head", False)
         _rollout_lm_head_tp = _rollout_attn_tp if _enable_dp_lm_head else _rollout_tp
         model_config = self.reshard_model_config
+        moe_grouped_gemm = self.role_cfg.model.get("moe_grouped_gemm", None)
+        if moe_grouped_gemm is None and getattr(model_config, "moe_grouped_gemm", False):
+            moe_grouped_gemm = "te"
+        skip_frozen_ple = self.cfg.rollout.model.model_type == "qwen4_moe" and bool(
+            self.role_cfg.model.get("freeze_ple_embedding", True)
+        )
         rollout_reshard_config = ReshardConfig(
             model_type=self.cfg.rollout.model.model_type,
             model_config=model_config,
             vision_config=getattr(model_config, "vision_config", None),
             mm_enable_dp_encoder=_sglang.get("mm_enable_dp_encoder", False),
+            skip_frozen_ple_weights=skip_frozen_ple,
             reshard_tp_size=_rollout_attn_tp,
             reshard_pp_size=self.cfg.rollout.pipeline_parallel_size,
             mg_ep_size=self.role_cfg.model.expert_model_parallel_size,
             mg_tpe_size=self.role_cfg.model.expert_tensor_parallel_size,
-            moe_grouped_gemm=self.role_cfg.model.get("moe_grouped_gemm", None),
+            moe_grouped_gemm=moe_grouped_gemm,
             rollout_ep_size=_rollout_ep,
             rollout_moe_dense_tp_size=_rollout_moe_dense_tp,
             rollout_full_tp_size=_rollout_tp,

@@ -101,8 +101,8 @@ SupportedModel.QWEN2_5_VL = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3 = SupportedModel.register("qwen3", force=True)
 SupportedModel.QWEN3_5 = SupportedModel.register("qwen3_5", force=True)
 SupportedModel.QWEN3_VL = SupportedModel.register("qwen3_vl", force=True)
-SupportedModel.QWEN3_5 = SupportedModel.register("qwen3_5", force=True)
 SupportedModel.QWEN3_MOE = SupportedModel.register("qwen3_moe", force=True)
+SupportedModel.QWEN4_MOE = SupportedModel.register("qwen4_moe", force=True)
 SupportedModel.OPENVLA = SupportedModel.register("openvla", force=True)
 SupportedModel.OPENVLA_OFT = SupportedModel.register("openvla_oft", force=True)
 SupportedModel.MOLMOACT2 = SupportedModel.register("molmoact2", force=True)
@@ -352,7 +352,8 @@ def rollout_aligns_multimodal_inputs(cfg: DictConfig | dict | None) -> bool:
 
 
 def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
-    if cfg.model.get("model_type") != SupportedModel.QWEN3_5.value:
+    model_type = cfg.model.get("model_type")
+    if model_type not in (SupportedModel.QWEN3_5.value, SupportedModel.QWEN4_MOE.value):
         return
     with open_dict(cfg.model):
         cfg.model.setdefault("load_mtp", False)
@@ -361,6 +362,13 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     assert isinstance(load_mtp, bool), (
         f"actor.model.load_mtp must be a boolean, got {load_mtp!r}."
     )
+    if model_type == SupportedModel.QWEN4_MOE.value and load_mtp:
+        raise ValueError(
+            "Qwen4 MoE Megatron-Bridge does not yet support MTP training/sync "
+            "(actor.model.load_mtp=True). Keep actor.model.load_mtp=False; "
+            "inference-only SGLang MTP can still be enabled via "
+            "rollout.sglang.speculative_algorithm=NEXTN."
+        )
     scale = cfg.model.mtp_loss_scaling_factor
     assert (
         isinstance(scale, (int, float))
@@ -436,12 +444,16 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"rollout_backend must be one of {SUPPORTED_ROLLOUT_BACKENDS}."
         )
         cfg.sync_mtp = False
+        _qwen_hybrid_types = (
+            SupportedModel.QWEN3_5.value,
+            SupportedModel.QWEN4_MOE.value,
+        )
         qwen_megatron = (
             actor_cfg is not None
             and actor_cfg.get("training_backend") == "megatron"
             and (
-                cfg.model.model_type == "qwen3_5"
-                or actor_cfg.model.get("model_type") == "qwen3_5"
+                cfg.model.model_type in _qwen_hybrid_types
+                or actor_cfg.model.get("model_type") in _qwen_hybrid_types
             )
         )
         if qwen_megatron:
@@ -561,6 +573,26 @@ def _resolve_megatron_model_type(model_cfg: DictConfig, hf_config) -> None:
             "model_type qwen3_5 requires a Qwen3_5ForConditionalGeneration "
             f"checkpoint, got architectures={architectures}."
         )
+    elif any(
+        arch in architectures
+        for arch in (
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
+        )
+    ):
+        if model_type is None:
+            with open_dict(model_cfg):
+                model_cfg.model_type = SupportedModel.QWEN4_MOE.value
+        else:
+            assert model_type == SupportedModel.QWEN4_MOE.value, (
+                f"Qwen4MoeForConditionalGeneration requires model_type='qwen4_moe', "
+                f"got {model_type!r}."
+            )
+    elif model_type == SupportedModel.QWEN4_MOE.value:
+        raise ValueError(
+            "model_type qwen4_moe requires a Qwen4MoeForConditionalGeneration "
+            f"(or Qwen4ExpForConditionalGeneration) checkpoint, got architectures={architectures}."
+        )
 
 
 def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
@@ -572,7 +604,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
     model_type = cfg.model.get("model_type")
     text_config = (
         hf_config.text_config
-        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5")
+        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4_moe")
         else hf_config
     )
 
@@ -592,6 +624,8 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         or "Qwen3VLMoeForConditionalGeneration" in hf_config.architectures
         or "Qwen3_5ForConditionalGeneration" in hf_config.architectures
         or "Qwen3_5ForCausalLM" in hf_config.architectures
+        or "Qwen4MoeForConditionalGeneration" in hf_config.architectures
+        or "Qwen4ExpForConditionalGeneration" in hf_config.architectures
     ):
         qk_layernorm = True
     else:
@@ -620,7 +654,9 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         cfg.model.hidden_size = hf_config.hidden_size
         cfg.model.num_attention_heads = hf_config.num_attention_heads
         cfg.model.num_query_groups = hf_config.num_key_value_heads
-        cfg.model.ffn_hidden_size = hf_config.intermediate_size
+        cfg.model.ffn_hidden_size = getattr(
+            hf_config, "intermediate_size", None
+        ) or getattr(hf_config, "moe_intermediate_size", None)
         cfg.model.attention_dropout = hf_config.attention_dropout
         cfg.model.hidden_dropout = getattr(hf_config, "hidden_dropout", 0.0)
         cfg.model.add_qkv_bias = qkv_bias
@@ -633,8 +669,16 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         )
         if cfg.model.head_dim is not None:
             cfg.model.kv_channels = cfg.model.head_dim
-        if model_type == "qwen3_5":
-            cfg.model.attention_output_gate = getattr(hf_config, "attn_output_gate", True)
+        if model_type in ("qwen3_5", "qwen4_moe"):
+            if model_type == "qwen3_5":
+                cfg.model.attention_output_gate = getattr(
+                    hf_config, "attn_output_gate", True
+                )
+            else:
+                cfg.model.attention_output_gate = bool(
+                    getattr(hf_config, "output_gate_type", None)
+                    or getattr(hf_config, "attn_output_gate", True)
+                )
             for key in (
                 "linear_conv_kernel_dim",
                 "linear_key_head_dim",
@@ -651,6 +695,10 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
             hf_config, "moe_intermediate_size", None
         )
         cfg.model.moe_router_topk = getattr(hf_config, "num_experts_per_tok", 2)
+        if model_type == "qwen4_moe":
+            cfg.model.moe_shared_expert_intermediate_size = getattr(
+                hf_config, "shared_expert_intermediate_size", None
+            )
 
         # DeepSeek-V3 and glm4_moe_lite text backbone: MLA + MoE with shared expert.
         if model_type in ("deepseek_v3", "glm4_moe_lite"):
@@ -855,10 +903,22 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
 
     _validate_megatron_mtp_cfg(cfg)
     with open_dict(cfg):
-        if cfg.model.get("model_type") == SupportedModel.QWEN3_5.value:
+        model_type = cfg.model.get("model_type")
+        if model_type in (SupportedModel.QWEN3_5.value, SupportedModel.QWEN4_MOE.value):
             assert cfg.megatron.get("mbridge", False), (
-                "Qwen3.5's Megatron model requires megatron.mbridge=True, "
+                f"{model_type}'s Megatron model requires megatron.mbridge=True, "
                 f"got {cfg.megatron.get('mbridge', False)!r}."
+            )
+        if model_type == SupportedModel.QWEN4_MOE.value:
+            cfg.model.setdefault("freeze_ple_embedding", True)
+            cfg.model.setdefault("ple_embedding_sharding", "ep")
+            assert isinstance(cfg.model.freeze_ple_embedding, bool), (
+                f"actor.model.freeze_ple_embedding must be a boolean, got "
+                f"{cfg.model.freeze_ple_embedding!r}."
+            )
+            assert cfg.model.ple_embedding_sharding in ("ep", "tp"), (
+                f"actor.model.ple_embedding_sharding must be 'ep' or 'tp', got "
+                f"{cfg.model.ple_embedding_sharding!r}."
             )
         cfg.mcore_gpt = cfg.get("mcore_gpt", True)
         spec_name = cfg.get("spec_name", "local_gpt")

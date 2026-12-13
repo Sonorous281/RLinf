@@ -25,9 +25,13 @@ from sglang.srt.entrypoints.engine import Engine as _Engine
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import (
     assert_pkg_version,
-    set_prometheus_multiproc_dir,
     set_ulimit,
 )
+
+try:
+    from sglang.srt.utils import set_prometheus_multiproc_dir
+except ImportError:
+    from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 
 from rlinf.utils.patcher import Patcher
 

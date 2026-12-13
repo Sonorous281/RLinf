@@ -1,0 +1,77 @@
+# Shared base config for Qwen/Qwen4-35B-A3B (Qwen4MoeForConditionalGeneration)
+# RPent Collocated Async GRPO using Megatron-Bridge (>=0.22) + SGLang (qwen4).
+#
+# Key Qwen4-35B-A3B architectural settings:
+#   - 40 layers = 10 x [3x Gated DeltaNet + 1x Qwen Sparse Attention (QSA)]
+#   - 256 routed experts (top_k=8, moe_intermediate=512) + gated shared expert (512)
+#   - 4-stream Gated Residual hyper-connections + final hyper_connection_mixer
+#   - Layer-2 Per-Layer Embedding (PLE) ~20B n-gram table:
+#       * Megatron actor freezes & EP-shards PLE (`freeze_ple_embedding=true`,
+#         `ple_embedding_sharding=ep`), skipping PLE optimizer states & sync.
+#       * SGLang loads frozen PLE directly from HF disk (`load_format="auto"`),
+#         while trainable PLE projections/conv/norms sync every step.
+#   - Qwen4Tokenizer (tiktoken + anti-injection): `agentic_tokenizer: qwen4`
+#     operates strictly in token-ID space and preserves special delimiters
+#     (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`) on decode.
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - _self_
+
+agentloop:
+  agentic_tokenizer: qwen4
+
+session_server:
+  chat_template_kwargs:
+    preserve_thinking: true
+    reasoning_effort: high
+
+rollout:
+  gpu_memory_utilization: 0.85
+  pause_mode: retract
+  enforce_eager: false
+  validate_weight_first_sync: true
+  tensor_parallel_size: 8
+  model:
+    model_type: qwen4_moe
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen4-35B-A3B}
+    trust_remote_code: true
+  sglang:
+    align_multimodal_inputs: true
+    enable_ep_moe: true
+    ep_size: 8
+    context_length: 65536
+    mamba_full_memory_ratio: 0.65
+    # Optional inference-only MTP (actor.model.load_mtp remains false until
+    # upstream Megatron-Bridge adds Qwen4 MTP bridging):
+    # speculative_algorithm: NEXTN
+    # mamba_scheduler_strategy: extra_buffer
+  env_vars:
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+
+actor:
+  tokenizer:
+    trust_remote_code: true
+  model:
+    model_type: qwen4_moe
+    tensor_model_parallel_size: 2
+    expert_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    context_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    sequence_parallel: true
+    # Megatron-LM 0.22 Qwen4ExpTransformerConfig does not support activation
+    # recomputation yet (recompute_granularity must be null).
+    recompute_granularity: null
+    recompute_method: null
+    recompute_num_layers: null
+    moe_grouped_gemm: te
+    load_mtp: false
+    freeze_ple_embedding: true
+    ple_embedding_sharding: ep
+    freeze_vision_model: true
+    freeze_vision_projection: true
+  megatron:
+    mbridge: true
+    use_hf_ckpt: true
+    ckpt_convertor:
+      model: Qwen4-35B-A3B

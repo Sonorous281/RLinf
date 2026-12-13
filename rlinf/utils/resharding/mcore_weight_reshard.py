@@ -48,9 +48,10 @@ def _layer_offset(config, vp_stage):
     read the virtual pipeline rank from global parallel state instead, so they
     only report the offset of the chunk that is currently active.
     """
+    tcfg = getattr(config, "transformer", config)
     if _layer_offset_has_vp_stage():
-        return get_transformer_layer_offset(config, vp_stage=vp_stage)
-    return get_transformer_layer_offset(config)
+        return get_transformer_layer_offset(tcfg, vp_stage=vp_stage)
+    return get_transformer_layer_offset(tcfg)
 
 
 class MegatronCoreWeightReshard:
@@ -80,9 +81,12 @@ class MegatronCoreWeightReshard:
         model = unwrap_model(model)
         vp_size = parallel_state.get_virtual_pipeline_model_parallel_world_size()
 
+        skip_frozen_ple = bool(getattr(self.config, "skip_frozen_ple_weights", False))
         if vp_size is None or vp_size == 1:
             for key, val in model[0].state_dict().items():
                 if "_extra_state" in key:
+                    continue
+                if skip_frozen_ple and ".per_layer_embedding.ple_embedding." in key:
                     continue
                 model_bucket[key] = val
 
@@ -97,6 +101,8 @@ class MegatronCoreWeightReshard:
             for idx, model_chunk in enumerate(model):
                 for key, val in model_chunk.state_dict().items():
                     if "_extra_state" in key:
+                        continue
+                    if skip_frozen_ple and ".per_layer_embedding.ple_embedding." in key:
                         continue
                     model_bucket[key] = (val, idx)
 

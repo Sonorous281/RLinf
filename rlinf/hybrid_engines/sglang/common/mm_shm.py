@@ -30,6 +30,7 @@ uses inline transport) while removing only the ``skip_tokenizer_init`` bypass.
 
 from __future__ import annotations
 
+import inspect
 import os
 
 
@@ -61,7 +62,7 @@ def supports_mm_shm_patch() -> bool:
     )
 
 
-def wrap_shm_features(obj):
+def wrap_shm_features(obj, *, pending_handles=None):
     """Wrap multimodal CPU tensors in ``ShmPointerMMData`` even with ``skip_tokenizer_init=True``."""
     from sglang.srt.managers import mm_utils
 
@@ -70,52 +71,45 @@ def wrap_shm_features(obj):
 
     mm_inputs = getattr(obj, "mm_inputs", None)
     if mm_inputs:
+        wrap_fn = mm_utils._wrap_tensor_or_list
+        accepts_pending = (
+            "pending_handles" in inspect.signature(wrap_fn).parameters
+        )
         for item in getattr(mm_inputs, "mm_items", None) or ():
             item_hash = getattr(item, "hash", None)
+            extra_kwargs = (
+                {"pending_handles": pending_handles} if accepts_pending else {}
+            )
             if getattr(item, "feature", None) is not None:
-                item.feature = mm_utils._wrap_tensor_or_list(
-                    item.feature, precomputed_hash=item_hash
+                item.feature = wrap_fn(
+                    item.feature, precomputed_hash=item_hash, **extra_kwargs
                 )
             if getattr(item, "precomputed_embeddings", None) is not None:
-                item.precomputed_embeddings = mm_utils._wrap_tensor_or_list(
-                    item.precomputed_embeddings, precomputed_hash=item_hash
+                item.precomputed_embeddings = wrap_fn(
+                    item.precomputed_embeddings,
+                    precomputed_hash=item_hash,
+                    **extra_kwargs,
                 )
     return obj
 
 
 def unwrap_shm_features(obj):
     """Materialize ``ShmPointerMMData`` back to CPU tensors even with ``skip_tokenizer_init=True``."""
-    from sglang.srt.managers import io_struct, mm_utils, schedule_batch
+    from sglang.srt.managers import io_struct, mm_utils
 
     if _shm_patch_disabled() or mm_utils._get_is_default_transport():
         return obj
 
     base_batch_req = getattr(io_struct, "BaseBatchReq", ())
-    if base_batch_req and isinstance(obj, base_batch_req):
+    if base_batch_req and isinstance(obj, base_batch_req) and hasattr(obj, "batch"):
         for sub_obj in obj.batch:
             unwrap_shm_features(sub_obj)
         return obj
 
-    req_types = tuple(
-        t
-        for t in (
-            getattr(io_struct, "TokenizedGenerateReqInput", None),
-            getattr(io_struct, "TokenizedEmbeddingReqInput", None),
-        )
-        if t is not None
-    )
-    mm_types = tuple(
-        t
-        for t in (
-            getattr(schedule_batch, "MultimodalProcessorOutput", None),
-            getattr(schedule_batch, "MultimodalInputs", None),
-        )
-        if t is not None
-    )
-    if req_types and mm_types and isinstance(obj, req_types) and isinstance(
-        obj.mm_inputs, mm_types
-    ):
-        for item in obj.mm_inputs.mm_items:
+    mm_inputs = getattr(obj, "mm_inputs", None)
+    mm_items = getattr(mm_inputs, "mm_items", None)
+    if mm_items:
+        for item in mm_items:
             if getattr(item, "feature", None) is not None:
                 item.feature = mm_utils._unwrap_tensor_or_list(item.feature)
             if getattr(item, "precomputed_embeddings", None) is not None:

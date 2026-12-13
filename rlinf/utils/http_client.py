@@ -120,11 +120,13 @@ class InferenceHTTPClient:
         connect_timeout: float = 10.0,
         max_connections: int = 1024 * 16,
         keepalive_timeout: Optional[float] = None,
+        default_headers: Optional[dict[str, str]] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.max_connections = max_connections
         self.keepalive_timeout = keepalive_timeout
+        self.default_headers = dict(default_headers) if default_headers else None
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ------------------------------------------------------------------
@@ -258,7 +260,9 @@ class InferenceHTTPClient:
             if self.keepalive_timeout is not None:
                 connector_kwargs["keepalive_timeout"] = self.keepalive_timeout
             connector = aiohttp.TCPConnector(**connector_kwargs)
-            self._session = aiohttp.ClientSession(connector=connector)
+            self._session = aiohttp.ClientSession(
+                connector=connector, headers=self.default_headers
+            )
         return self._session
 
     async def aclose(self) -> None:
@@ -342,9 +346,12 @@ class InferenceHTTPClient:
                 )
 
             ct = "application/msgpack"
+            req_headers = {"Content-Type": ct, "Accept": ct}
+            if self.default_headers:
+                req_headers = {**self.default_headers, **req_headers}
             request_kwargs = {
                 "data": pack_msgpack(self._to_msgpackable(body)),
-                "headers": {"Content-Type": ct, "Accept": ct},
+                "headers": req_headers,
                 "timeout": timeout_s,
             }
         else:
@@ -353,6 +360,8 @@ class InferenceHTTPClient:
                 "json": body,
                 "timeout": (self.connect_timeout, timeout_s),
             }
+            if self.default_headers:
+                request_kwargs["headers"] = dict(self.default_headers)
 
         last_error: Optional[Exception] = None
         for attempt in range(retries + 1):

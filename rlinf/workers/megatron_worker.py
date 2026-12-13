@@ -269,6 +269,11 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         if self.component_placement.has_dedicated_inference_for_role(self.role):
             model_config = self.reshard_model_config
+            moe_grouped_gemm = self.role_cfg.model.get("moe_grouped_gemm", None)
+            if moe_grouped_gemm is None and getattr(
+                model_config, "moe_grouped_gemm", False
+            ):
+                moe_grouped_gemm = "te"
             inference_reshard_config = ReshardConfig(
                 model_type=self.inference_cfg.model_type,
                 model_config=model_config,
@@ -278,7 +283,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 reshard_pp_size=self.inference_cfg.model.pipeline_model_parallel_size,
                 mg_ep_size=self.role_cfg.model.expert_model_parallel_size,
                 mg_tpe_size=self.role_cfg.model.expert_tensor_parallel_size,
-                moe_grouped_gemm=self.role_cfg.model.get("moe_grouped_gemm", None),
+                moe_grouped_gemm=moe_grouped_gemm,
             )
             self.inference_weights_reshard = MegatronCoreWeightReshard(
                 inference_reshard_config
@@ -1731,7 +1736,7 @@ class DynamicMegatronBatchMixin:
                     getattr(self, "cfg", None), "actor", {}
                 ).get("model", {}).get("model_type", "")
             )
-            == "qwen3_5"
+            in ("qwen3_5", "qwen4_moe")
         )
         if is_hybrid:
             freq = int(getattr(tc, "linear_attention_freq", 4) or 4)

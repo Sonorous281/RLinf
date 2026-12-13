@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from importlib.metadata import version
 from typing import Optional
 
@@ -121,7 +122,7 @@ class TokenizerManager(_TokenizerManager):
         self.auto_create_handle_loop()
         await self.abort_generation_communicator(obj)
 
-    def _handle_batch_output(
+    def _handle_batch_output_sync(
         self,
         recv_obj,
     ):
@@ -266,3 +267,14 @@ class TokenizerManager(_TokenizerManager):
                 self.collect_metrics(state, recv_obj, i)
             if self.dump_requests_folder and state.finished and state.obj.log_metrics:
                 self.dump_requests(state, out_dict)
+
+    if inspect.iscoroutinefunction(
+        getattr(_TokenizerManager, "_handle_batch_output", None)
+    ):
+
+        async def _handle_batch_output(self, recv_obj):
+            if not hasattr(_TokenizerManager, "update_request_meta_info"):
+                accumulate_token_metadata(recv_obj, self.rid_to_state)
+            return await super()._handle_batch_output(recv_obj)
+    else:
+        _handle_batch_output = _handle_batch_output_sync

@@ -24,7 +24,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from rlinf.agents.tokenization.agentic_tokenizer import Qwen35AgenticTokenizer
+from rlinf.agents.tokenization.agentic_tokenizer import (
+    Qwen4AgenticTokenizer,
+    Qwen35AgenticTokenizer,
+)
 from rlinf.hybrid_engines.sglang.multimodal import (
     IMAGE_SPANS_PARAM,
     encode_span_tagged_image_data,
@@ -248,6 +251,58 @@ class MultimodalSessionContext:
             tensors[digest] = (pixels, grid_thw)
         return token_ids, spans, digests, tensors
 
+    def _expand_rendered_token_ids(
+        self,
+        rendered_ids: Sequence[int],
+        raw_images: list[bytes],
+        *,
+        prefix_ids: Optional[list[int]] = None,
+    ) -> tuple[list[int], list[list[int]], list[str], dict[str, tuple[Any, Any]]]:
+        """Expand ``[vision_start, image_pad, vision_end]`` triples directly in token-ID space.
+
+        Used for ``Qwen4AgenticTokenizer``, whose ``apply_chat_template(...,
+        tokenize=True)`` encodes literal control strings in message text as
+        plain BPE tokens and emits the special-token triple exclusively for
+        structured image placeholders. Expanding in token-ID space avoids
+        ``tokenize=False`` + re-encode drift.
+        """
+        rendered = list(rendered_ids)
+        triple = [self.vision_start_id, self.image_pad_id, self.vision_end_id]
+        positions: list[int] = []
+        idx = 0
+        limit = len(rendered) - 2
+        while idx < limit:
+            if rendered[idx : idx + 3] == triple:
+                positions.append(idx)
+                idx += 3
+            else:
+                idx += 1
+        if len(positions) != len(raw_images):
+            raise ValueError(
+                f"Chat template emitted {len(positions)} image markers for "
+                f"{len(raw_images)} images"
+            )
+        token_ids: list[int] = list(prefix_ids or ())
+        spans: list[list[int]] = []
+        digests: list[str] = []
+        tensors: dict[str, tuple[Any, Any]] = {}
+        cursor = 0
+        for pos, raw_bytes in zip(positions, raw_images, strict=True):
+            token_ids.extend(rendered[cursor:pos])
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            pixels, grid_thw, num_tokens = self._process_image_bytes(raw_bytes)
+            token_ids.append(self.vision_start_id)
+            start = len(token_ids)
+            token_ids.extend([self.image_pad_id] * num_tokens)
+            end = len(token_ids)
+            token_ids.append(self.vision_end_id)
+            spans.append([start, end])
+            digests.append(digest)
+            tensors[digest] = (pixels, grid_thw)
+            cursor = pos + 3
+        token_ids.extend(rendered[cursor:])
+        return token_ids, spans, digests, tensors
+
     def render_chat(
         self,
         chat_entry: ChatCompletions,
@@ -286,28 +341,43 @@ class MultimodalSessionContext:
             history = checkpoint.image_history
 
         agentic_tokenizer = chat_entry._tokenizer
+        is_qwen4 = isinstance(agentic_tokenizer, Qwen4AgenticTokenizer)
         if (
             _tools_equal(tools, stored_tools)
             and stored
             and len(messages) > len(stored)
             and _match_prefix(messages, stored) is not None
-            and isinstance(agentic_tokenizer, Qwen35AgenticTokenizer)
+            and isinstance(
+                agentic_tokenizer, (Qwen35AgenticTokenizer, Qwen4AgenticTokenizer)
+            )
         ):
             suffix = messages[len(stored) :]
             if not agentic_tokenizer.clears_thinking_for(suffix):
-                sentinel = _choose_literal_sentinel(suffix)
-                templated_suffix = _escape_literal_image_pad(
-                    _template_messages(suffix), sentinel
-                )
-                inc_text = agentic_tokenizer.render_incremental_text(templated_suffix)
                 suffix_images = extract_chat_images(suffix)
                 prefix_image_count = len(raw_images) - len(suffix_images)
                 base_ids = agentic_tokenizer.join_increment(list(last_tokens), [])
-                expanded_ids, new_spans, new_digests, new_tensors = (
-                    self._expand_rendered_text(
-                        inc_text, suffix_images, sentinel, prefix_ids=base_ids
+                if is_qwen4:
+                    inc_ids = agentic_tokenizer.render_incremental(
+                        _template_messages(suffix)
                     )
-                )
+                    expanded_ids, new_spans, new_digests, new_tensors = (
+                        self._expand_rendered_token_ids(
+                            inc_ids, suffix_images, prefix_ids=base_ids
+                        )
+                    )
+                else:
+                    sentinel = _choose_literal_sentinel(suffix)
+                    templated_suffix = _escape_literal_image_pad(
+                        _template_messages(suffix), sentinel
+                    )
+                    inc_text = agentic_tokenizer.render_incremental_text(
+                        templated_suffix
+                    )
+                    expanded_ids, new_spans, new_digests, new_tensors = (
+                        self._expand_rendered_text(
+                            inc_text, suffix_images, sentinel, prefix_ids=base_ids
+                        )
+                    )
                 prev_spans = (history or {}).get("spans", [])
                 prev_digests = (history or {}).get("digests", [])
                 prev_tensors = (history or {}).get("tensors", {})
@@ -337,20 +407,36 @@ class MultimodalSessionContext:
                         },
                     )
 
-        sentinel = _choose_literal_sentinel(messages, tools)
-        templated = _escape_literal_image_pad(_template_messages(messages), sentinel)
-        scrubbed_tools = (
-            _escape_literal_image_pad(tools, sentinel) if tools is not None else None
-        )
-        full_text = agentic_tokenizer.apply_chat_template(
-            templated,
-            tools=scrubbed_tools,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        expanded_ids, all_spans, all_digests, tensors = self._expand_rendered_text(
-            full_text, raw_images, sentinel
-        )
+        if is_qwen4:
+            full_ids = agentic_tokenizer.apply_chat_template(
+                _template_messages(messages),
+                tools=tools,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+            )
+            expanded_ids, all_spans, all_digests, tensors = (
+                self._expand_rendered_token_ids(full_ids, raw_images)
+            )
+        else:
+            sentinel = _choose_literal_sentinel(messages, tools)
+            templated = _escape_literal_image_pad(
+                _template_messages(messages), sentinel
+            )
+            scrubbed_tools = (
+                _escape_literal_image_pad(tools, sentinel)
+                if tools is not None
+                else None
+            )
+            full_text = agentic_tokenizer.apply_chat_template(
+                templated,
+                tools=scrubbed_tools,
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+            expanded_ids, all_spans, all_digests, tensors = self._expand_rendered_text(
+                full_text, raw_images, sentinel
+            )
         validate_image_spans(
             expanded_ids,
             all_spans,

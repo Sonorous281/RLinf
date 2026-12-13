@@ -755,6 +755,136 @@ class Qwen35Convertor(BaseConvertor):
         }
 
 
+class Qwen4MoeConvertor(Qwen35Convertor):
+    """mg2hf convertor for Qwen4-MoE VLMs (``Qwen4MoeForConditionalGeneration``).
+
+    Extends ``Qwen35Convertor``'s GDN + gated QKV + ViT conversions with:
+    - Routed MoE experts (``local_experts.<e>.linear_fc{1,2}``) and router gate
+    - Gated shared expert (``shared_experts.*`` -> ``shared_expert.*`` / ``shared_expert_gate``)
+    - QSA indexer (``self_attention.indexer.*`` -> ``self_attn.indexer.*``)
+    - 4-stream Gated Residual hyper-connections and final output mixer
+    - Trainable Per-Layer Embedding (PLE) projections, conv1d, and norms
+      (frozen PLE n-gram shards are omitted from Actor->Rollout weight sync).
+    """
+
+    def __init__(self, config, strict: bool = False):
+        model, tp = config.model_config, config.reshard_tp_size
+        vision = config.vision_config
+        assert vision is not None, "Qwen4-MoE VL conversion requires vision_config."
+        sizes = (
+            model.num_attention_heads,
+            model.linear_num_key_heads,
+            model.linear_num_value_heads,
+        )
+        assert tp >= 1 and all(size % tp == 0 for size in sizes), (
+            f"Qwen4 language head dimensions {sizes} must be divisible by target TP={tp}."
+        )
+        shared_tp = config.rollout_full_tp_size if config.enable_dp_attention else tp
+        shared_ffn = getattr(model, "moe_shared_expert_intermediate_size", None)
+        if shared_ffn is not None:
+            assert shared_tp >= 1 and shared_ffn % shared_tp == 0, (
+                f"Qwen4 shared expert FFN dimension {shared_ffn} must be divisible "
+                f"by target TP={shared_tp}."
+            )
+        groups = model.num_query_groups
+        assert groups % tp == 0 or tp % groups == 0, (
+            f"Qwen4 KV groups={groups} and target TP={tp} must divide one another."
+        )
+        vision_tp = config.rollout_vision_tp_size
+        vision_sizes = (
+            vision.num_heads,
+            vision.intermediate_size,
+            vision.hidden_size * vision.spatial_merge_size**2,
+        )
+        assert all(size % vision_tp == 0 for size in vision_sizes), (
+            f"Qwen4 vision dimensions {vision_sizes} must be divisible by vision TP={vision_tp}."
+        )
+        BaseConvertor.__init__(self, config, strict)
+
+    def build_rules(self) -> list[ConvertorRule]:
+        rules = super().build_rules()
+
+        def add(source: str, target: str) -> None:
+            rules.append(
+                ConvertorRule(re.compile(source), TransformType.SPLIT_NONE, [target])
+            )
+
+        root = r"(?:language_model\.)?"
+        LID = r"(?P<i>\d+)"
+        EID = r"(?P<ei>\d+)"
+        WB = r"(?P<wb>weight|bias)"
+
+        # Routed MoE experts (post moe_te_group_to_seq + EP gather)
+        rules.append(
+            ConvertorRule(
+                re.compile(
+                    root
+                    + rf"decoder\.layers\.{LID}\.mlp\.experts\.local_experts\.{EID}\.linear_fc1\.{WB}$"
+                ),
+                TransformType.SPLIT_EXPERT_FC1,
+                [
+                    r"model.language_model.layers.\g<i>.mlp.experts.\g<ei>.gate_proj.\g<wb>",
+                    r"model.language_model.layers.\g<i>.mlp.experts.\g<ei>.up_proj.\g<wb>",
+                ],
+            )
+        )
+        rules.append(
+            ConvertorRule(
+                re.compile(
+                    root
+                    + rf"decoder\.layers\.{LID}\.mlp\.experts\.local_experts\.{EID}\.linear_fc2\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [
+                    r"model.language_model.layers.\g<i>.mlp.experts.\g<ei>.down_proj.\g<wb>"
+                ],
+            )
+        )
+
+        # MoE router + shared expert + shared expert gate + QSA indexer + HC + trainable PLE
+        extra_layer_names = {
+            "mlp.router.weight": "mlp.gate.weight",
+            "mlp.shared_experts.gate_proj.weight": "mlp.shared_expert.gate_proj.weight",
+            "mlp.shared_experts.up_proj.weight": "mlp.shared_expert.up_proj.weight",
+            "mlp.shared_experts.linear_fc2.weight": "mlp.shared_expert.down_proj.weight",
+            "mlp.shared_experts.gate_weight": "mlp.shared_expert_gate.weight",
+            "self_attention.indexer.index_qk_proj.weight": "self_attn.indexer.index_qk_proj.weight",
+            "self_attention.indexer.q_layernorm.weight": "self_attn.indexer.q_layernorm.weight",
+            "self_attention.indexer.k_layernorm.weight": "self_attn.indexer.k_layernorm.weight",
+            "self_attention_hyper_connection.hc_norm.weight": "attn_hyper_connection.hc_norm.weight",
+            "self_attention_hyper_connection.input_mix_weight_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
+            "self_attention_hyper_connection.input_mix_weight_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
+            "self_attention_hyper_connection.block_inject_weight.weight": "attn_hyper_connection.block_inject_weight.weight",
+            "mlp_hyper_connection.hc_norm.weight": "mlp_hyper_connection.hc_norm.weight",
+            "mlp_hyper_connection.input_mix_weight_down.weight": "mlp_hyper_connection.input_mix_weight_down.weight",
+            "mlp_hyper_connection.input_mix_weight_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
+            "mlp_hyper_connection.block_inject_weight.weight": "mlp_hyper_connection.block_inject_weight.weight",
+            "per_layer_embedding.key_proj.weight": "ple.key_proj.weight",
+            "per_layer_embedding.value_proj.weight": "ple.value_proj.weight",
+            "per_layer_embedding.norm_key.weight": "ple.norm_key.weight",
+            "per_layer_embedding.norm_query.weight": "ple.norm_query.weight",
+            "per_layer_embedding.norm_conv.weight": "ple.norm_conv.weight",
+            "per_layer_embedding.conv1d.weight": "ple.conv1d.weight",
+        }
+        for source, target in extra_layer_names.items():
+            add(
+                root + rf"decoder\.layers\.{LID}\." + re.escape(source) + r"$",
+                rf"model.language_model.layers.\g<i>.{target}",
+            )
+
+        # Final 4-stream hyper-connection output mixer
+        for name in (
+            "hc_norm.weight",
+            "input_mix_weight_down.weight",
+            "input_mix_weight_up.weight",
+        ):
+            add(
+                root + r"decoder\.final_norm\." + re.escape(name) + r"$",
+                f"model.language_model.hyper_connection_mixer.{name}",
+            )
+        return rules
+
+
 class Qwen3MoEConvertor(Qwen3BaseConvertor):
     def build_rules(self) -> list[ConvertorRule]:
         LID = r"(?P<i>\d+)"
@@ -1147,6 +1277,7 @@ _MG2HF_CONVERTOR_REGISTRY = {
     SupportedModel.QWEN3: Qwen3DenseConvertor,
     SupportedModel.QWEN3_5: Qwen35Convertor,
     SupportedModel.QWEN3_MOE: Qwen3MoEConvertor,
+    SupportedModel.QWEN4_MOE: Qwen4MoeConvertor,
     SupportedModel.DEEPSEEK_V3: DeepseekV3Convertor,
     # GLM-4.7-Flash: same MLA+MoE HF weight layout as DeepSeek-V3 (MLA q_a/kv_a/
     # kv_b projections, experts.E.{gate,up,down}_proj, shared_experts, router
