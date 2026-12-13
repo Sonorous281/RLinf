@@ -193,6 +193,136 @@ def test_fold_continuous_turns_allows_long_prompt_within_seq_length_and_cross_ve
     assert rec.sampled_token_version_sum == sum([1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3])
 
 
+def test_fold_preserves_call_weighted_staleness_without_token_versions():
+    from rlinf.utils.metric_utils import compute_staleness_metrics
+
+    result = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=1,
+        idx_to_traj=[0, 0],
+        input_ids=[list(range(4)), list(range(9))],
+        prompt_lengths=[2, 6],
+        response_lengths=[2, 3],
+        response_mask=[[True, True], [True, False, True]],
+        is_end=[False, True],
+        rewards=[1.0, 1.0],
+        version_start=[1, 3],
+        version_end=[1, 3],
+    )
+    folded = fold_continuous_turns(result)
+    assert folded.num_sequence == 1
+    actor = MAMegatronActor.__new__(MAMegatronActor)
+    for batch in (result, folded):
+        records = actor._extract_versioned_trajectory_records([batch])
+        metrics = compute_staleness_metrics(records, version=3)
+        assert metrics["data_staleness/mean"] == 2
+        assert metrics["data_staleness/token_mean"] == 1
+        assert metrics["cross_version_call_ratio"] == 0
+
+
+def test_assemble_deliveries_pipelines_async_gets_and_preserves_order():
+    from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+    from rlinf.workers.rollout.session_server.assembly import (
+        assemble_deliveries,
+        assemble_delivery,
+    )
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    events: list[tuple[str, int]] = []
+
+    class _FakeWork:
+        def __init__(self, key: int, payload: GroupPayload):
+            self._key = key
+            self._payload = payload
+
+        def wait(self):
+            events.append(("wait", self._key))
+            return self._payload
+
+    class _FakePayloadChannel:
+        def __init__(self, name: str, payloads: dict[int, GroupPayload]):
+            self.name = name
+            self._payloads = payloads
+            self.removed: list[int] = []
+
+        def get(self, key=None, async_op: bool = False):
+            events.append(("get_async" if async_op else "get_sync", key))
+            if async_op:
+                return _FakeWork(key, self._payloads[key])
+            return self._payloads[key]
+
+        def remove_key(self, key=None, async_op: bool = False):
+            self.removed.append(key)
+
+    def _make_payload(gid: int) -> GroupPayload:
+        return GroupPayload(
+            group_id=gid,
+            parts=[
+                PayloadPart(
+                    group_id=gid,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[1, 2, gid],
+                    output_ids=[10, 11],
+                    logprobs=[-0.1, -0.2],
+                    finish_reason={"type": "stop"},
+                    version_start=1,
+                    weight_version=1,
+                ),
+                PayloadPart(
+                    group_id=gid,
+                    traj_index=-1,
+                    turn_index=-1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=None,
+                    weight_version=None,
+                    finish_reason={},
+                    last=True,
+                    verdicts={
+                        0: {
+                            "kept_lens": {0: 2},
+                            "continues_prev": {0: False},
+                            "is_end": {0: True},
+                        }
+                    },
+                    rewards=[float(gid)],
+                ),
+            ],
+        )
+
+    payloads = {101: _make_payload(101), 102: _make_payload(102), 103: _make_payload(103)}
+    ch = _FakePayloadChannel("SessionPayload-0_0", payloads)
+    deliveries = [
+        GroupDelivery(
+            group_id=gid,
+            task_name="libero",
+            payload_ref=PayloadRef(locator="channel://SessionPayload-0_0", key=gid),
+        )
+        for gid in (101, 102, 103)
+    ]
+    cfg = OmegaConf.create(
+        {"algorithm": {"recompute_logprobs": True}, "rollout": {"return_logprobs": True}}
+    )
+    results = assemble_deliveries(deliveries, [ch], cfg)
+    assert [r.group_id for r in results] == [101, 102, 103]
+    assert [r.rewards for r in results] == [[101.0], [102.0], [103.0]]
+    assert ch.removed == [101, 102, 103]
+    # All async gets must be launched before the first .wait() runs.
+    assert events == [
+        ("get_async", 101),
+        ("get_async", 102),
+        ("get_async", 103),
+        ("wait", 101),
+        ("wait", 102),
+        ("wait", 103),
+    ]
+    # Matches single-delivery assembly output field-for-field.
+    single = assemble_delivery(deliveries[1], [ch], cfg)
+    assert results[1] == single
+
+
 def test_fold_continuous_turns_respects_max_seq_length():
     """Folding still splits if total sequence length exceeds runner.seq_length."""
     res = DynamicRolloutResult(

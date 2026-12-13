@@ -1849,3 +1849,335 @@ def test_ragged_actor_and_critic_model_input_contract(
     assert torch.equal(collect(output)[..., 0], expected.float() * 2)
     output.sum().backward()
     assert model.weight.grad.item() == expected.sum().item()
+
+
+def test_pack_unpack_cpu_tensors_shm_roundtrip_and_zero_leak():
+    from multiprocessing.shared_memory import SharedMemory
+
+    from rlinf.utils.distributed import (
+        _ShmBroadcastEnvelope,
+        pack_cpu_tensors_to_shm,
+        unpack_cpu_tensors_from_shm,
+    )
+
+    shared_img = torch.randn(256, 256, dtype=torch.bfloat16)
+    big_ids = torch.arange(32768, dtype=torch.int64)
+    small_meta = torch.tensor([1, 2, 3], dtype=torch.int32)
+    payload = [
+        DynamicRolloutResult(
+            num_sequence=2,
+            group_size=1,
+            idx_to_traj=[0, 0],
+            input_ids=[[1, 2, 3], [4, 5, 6]],
+            prompt_lengths=[2, 2],
+            response_lengths=[1, 1],
+            is_end=[False, True],
+            rewards=[0.0, 1.0],
+            multi_modal_inputs=[
+                {"pixel_values": [shared_img], "meta": small_meta},
+                {"pixel_values": [shared_img], "ids": big_ids},
+            ],
+        )
+    ]
+
+    shm, env = pack_cpu_tensors_to_shm(payload, min_bytes=64 * 1024)
+    assert shm is not None
+    assert isinstance(env, _ShmBroadcastEnvelope)
+    assert len(env.specs) == 2  # shared_img deduplicated + big_ids
+    shm_name = shm.name
+    try:
+        restored = unpack_cpu_tensors_from_shm(env)
+    finally:
+        shm.close()
+        shm.unlink()
+
+    # Segment must be unlinked cleanly with no leak.
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=shm_name, create=False)
+
+    mm0 = restored[0].multi_modal_inputs[0]
+    mm1 = restored[0].multi_modal_inputs[1]
+    assert torch.equal(mm0["pixel_values"][0], shared_img)
+    assert mm0["pixel_values"][0] is mm1["pixel_values"][0]  # aliasing preserved
+    assert torch.equal(mm1["ids"], big_ids)
+    assert torch.equal(mm0["meta"], small_meta)
+    assert restored[0].input_ids == [[1, 2, 3], [4, 5, 6]]
+
+
+def test_broadcast_from_data_io_uses_shm_and_falls_back_cross_node(monkeypatch):
+    pytest.importorskip("megatron.core")
+    import threading
+
+    from rlinf.utils.distributed import _ShmBroadcastEnvelope
+    from rlinf.workers.megatron_worker import MegatronWorker
+
+    # Simulate an 8-rank TP=4 x CP=2 DP replica using in-process barrier channels.
+    mp_groups = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    cp_groups = [[0, 4], [1, 5], [2, 6], [3, 7]]
+
+    def _run_sim(allow_peer_shm: bool):
+        barriers: dict[tuple[int, ...], threading.Barrier] = {}
+        slots: dict[tuple[int, ...], list] = {}
+        wire_types: list[type] = []
+        lock = threading.Lock()
+
+        def _make_worker(rank: int):
+            w = MegatronWorker.__new__(MegatronWorker)
+            w._group_name = "actor"
+            w._rank = rank
+            w.is_data_io_rank = rank == 0
+
+            def _mp_cp():
+                mp = mp_groups[0] if rank < 4 else mp_groups[1]
+                cp = cp_groups[rank % 4]
+                return mp, cp
+
+            w._mp_cp_global_ranks = _mp_cp
+
+            def _bcast(obj, groups, src=None):
+                ranks = tuple(groups[0][1])
+                src_r = src[1] if src is not None else ranks[0]
+                with lock:
+                    if ranks not in barriers:
+                        barriers[ranks] = threading.Barrier(len(ranks))
+                        slots[ranks] = [None]
+                bar = barriers[ranks]
+                if rank == src_r:
+                    slots[ranks][0] = obj
+                    with lock:
+                        wire_types.append(type(obj))
+                bar.wait()
+                val = slots[ranks][0]
+                bar.wait()
+                return val
+
+            w.broadcast = _bcast
+            return w
+
+        if not allow_peer_shm:
+            from rlinf.workers import megatron_worker as mw_mod
+
+            def _fail_open(name, **_kw):
+                raise FileNotFoundError(name)
+
+            monkeypatch.setattr(mw_mod, "open_shm_untracked", _fail_open)
+
+        img = torch.randn(256, 256, dtype=torch.bfloat16)
+        root_payload = {"pixel_values": [img], "tag": "step1"}
+        workers = [_make_worker(r) for r in range(8)]
+        outputs = [None] * 8
+        errors = []
+
+        def _target(r):
+            try:
+                outputs[r] = workers[r]._broadcast_from_data_io(
+                    root_payload if r == 0 else None
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_target, args=(r,)) for r in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        for r in range(8):
+            assert outputs[r]["tag"] == "step1"
+            assert torch.equal(outputs[r]["pixel_values"][0], img)
+        return workers, wire_types
+
+    same_node_workers, same_wire = _run_sim(allow_peer_shm=True)
+    assert all(w._shm_broadcast_capable is True for w in same_node_workers)
+    assert _ShmBroadcastEnvelope in same_wire
+
+    cross_node_workers, cross_wire = _run_sim(allow_peer_shm=False)
+    assert all(w._shm_broadcast_capable is False for w in cross_node_workers)
+    assert _ShmBroadcastEnvelope not in cross_wire
+
+
+def test_chunked_vocab_parallel_logprobs_forward_backward_parity(monkeypatch):
+    from rlinf.utils import distributed as dist_mod
+
+    monkeypatch.setattr(
+        dist_mod.parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        dist_mod.parallel_state, "get_tensor_model_parallel_rank", lambda: 0
+    )
+    monkeypatch.setattr(
+        dist_mod.parallel_state, "get_tensor_model_parallel_group", lambda: None
+    )
+
+    torch.manual_seed(42)
+    B, S, V = 2, 130, 64
+    logits_ref = torch.randn(B, S, V, dtype=torch.float32, requires_grad=True)
+    logits_fast = logits_ref.detach().clone().requires_grad_(True)
+    index = torch.randint(0, V, (B, S), dtype=torch.long)
+
+    ref_lp = torch.log_softmax(logits_ref / 0.7, dim=-1).gather(
+        -1, index.unsqueeze(-1)
+    ).squeeze(-1)
+    fast_lp = dist_mod.vocab_parallel_log_probs_from_logits(
+        logits_fast, index, chunk_size=32, temperature=0.7
+    )
+    torch.testing.assert_close(fast_lp, ref_lp, atol=1e-5, rtol=1e-5)
+
+    grad_out = torch.randn_like(ref_lp)
+    ref_lp.backward(grad_out)
+    fast_lp.backward(grad_out)
+    torch.testing.assert_close(logits_fast.grad, logits_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_pack_dataclass_tensors_scalar_list_fast_path():
+    from rlinf.scheduler.cluster.utils import (
+        pack_dataclass_tensors,
+        unpack_dataclass_tensors,
+    )
+
+    t = torch.randn(8, 8)
+    obj = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[list(range(1000))],
+        prompt_lengths=[500],
+        response_lengths=[500],
+        rollout_logprobs=[[-0.5] * 500],
+        is_end=[True],
+        rewards=[1.0],
+        multi_modal_inputs=[{"a": t, "b": t}],
+    )
+    skeleton, tensors = pack_dataclass_tensors(obj)
+    assert len(tensors) == 1 and tensors[0] is t
+    restored = unpack_dataclass_tensors(skeleton, tensors)
+    assert restored.input_ids == obj.input_ids
+    assert restored.rollout_logprobs == obj.rollout_logprobs
+    assert restored.multi_modal_inputs[0]["a"] is restored.multi_modal_inputs[0]["b"]
+
+
+def test_balance_dynamic_actor_batch_equal_size_preserves_locality():
+    import pickle
+    import threading
+
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+    from rlinf.utils import distributed as dist_mod
+    from rlinf.utils.distributed import balance_dynamic_actor_batch
+
+    world_size = 4
+    # Rank 0 has heavy rows, rank 1-3 have mostly light rows (imbalanced FLOPs, equal counts=6)
+    rank_lens = [
+        [8000, 7500, 7000, 1200, 1100, 1000],
+        [1000, 1000, 1100, 1200, 1300, 1400],
+        [1000, 1100, 1200, 1300, 1400, 1500],
+        [2000, 2100, 2200, 2300, 2400, 2500],
+    ]
+    all_gather_barrier = threading.Barrier(world_size)
+    all_gather_buf = [None] * world_size
+    a2a_barrier = threading.Barrier(world_size)
+    a2a_boxes: list[list[list]] = [None] * world_size
+
+    class _FakeGroup:
+        pass
+
+    tls = threading.local()
+    orig_ws = torch.distributed.get_world_size
+    orig_rk = torch.distributed.get_rank
+    orig_ag = torch.distributed.all_gather_object
+    orig_ar = torch.distributed.all_reduce
+    orig_gb = torch.distributed.get_backend
+    orig_a2a = dist_mod._all_to_all_pickled
+    ar_barrier = threading.Barrier(world_size)
+    ar_vals = [0.0] * world_size
+
+    def _fake_ar(tensor, op=None, group=None):
+        ar_vals[tls.rank] = float(tensor.item())
+        ar_barrier.wait()
+        if op == torch.distributed.ReduceOp.MAX:
+            tensor.fill_(max(ar_vals))
+        else:
+            tensor.fill_(sum(ar_vals))
+        ar_barrier.wait()
+
+    def _fake_ws(group=None):
+        return world_size
+
+    def _fake_rk(group=None):
+        return tls.rank
+
+    def _fake_ag(out_list, obj, group=None):
+        all_gather_buf[tls.rank] = obj
+        all_gather_barrier.wait()
+        for i in range(world_size):
+            out_list[i] = all_gather_buf[i]
+        all_gather_barrier.wait()
+
+    def _fake_a2a(outgoing, dp_group):
+        a2a_boxes[tls.rank] = outgoing
+        a2a_barrier.wait()
+        incoming = []
+        for src in range(world_size):
+            incoming.extend(a2a_boxes[src][tls.rank])
+        sent_bytes = sum(len(pickle.dumps(x)) for x in outgoing if x)
+        a2a_barrier.wait()
+        return incoming, sent_bytes
+
+    torch.distributed.get_world_size = _fake_ws
+    torch.distributed.get_rank = _fake_rk
+    torch.distributed.all_gather_object = _fake_ag
+    torch.distributed.all_reduce = _fake_ar
+    torch.distributed.get_backend = lambda group=None: "gloo"
+    dist_mod._all_to_all_pickled = _fake_a2a
+    try:
+        plans = [None] * world_size
+        batches_out = [None] * world_size
+        errors = []
+
+        def _worker(r):
+            tls.rank = r
+            try:
+                rows = [torch.arange(L, dtype=torch.long) for L in rank_lens[r]]
+                batch = DynamicActorBatch(
+                    input_ids=rows,
+                    response_mask=[torch.ones(L, dtype=torch.bool) for L in rank_lens[r]],
+                    prompt_lengths=torch.tensor([10] * len(rows)),
+                    response_lengths=torch.tensor([L - 10 for L in rank_lens[r]]),
+                    rewards=torch.ones(len(rows)),
+                    is_end=torch.ones(len(rows), dtype=torch.bool),
+                    idx_to_traj=list(range(len(rows))),
+                )
+                b_out, plan = balance_dynamic_actor_batch(
+                    batch,
+                    _FakeGroup(),
+                    balance_by_flops=True,
+                    equal_size=True,
+                    return_plan=True,
+                )
+                batches_out[r] = b_out
+                plans[r] = plan
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        # Every rank keeps exact uniform count (6 rows), balanced FLOPs, and low migration!
+        for r in range(world_size):
+            assert len(batches_out[r]["input_ids"]) == 6
+            assert plans[r].metrics["flop_max_over_mean_after"] < 1.15
+            # Locality-preserving swaps should migrate far fewer than 50% of rows
+            # (old non-locality Karmarkar-Karp migrated ~75-95%).
+            mig = plans[r].metrics["migrated_row_ratio"]
+            assert mig < 0.35, (
+                f"Expected locality-preserving migration < 0.35, got {mig}"
+            )
+    finally:
+        torch.distributed.get_world_size = orig_ws
+        torch.distributed.get_rank = orig_rk
+        torch.distributed.all_gather_object = orig_ag
+        torch.distributed.all_reduce = orig_ar
+        torch.distributed.get_backend = orig_gb
+        dist_mod._all_to_all_pickled = orig_a2a

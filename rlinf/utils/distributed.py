@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import os
 import pickle
+import sys
 import time
 from collections import UserDict
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from multiprocessing.shared_memory import SharedMemory
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -375,52 +379,40 @@ def balance_dynamic_actor_batch(
             return batch, noop_plan
         return batch
 
-    if equal_size and total_real % world_size == 0:
-        partitions = get_seqlen_balanced_partitions(
-            all_costs, k_partitions=world_size, equal_size=True
-        )
-    elif equal_size:
-        # Keep per-rank row counts within +/- 1 while balancing FLOP cost.
-        base, rem = divmod(total_real, world_size)
-        caps = [base + (1 if r < rem else 0) for r in range(world_size)]
-        order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
-        partitions = [[] for _ in range(world_size)]
-        loads = [0] * world_size
-        for item_idx in order:
-            target = min(
-                (r for r in range(world_size) if len(partitions[r]) < caps[r]),
-                key=lambda r: (loads[r], len(partitions[r]), r),
+    avg_cost = sum(all_costs) / world_size
+    base, rem = divmod(total_real, world_size)
+    max_cap = (total_real + world_size - 1) // world_size
+    # Locality-preserving donor-recipient FLOP balancing:
+    # keep each rank's own rows in place and balance FLOPs via capped moves
+    # and 1-for-1 swaps, cutting multimodal all-to-all migration ~4-6x vs
+    # global LPT for both equal_size=True (exact base/base+1 counts) and
+    # equal_size=False (capped max_cap). Falls back to LPT + optimal
+    # partition permutation if residual imbalance exceeds 2%.
+    caps = (
+        [base + (1 if r < rem else 0) for r in range(world_size)]
+        if equal_size
+        else [max_cap] * world_size
+    )
+    partitions = [[] for _ in range(world_size)]
+    loads = [0] * world_size
+    for idx in range(total_real):
+        r0 = origin_rank[idx]
+        partitions[r0].append(idx)
+        loads[r0] += all_costs[idx]
+    # Satisfy per-rank row caps before FLOP balancing. When equal_size=True,
+    # sum(caps) == total_real so every rank reaches exact target count caps[r].
+    for r in range(world_size):
+        while len(partitions[r]) > caps[r]:
+            rec = min(
+                (d for d in range(world_size) if len(partitions[d]) < caps[d]),
+                key=lambda d: (loads[d], len(partitions[d]), d),
             )
-            partitions[target].append(item_idx)
-            loads[target] += all_costs[item_idx]
-        partitions = [sorted(part) for part in partitions]
-    else:
-        # Locality-preserving donor-recipient FLOP balancing with row-count cap:
-        # keep ranks' own rows in place and balance FLOPs via capped 1-way moves
-        # and 1-for-1 swaps so max_rows <= ceil(total_real / world_size) (zero
-        # dummy rows when total_real % world_size == 0!) while cutting multimodal
-        # all-to-all migration ~4-6x vs global LPT. Falls back to LPT + optimal
-        # permutation if residual imbalance exceeds 2%.
-        avg_cost = sum(all_costs) / world_size
-        max_cap = (total_real + world_size - 1) // world_size
-        partitions = [[] for _ in range(world_size)]
-        loads = [0] * world_size
-        for idx in range(total_real):
-            r0 = origin_rank[idx]
-            partitions[r0].append(idx)
-            loads[r0] += all_costs[idx]
-        # Ensure every rank has between 1 and max_cap rows before FLOP balancing.
-        for r in range(world_size):
-            while len(partitions[r]) > max_cap:
-                rec = min(
-                    (d for d in range(world_size) if len(partitions[d]) < max_cap),
-                    key=lambda d: (loads[d], len(partitions[d]), d),
-                )
-                row = max(partitions[r], key=lambda idx: (all_costs[idx], -idx))
-                partitions[r].remove(row)
-                loads[r] -= all_costs[row]
-                partitions[rec].append(row)
-                loads[rec] += all_costs[row]
+            row = max(partitions[r], key=lambda idx: (all_costs[idx], -idx))
+            partitions[r].remove(row)
+            loads[r] -= all_costs[row]
+            partitions[rec].append(row)
+            loads[rec] += all_costs[row]
+    if not equal_size:
         for r in range(world_size):
             if not partitions[r]:
                 donor = max(
@@ -432,107 +424,132 @@ def balance_dynamic_actor_batch(
                 loads[donor] -= all_costs[row]
                 partitions[r].append(row)
                 loads[r] += all_costs[row]
-        for _ in range(total_real * 4):
-            r_max = max(range(world_size), key=lambda r: (loads[r], -r))
-            r_min = min(range(world_size), key=lambda r: (loads[r], r))
-            if avg_cost <= 0 or loads[r_max] <= avg_cost * 1.008:
-                break
-            improved = False
-            best_move = None
-            best_move_max = loads[r_max]
-            if len(partitions[r_max]) > 1 and len(partitions[r_min]) < max_cap:
-                cand = min(
-                    partitions[r_max],
-                    key=lambda idx: (
-                        max(
-                            loads[r_max] - all_costs[idx],
-                            loads[r_min] + all_costs[idx],
-                        ),
-                        idx,
+    for _ in range(total_real * 4):
+        r_max = max(range(world_size), key=lambda r: (loads[r], -r))
+        r_min = min(range(world_size), key=lambda r: (loads[r], r))
+        if avg_cost <= 0 or loads[r_max] <= avg_cost * 1.008:
+            break
+        improved = False
+        best_move = None
+        best_move_max = loads[r_max]
+        if (
+            not equal_size
+            and len(partitions[r_max]) > 1
+            and len(partitions[r_min]) < max_cap
+        ):
+            cand = min(
+                partitions[r_max],
+                key=lambda idx: (
+                    max(
+                        loads[r_max] - all_costs[idx],
+                        loads[r_min] + all_costs[idx],
                     ),
-                )
-                c = all_costs[cand]
-                nm = max(loads[r_max] - c, loads[r_min] + c)
-                if nm < best_move_max:
-                    best_move_max = nm
-                    best_move = cand
-            best_swap = None
-            best_swap_max = loads[r_max]
-            for a in partitions[r_max]:
-                ca = all_costs[a]
-                for b in partitions[r_min]:
-                    cb = all_costs[b]
-                    if ca <= cb:
-                        continue
-                    nm = max(loads[r_max] - ca + cb, loads[r_min] - cb + ca)
-                    if nm < best_swap_max:
-                        best_swap_max = nm
-                        best_swap = (a, b)
-            if best_move is not None and (
-                best_swap is None or best_move_max <= best_swap_max
-            ):
-                c = all_costs[best_move]
-                partitions[r_max].remove(best_move)
-                loads[r_max] -= c
-                partitions[r_min].append(best_move)
-                loads[r_min] += c
-                improved = True
-            elif best_swap is not None:
-                a, b = best_swap
+                    idx,
+                ),
+            )
+            c = all_costs[cand]
+            nm = max(loads[r_max] - c, loads[r_min] + c)
+            if nm < best_move_max:
+                best_move_max = nm
+                best_move = cand
+        best_swap = None
+        best_swap_max = loads[r_max]
+        for a in partitions[r_max]:
+            ca = all_costs[a]
+            for b in partitions[r_min]:
+                cb = all_costs[b]
+                if ca <= cb:
+                    continue
+                nm = max(loads[r_max] - ca + cb, loads[r_min] - cb + ca)
+                if nm < best_swap_max:
+                    best_swap_max = nm
+                    best_swap = (a, b)
+        if best_move is not None and (
+            best_swap is None or best_move_max <= best_swap_max
+        ):
+            c = all_costs[best_move]
+            partitions[r_max].remove(best_move)
+            loads[r_max] -= c
+            partitions[r_min].append(best_move)
+            loads[r_min] += c
+            improved = True
+        elif best_swap is not None:
+            a, b = best_swap
+            partitions[r_max].remove(a)
+            partitions[r_min].remove(b)
+            partitions[r_max].append(b)
+            partitions[r_min].append(a)
+            loads[r_max] += all_costs[b] - all_costs[a]
+            loads[r_min] += all_costs[a] - all_costs[b]
+            improved = True
+        else:
+            best_any = None
+            best_any_max = loads[r_max]
+            for r_other in range(world_size):
+                if r_other == r_max or loads[r_other] >= avg_cost:
+                    continue
+                for a in partitions[r_max]:
+                    ca = all_costs[a]
+                    for b in partitions[r_other]:
+                        cb = all_costs[b]
+                        if ca <= cb:
+                            continue
+                        nm = max(
+                            loads[r_max] - ca + cb,
+                            loads[r_other] - cb + ca,
+                        )
+                        if nm < best_any_max:
+                            best_any_max = nm
+                            best_any = (r_other, a, b)
+            if best_any is not None:
+                r_other, a, b = best_any
                 partitions[r_max].remove(a)
-                partitions[r_min].remove(b)
+                partitions[r_other].remove(b)
                 partitions[r_max].append(b)
-                partitions[r_min].append(a)
+                partitions[r_other].append(a)
                 loads[r_max] += all_costs[b] - all_costs[a]
-                loads[r_min] += all_costs[a] - all_costs[b]
+                loads[r_other] += all_costs[a] - all_costs[b]
                 improved = True
-            else:
-                best_any = None
-                best_any_max = loads[r_max]
-                for r_other in range(world_size):
-                    if r_other == r_max or loads[r_other] >= avg_cost:
-                        continue
-                    for a in partitions[r_max]:
-                        ca = all_costs[a]
-                        for b in partitions[r_other]:
-                            cb = all_costs[b]
-                            if ca <= cb:
-                                continue
-                            nm = max(
-                                loads[r_max] - ca + cb,
-                                loads[r_other] - cb + ca,
-                            )
-                            if nm < best_any_max:
-                                best_any_max = nm
-                                best_any = (r_other, a, b)
-                if best_any is not None:
-                    r_other, a, b = best_any
-                    partitions[r_max].remove(a)
-                    partitions[r_other].remove(b)
-                    partitions[r_max].append(b)
-                    partitions[r_other].append(a)
-                    loads[r_max] += all_costs[b] - all_costs[a]
-                    loads[r_other] += all_costs[a] - all_costs[b]
-                    improved = True
-            if not improved:
-                break
-        if avg_cost > 0 and max(loads) > avg_cost * 1.02:
-            # Fallback to global LPT + locality-maximizing partition permutation
+        if not improved:
+            break
+    if avg_cost > 0 and max(loads) > avg_cost * 1.02:
+        # Fallback to global LPT + locality-maximizing partition permutation,
+        # adopted only when it materially improves max load over local swaps.
+        local_max_load = max(loads)
+        if equal_size and total_real % world_size == 0:
+            fb_partitions = get_seqlen_balanced_partitions(
+                all_costs, k_partitions=world_size, equal_size=True
+            )
+        elif equal_size:
             order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
-            partitions = [[] for _ in range(world_size)]
-            loads = [0] * world_size
+            fb_partitions = [[] for _ in range(world_size)]
+            fb_loads = [0] * world_size
+            for item_idx in order:
+                target = min(
+                    (r for r in range(world_size) if len(fb_partitions[r]) < caps[r]),
+                    key=lambda r: (fb_loads[r], len(fb_partitions[r]), r),
+                )
+                fb_partitions[target].append(item_idx)
+                fb_loads[target] += all_costs[item_idx]
+        else:
+            order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
+            fb_partitions = [[] for _ in range(world_size)]
+            fb_loads = [0] * world_size
             for rank_idx, item_idx in enumerate(order[:world_size]):
-                partitions[rank_idx].append(item_idx)
-                loads[rank_idx] += all_costs[item_idx]
+                fb_partitions[rank_idx].append(item_idx)
+                fb_loads[rank_idx] += all_costs[item_idx]
             for item_idx in order[world_size:]:
                 target = min(
-                    range(world_size), key=lambda r: (loads[r], len(partitions[r]), r)
+                    range(world_size),
+                    key=lambda r: (fb_loads[r], len(fb_partitions[r]), r),
                 )
-                partitions[target].append(item_idx)
-                loads[target] += all_costs[item_idx]
+                fb_partitions[target].append(item_idx)
+                fb_loads[target] += all_costs[item_idx]
+        fb_max_load = max(sum(all_costs[i] for i in part) for part in fb_partitions)
+        if fb_max_load < local_max_load * 0.985:
             all_seqlens = sum(seqlens, [])
             overlap = [[0] * world_size for _ in range(world_size)]
-            for p_idx, part in enumerate(partitions):
+            for p_idx, part in enumerate(fb_partitions):
                 for gidx in part:
                     overlap[p_idx][origin_rank[gidx]] += all_seqlens[gidx]
             try:
@@ -545,11 +562,12 @@ def balance_dynamic_actor_batch(
                 for p_idx, r_idx in zip(
                     row_ind.tolist(), col_ind.tolist(), strict=True
                 ):
-                    permuted[r_idx] = partitions[p_idx]
-                partitions = permuted
+                    permuted[r_idx] = fb_partitions[p_idx]
+                fb_partitions = permuted
             except Exception:
                 pass
-        partitions = [sorted(part) for part in partitions]
+            partitions = fb_partitions
+    partitions = [sorted(part) for part in partitions]
 
     start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
     destination = {
@@ -1959,45 +1977,60 @@ class _ChunkedVocabParallelLogProbs(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, labels, chunk_size, temperature):
-        from megatron.core import tensor_parallel
+        tp_size = parallel_state.get_tensor_model_parallel_world_size()
+        tp_rank = parallel_state.get_tensor_model_parallel_rank() if tp_size > 1 else 0
+        group = parallel_state.get_tensor_model_parallel_group() if tp_size > 1 else None
+        width = logits.size(-1)
+        local = labels.long() - tp_rank * width
+        outside = (local < 0) | (local >= width)
+        local.masked_fill_(outside, 0)
 
-        ctx.save_for_backward(logits, labels)
+        # Reduce all rows at once; only the FP32 vocabulary workspace needs chunking.
+        extreme = torch.amax if temperature > 0 else torch.amin
+        maxima = extreme(logits, dim=-1).float().div_(temperature)
+        if group is not None:
+            torch.distributed.all_reduce(maxima, op=ReduceOp.MAX, group=group)
+        stats = maxima.new_empty((2, *labels.shape))
+        for start in range(0, logits.shape[-2], chunk_size):
+            rows = slice(start, start + chunk_size)
+            chunk = logits[..., rows, :].to(torch.float32, copy=True)
+            if temperature != 1.0:
+                chunk.div_(temperature)
+            chunk.sub_(maxima[..., rows, None])
+            target = chunk.gather(-1, local[..., rows, None]).squeeze(-1)
+            stats[0, ..., rows] = target.masked_fill_(outside[..., rows], 0)
+            stats[1, ..., rows] = chunk.exp_().sum(dim=-1)
+            del chunk
+        if group is not None:
+            torch.distributed.all_reduce(stats, op=ReduceOp.SUM, group=group)
+        predicted, denominator = stats.unbind()
+        ctx.save_for_backward(logits, local, outside, maxima, denominator)
         ctx.chunk_size = chunk_size
         ctx.temperature = temperature
-        output = torch.empty_like(labels, dtype=torch.float32)
-        for start in range(0, logits.shape[-2], chunk_size):
-            stop = start + chunk_size
-            # Megatron cross-entropy mutates its FP32 input into probabilities.
-            chunk = logits[..., start:stop, :].to(torch.float32, copy=True)
-            chunk.div_(temperature)
-            output[..., start:stop] = -tensor_parallel.vocab_parallel_cross_entropy(
-                chunk, labels[..., start:stop]
-            )
-        return output
+        return predicted - denominator.log()
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output):
-        from megatron.core import tensor_parallel
-
-        logits, labels = ctx.saved_tensors
+        logits, local, outside, maxima, denominator = ctx.saved_tensors
         grad_input = torch.empty_like(logits)
+        # d log p(y) / d logits = (one_hot(y) - p) / temperature on this shard.
         for start in range(0, logits.shape[-2], ctx.chunk_size):
-            stop = start + ctx.chunk_size
-            with torch.enable_grad():
-                chunk = (
-                    logits[..., start:stop, :]
-                    .detach()
-                    .to(torch.float32, copy=True)
-                    .requires_grad_(True)
-                )
-                log_probs = -tensor_parallel.vocab_parallel_cross_entropy(
-                    chunk / ctx.temperature, labels[..., start:stop]
-                )
-                (gradient,) = torch.autograd.grad(
-                    log_probs, chunk, grad_outputs=grad_output[..., start:stop]
-                )
-            grad_input[..., start:stop, :].copy_(gradient)
+            rows = slice(start, start + ctx.chunk_size)
+            chunk = logits[..., rows, :].to(torch.float32, copy=True)
+            if ctx.temperature != 1.0:
+                chunk.div_(ctx.temperature)
+            chunk.sub_(maxima[..., rows, None]).exp_().div_(
+                denominator[..., rows, None]
+            )
+            chunk.scatter_add_(
+                -1, local[..., rows, None], outside[..., rows, None].float() - 1
+            )
+            chunk.mul_(-grad_output[..., rows, None])
+            if ctx.temperature != 1.0:
+                chunk.div_(ctx.temperature)
+            grad_input[..., rows, :].copy_(chunk)
+            del chunk
         return grad_input, None, None, None
 
 
@@ -2099,3 +2132,172 @@ class ScopedTimer:
                     f"Attempted to store new duration for {name=} before consuming last measurement. Call consume_durations() to consume the last set of measurements."
                 )
             self._duration_log[name] = self._timer.get(name=name)
+
+
+_SHM_BROADCAST_MIN_TENSOR_BYTES = 64 * 1024
+_SHM_ALIGN_BYTES = 64
+
+
+@dataclass(slots=True)
+class _ShmTensorPlaceholder:
+    """Placeholder replacing a CPU tensor packed into a POSIX shared-memory segment."""
+
+    index: int
+
+
+@dataclass(slots=True)
+class _ShmBroadcastEnvelope:
+    """Metadata envelope sent over Gloo while bulk CPU tensors travel via /dev/shm."""
+
+    shm_name: str
+    sender_pid: int
+    specs: list[tuple[int, int, tuple[int, ...], torch.dtype]]
+    skeleton: Any
+
+
+def open_shm_untracked(
+    name: str, *, sender_pid: Optional[int] = None
+) -> SharedMemory:
+    """Open an existing shared-memory segment on a non-owning receiver process.
+
+    Prevents Python's ``resource_tracker`` from warning or double-unlinking when
+    the sender process unlinks the segment after the post-read synchronization
+    barrier. When ``sender_pid`` matches the current process (e.g. in-process
+    threads), skips unregistering so the creator's tracker entry stays intact.
+    """
+    if sys.version_info >= (3, 13):
+        return SharedMemory(name=name, create=False, track=False)
+    shm = SharedMemory(name=name, create=False)
+    if sender_pid != os.getpid():
+        try:
+            from multiprocessing import resource_tracker
+
+            resource_tracker.unregister(shm._name, "shared_memory")
+        except Exception:
+            pass
+    return shm
+
+
+def pack_cpu_tensors_to_shm(
+    obj: Any,
+    *,
+    min_bytes: int = _SHM_BROADCAST_MIN_TENSOR_BYTES,
+) -> tuple[Optional[SharedMemory], Any]:
+    """Pack large CPU tensors inside ``obj`` into one contiguous POSIX shared-memory segment.
+
+    Preserves tensor aliasing (duplicate references to the same tensor object are
+    written once and restored as shared references), supports all PyTorch dtypes
+    (including ``bfloat16``), and falls back cleanly to returning ``(None, obj)``
+    when no tensors meet ``min_bytes`` or ``SharedMemory`` allocation fails.
+    """
+    tensors: list[torch.Tensor] = []
+    tensor_indices: dict[int, int] = {}
+
+    def _extract(value: Any) -> Any:
+        if isinstance(value, torch.Tensor):
+            if (
+                value.device.type == "cpu"
+                and not value.requires_grad
+                and value.numel() * value.element_size() >= min_bytes
+            ):
+                tid = id(value)
+                idx = tensor_indices.get(tid)
+                if idx is None:
+                    idx = len(tensors)
+                    tensor_indices[tid] = idx
+                    tensors.append(value)
+                return _ShmTensorPlaceholder(idx)
+            return value
+        if is_dataclass(value) and not isinstance(value, type):
+            packed = copy.copy(value)
+            for f in fields(value):
+                object.__setattr__(packed, f.name, _extract(getattr(value, f.name)))
+            return packed
+        if type(value) is dict:
+            return {k: _extract(v) for k, v in value.items()}
+        if type(value) is list:
+            return [
+                x if type(x) is int or type(x) is float else _extract(x) for x in value
+            ]
+        if type(value) is tuple:
+            return tuple(_extract(x) for x in value)
+        return value
+
+    skeleton = _extract(obj)
+    if not tensors:
+        return None, obj
+
+    specs: list[tuple[int, int, tuple[int, ...], torch.dtype]] = []
+    cursor = 0
+    for t in tensors:
+        nbytes = t.numel() * t.element_size()
+        offset = (cursor + _SHM_ALIGN_BYTES - 1) & ~(_SHM_ALIGN_BYTES - 1)
+        specs.append((offset, nbytes, tuple(t.shape), t.dtype))
+        cursor = offset + nbytes
+
+    try:
+        shm = SharedMemory(create=True, size=max(cursor, 1))
+    except OSError:
+        return None, obj
+
+    try:
+        shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
+        for t, (offset, nbytes, _shape, _dtype) in zip(tensors, specs):
+            if nbytes > 0:
+                src_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+                shm_u8[offset : offset + nbytes].copy_(src_u8)
+        del shm_u8
+    except Exception:
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+    return shm, _ShmBroadcastEnvelope(
+        shm_name=shm.name, sender_pid=os.getpid(), specs=specs, skeleton=skeleton
+    )
+
+
+def unpack_cpu_tensors_from_shm(envelope: _ShmBroadcastEnvelope) -> Any:
+    """Materialize owned CPU tensor clones from a shared-memory broadcast envelope."""
+    shm = open_shm_untracked(envelope.shm_name, sender_pid=envelope.sender_pid)
+    try:
+        shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
+        tensors: list[torch.Tensor] = []
+        for offset, nbytes, shape, dtype in envelope.specs:
+            if nbytes == 0:
+                tensors.append(torch.empty(shape, dtype=dtype))
+            else:
+                tensors.append(
+                    shm_u8[offset : offset + nbytes]
+                    .view(dtype)
+                    .reshape(shape)
+                    .clone()
+                )
+        del shm_u8
+    finally:
+        shm.close()
+
+    def _restore(value: Any) -> Any:
+        if isinstance(value, _ShmTensorPlaceholder):
+            return tensors[value.index]
+        if is_dataclass(value) and not isinstance(value, type):
+            restored = copy.copy(value)
+            for f in fields(value):
+                object.__setattr__(restored, f.name, _restore(getattr(value, f.name)))
+            return restored
+        if type(value) is dict:
+            return {k: _restore(v) for k, v in value.items()}
+        if type(value) is list:
+            return [
+                x if type(x) is int or type(x) is float else _restore(x) for x in value
+            ]
+        if type(value) is tuple:
+            return tuple(_restore(x) for x in value)
+        return value
+
+    return _restore(envelope.skeleton)

@@ -23,7 +23,7 @@ produces one sequence — the layout the agent loop's
 """
 
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -40,6 +40,7 @@ from rlinf.workers.rollout.session_server.payload import (
 )
 
 __all__ = [
+    "assemble_deliveries",
     "assemble_delivery",
     "assemble_group_payload",
     "fold_continuous_turns",
@@ -404,6 +405,7 @@ def fold_continuous_turns(
         )
     sub_trajs = (result.extra_fields_train or {}).get("idx_to_sub_traj")
     groups: list[list[int]] = []
+    scored_per_turn: list[int] = []
     group_scored = 0
     for i, resp_len in enumerate(result.response_lengths):
         turn_scored = (
@@ -411,6 +413,7 @@ def fold_continuous_turns(
             if result.response_mask is not None
             else resp_len
         )
+        scored_per_turn.append(turn_scored)
         image = result.multi_modal_inputs[i] if result.multi_modal_inputs else None
         prev_image = (
             result.multi_modal_inputs[i - 1]
@@ -482,6 +485,12 @@ def fold_continuous_turns(
         "generate_calls": [len(g) for g in groups],
     }
     if has_versions:
+        # The minimum version of a folded row is only for group staleness.
+        # Preserve each call's contribution when token versions are unavailable.
+        extra_turn["token_weighted_version_start_sum"] = [
+            sum(result.version_start[i] * scored_per_turn[i] for i in group)
+            for group in groups
+        ]
         extra_turn["cross_version_calls"] = [
             sum(
                 int(result.version_start[idx] != result.version_end[idx])
@@ -523,6 +532,35 @@ def fold_continuous_turns(
     )
 
 
+def _finalize_fetched_delivery(
+    delivery: GroupDelivery,
+    payload: GroupPayload,
+    cfg: DictConfig,
+) -> DynamicRolloutResult:
+    """Assemble and optionally verify/fold a fetched group payload."""
+    rollout_cfg = cfg.get("rollout", None)
+    want_rollout_logprobs = (
+        bool(rollout_cfg.get("return_logprobs", not cfg.algorithm.recompute_logprobs))
+        if rollout_cfg is not None
+        else (not cfg.algorithm.recompute_logprobs)
+    )
+    assembled = assemble_group_payload(payload, want_rollout_logprobs)
+    assembled.group_id = delivery.group_id
+    assembled.task_name = delivery.task_name
+    verify = next(part.verify for part in payload.parts if part.last)
+    if verify is not None:
+        verify_group_assembly(assembled, verify, cfg)
+    elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
+        raw_seq_len = OmegaConf.select(cfg, "runner.seq_length", default=None)
+        raw_scored = OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None)
+        assembled = fold_continuous_turns(
+            assembled,
+            max_seq_length=int(raw_seq_len) if raw_seq_len is not None else None,
+            max_scored_tokens=int(raw_scored) if raw_scored is not None else None,
+        )
+    return assembled
+
+
 def assemble_delivery(
     delivery: GroupDelivery,
     payload_channels: Optional[list[Channel]],
@@ -546,27 +584,41 @@ def assemble_delivery(
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=delivery.payload_ref.key, async_op=True)
-    rollout_cfg = cfg.get("rollout", None)
-    want_rollout_logprobs = (
-        bool(rollout_cfg.get("return_logprobs", not cfg.algorithm.recompute_logprobs))
-        if rollout_cfg is not None
-        else (not cfg.algorithm.recompute_logprobs)
+    return _finalize_fetched_delivery(delivery, payload, cfg)
+
+
+def assemble_deliveries(
+    deliveries: Sequence[GroupDelivery],
+    payload_channels: Optional[list[Channel]],
+    cfg: DictConfig,
+) -> list[DynamicRolloutResult]:
+    """Fetch and assemble a batch of delivered groups with async payload prefetch.
+
+    Issues non-blocking ``payload_channel.get(key=..., async_op=True)`` calls up
+    front so payload transfers across shards overlap with local CPU assembly of
+    earlier groups while preserving exact delivery order.
+    """
+    if len(deliveries) <= 1:
+        return [assemble_delivery(d, payload_channels, cfg) for d in deliveries]
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery but no payload channels were "
+        "passed to run_training: run_training must receive them when the "
+        "session server is enabled."
     )
-    assembled = assemble_group_payload(payload, want_rollout_logprobs)
-    assembled.group_id = delivery.group_id
-    assembled.task_name = delivery.task_name
-    verify = next(part.verify for part in payload.parts if part.last)
-    if verify is not None:
-        verify_group_assembly(assembled, verify, cfg)
-    elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
-        raw_seq_len = OmegaConf.select(cfg, "runner.seq_length", default=None)
-        raw_scored = OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None)
-        assembled = fold_continuous_turns(
-            assembled,
-            max_seq_length=int(raw_seq_len) if raw_seq_len is not None else None,
-            max_scored_tokens=int(raw_scored) if raw_scored is not None else None,
+    pending = []
+    for delivery in deliveries:
+        payload_channel = payload_channel_for(
+            delivery.payload_ref.locator, payload_channels
         )
-    return assembled
+        work = payload_channel.get(key=delivery.payload_ref.key, async_op=True)
+        pending.append((delivery, payload_channel, work))
+
+    results: list[DynamicRolloutResult] = []
+    for delivery, payload_channel, work in pending:
+        payload = work.wait()
+        payload_channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+        results.append(_finalize_fetched_delivery(delivery, payload, cfg))
+    return results
 
 
 def receive_rollout_result(

@@ -584,7 +584,11 @@ def pack_dataclass_tensors(obj: Any) -> tuple[Any, list[torch.Tensor]]:
         if isinstance(value, dict):
             return {key: pack(item) for key, item in value.items()}
         if isinstance(value, list):
-            return [pack(item) for item in value]
+            # Token IDs and logprobs dominate rollout payloads; skip scalar recursion.
+            return [
+                item if type(item) is int or type(item) is float else pack(item)
+                for item in value
+            ]
         if isinstance(value, tuple):
             return tuple(pack(item) for item in value)
         return value
@@ -608,7 +612,10 @@ def unpack_dataclass_tensors(skeleton: Any, tensors: list[torch.Tensor]) -> Any:
         if isinstance(value, dict):
             return {key: unpack(item) for key, item in value.items()}
         if isinstance(value, list):
-            return [unpack(item) for item in value]
+            return [
+                item if type(item) is int or type(item) is float else unpack(item)
+                for item in value
+            ]
         if isinstance(value, tuple):
             return tuple(unpack(item) for item in value)
         return value
