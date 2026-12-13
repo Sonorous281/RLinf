@@ -94,6 +94,7 @@ from rlinf.workers.actor.megatron_actor_worker import (
 )
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import (
+    assemble_deliveries,
     assemble_delivery,
 )
 
@@ -148,6 +149,30 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         if isinstance(result, GroupDelivery):
             result = self._assemble_delivery(result)
         return result
+
+    def _receive_rollout_results(
+        self, channel: Channel, count: int
+    ) -> list[RolloutResult | DynamicRolloutResult]:
+        """Fetch ``count`` rollout results, pipelining async payload fetches."""
+        items = [channel.get() for _ in range(count)]
+        delivery_indices = [
+            idx for idx, item in enumerate(items) if isinstance(item, GroupDelivery)
+        ]
+        if len(delivery_indices) <= 1 or "_assemble_delivery" in self.__dict__:
+            return [
+                self._assemble_delivery(item)
+                if isinstance(item, GroupDelivery)
+                else item
+                for item in items
+            ]
+        assembled = assemble_deliveries(
+            [items[idx] for idx in delivery_indices],
+            self._payload_channels,
+            self.cfg,
+        )
+        for idx, result in zip(delivery_indices, assembled, strict=True):
+            items[idx] = result
+        return items
 
     def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
         """Fetch, assemble, and verify/fold one delivered group via assembly.py."""
@@ -1050,18 +1075,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             or parallel_state.get_context_parallel_world_size() > 1
         )
 
-    def _broadcast_from_data_io(self, payload):
-        """Broadcast an object from each DP's data-I/O rank to its MP/CP peers."""
-        payload = self.broadcast(
-            payload,
-            groups=[(self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)],
-        )
-        payload = self.broadcast(
-            payload,
-            groups=[(self._group_name, parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS)],
-        )
-        return payload
-
     def _balance_batch_across_dp(
         self,
         batch: DynamicActorBatch,
@@ -1177,6 +1190,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             folded_cross_calls = (rollout_result.extra_fields_turn or {}).get(
                 "cross_version_calls"
             )
+            folded_version_sums = (rollout_result.extra_fields_turn or {}).get(
+                "token_weighted_version_start_sum"
+            )
             sampled_sums = [0] * num_trajectories if versions is not None else None
             for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
                 turn_tokens = rollout_result.response_lengths[turn_index]
@@ -1224,7 +1240,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 turn_rewards[traj_index] += rollout_result.rewards[turn_index]
                 turn_counts[traj_index] += 1
                 token_weighted_version_start_sums[traj_index] += (
-                    version_start * turn_tokens
+                    folded_version_sums[turn_index]
+                    if folded_version_sums is not None
+                    else version_start * turn_tokens
                 )
             for traj_index in range(num_trajectories):
                 records.append(
