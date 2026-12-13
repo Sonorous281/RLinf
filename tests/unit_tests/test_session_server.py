@@ -2696,6 +2696,63 @@ class TestVoidCleanup:
     directly on the worker.
     """
 
+    def test_discard_expiry_does_not_reopen_or_report_the_group_twice(self):
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._groups = {}
+        worker._sessions = {}
+        worker._reported_groups = {}
+        worker._reported_sessions = {}
+        worker._expected_group_size = GROUP_SIZE
+        worker._next_payload_shard = 0
+        worker._payload_writer = SimpleNamespace(num_shards=2)
+        worker._discard_record_ttl_s = 600.0
+        worker._payload_put_timeout_s = 1.0
+        records = []
+
+        def put(record, async_op):
+            records.append(record)
+            return _FakePutWork()
+
+        worker._agent_output_channel = SimpleNamespace(put=put)
+        abort = {"reason": "agent_reset"}
+        create = {
+            "task_name": TASK_NAME,
+            "group_id": 7,
+            "traj_index": 0,
+            "group_size": GROUP_SIZE,
+        }
+        asyncio.run(worker._abort(7, abort))
+        worker._groups[7].discarded_at -= 601
+        worker._expire_discard_records()
+        assert 7 not in worker._groups
+        assert asyncio.run(worker._abort(7, abort)).status_code == 200
+        assert [record.group_id for record in records] == [7]
+        assert asyncio.run(worker._create_session(create)).status_code == 410
+        assert 7 not in worker._groups
+
+        worker._remember_reported(8, ("sid",))
+        create["group_id"] = 8
+        assert asyncio.run(worker._create_session(create)).status_code == 410
+        create["group_id"] = 9
+        assert asyncio.run(worker._create_session(create)).status_code == 200
+
+    def test_invalid_trajectory_does_not_reserve_a_group(self):
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._groups = {}
+        worker._reported_groups = {}
+        worker._expected_group_size = GROUP_SIZE
+        worker._next_payload_shard = 0
+        worker._payload_writer = SimpleNamespace(num_shards=2)
+        request = {
+            "task_name": TASK_NAME,
+            "group_id": 7,
+            "traj_index": GROUP_SIZE,
+            "group_size": GROUP_SIZE,
+        }
+        assert asyncio.run(worker._create_session(request)).status_code == 400
+        assert not worker._groups
+        assert worker._next_payload_shard == 0
+
     def test_voiding_clears_the_buffered_state(self):
         """Voiding drops each session's turns, prefix, chat conversation and
         declared verdict state, and the group's verification reference, so a

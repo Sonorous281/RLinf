@@ -71,7 +71,22 @@ from rlinf.workers.agent.agent_loop import (
 )
 
 _THINK_END = "</think>"
-_RETRY_KINDS = ("env_setup", "model_transport", "tool_transport", "episode_timeout")
+# Emit a zero numerator on unaffected groups so each mean covers all episodes.
+_RETRY_KINDS = (
+    "env_setup",
+    "model_transport",
+    "tool_transport",
+    "tool_infrastructure",
+    "episode_timeout",
+    "unity_start",
+    "unity_action",
+    "unity_close",
+    "unity_runtime",
+    "scorer_http",
+    "scorer_overloaded",
+    "scorer_timeout",
+    "scorer_transport",
+)
 _MIN_RETRIED_EPISODES = 3
 _PAINT_END_REASONS = frozenset({"submit_painting", "environment_step_limit"})
 _PAINT_SUCCESS_THRESHOLD = 0.5

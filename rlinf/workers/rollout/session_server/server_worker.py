@@ -83,8 +83,7 @@ _SESSION_BUSY = (
     "a request of this session is still running; wait for it or abort the group"
 )
 
-# Bounded history of groups whose completion metadata was sent; guards a
-# straggler abort from producing a second record for the buffer worker.
+# A late abort must not send a second result for a completed or discarded group.
 _REPORTED_HISTORY_LIMIT = 4096
 
 
@@ -254,11 +253,8 @@ class SessionServerWorker(Worker):
         # end instead of hanging on a server that never listened.
         self._serve_ended = False
         self._serve_error: Optional[BaseException] = None
-        # Recently delivered groups, oldest first, with their session ids.
-        # The group state is gone after delivery, so this is what answers
-        # late calls for it: an abort must not add a second record for the
-        # buffer worker, and a close or reward that the client resends after
-        # losing the response must still succeed.
+        # Recent terminal groups, oldest first. Discarded groups have no
+        # delivered sessions to acknowledge on a close or reward retry.
         self._reported_groups: dict[int, tuple[str, ...]] = {}
         # Session id to its delivered group, for the resent close and reward.
         self._reported_sessions: dict[str, int] = {}
@@ -632,10 +628,8 @@ class SessionServerWorker(Worker):
     def _expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
 
-        The sweep piggybacks on the runner's metrics polling. The TTL matches
-        the router's routing-key idle timeout: past it the group's prefix
-        affinity is gone anyway, and any straggler still holding the group is
-        older than any request the run will ever send for it.
+        Metrics polling frees expired session state. Keep the group ID in
+        the bounded result history so a late abort cannot report it again.
         """
         now = time.monotonic()
         expired = [
@@ -646,6 +640,7 @@ class SessionServerWorker(Worker):
         ]
         for group_id in expired:
             group = self._groups.pop(group_id)
+            self._remember_reported(group_id, ())
             for session in group.sessions.values():
                 if session.session_id is not None:
                     self._sessions.pop(session.session_id, None)
@@ -670,6 +665,14 @@ class SessionServerWorker(Worker):
                 f"group_size {group_size} does not match the configured "
                 f"algorithm.group_size {self._expected_group_size}",
             )
+
+        if traj_index < 0 or traj_index >= group_size:
+            return self._error(
+                400,
+                f"traj_index {traj_index} is outside group_size {group_size}",
+            )
+        if group_id in self._reported_groups:
+            return self._error(410, f"group {group_id} has already finished")
 
         group = self._groups.get(group_id)
         if group is None:
@@ -699,11 +702,6 @@ class SessionServerWorker(Worker):
             return self._error(
                 400,
                 f"group {group_id} already has a session for traj_index {traj_index}",
-            )
-        if traj_index < 0 or traj_index >= group_size:
-            return self._error(
-                400,
-                f"traj_index {traj_index} is outside group_size {group_size}",
             )
 
         session = _SessionState(
@@ -1956,14 +1954,10 @@ class SessionServerWorker(Worker):
         return shard
 
     def _remember_reported(self, group_id: int, session_ids: tuple[str, ...]) -> None:
-        """Track recently reported groups and their sessions, bounded.
+        """Remember terminal groups and the sessions delivered successfully.
 
-        The group state is gone once it is delivered, so this history is the
-        only memory of it: a straggler abort for one of them must not produce
-        a second record, which would make the buffer worker fail the run, and
-        a close or reward whose success response was lost is resent by the
-        client, so it must still be answered with success. Groups are dropped
-        oldest first, together with their session ids.
+        Discarded groups pass no session IDs. Only successfully delivered
+        sessions may acknowledge a retried close or reward as successful.
         """
         self._reported_groups[group_id] = session_ids
         for sid in session_ids:

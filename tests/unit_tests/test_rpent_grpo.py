@@ -2508,6 +2508,31 @@ def test_aggregate_agent_metrics_handles_sparse_per_env_keys() -> None:
     assert agg["rpent/max_turns"] == pytest.approx(6.0)
 
 
+@pytest.mark.parametrize("kind", ["unity_start", "scorer_http", "scorer_timeout"])
+def test_retry_attempts_per_episode_include_groups_without_retries(kind):
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.utils.metric_utils import aggregate_agent_metrics
+
+    def group(errors):
+        return RPentAgentLoopWorker._compute_rpent_metrics(
+            None,
+            {
+                "success": [False, True],
+                "reward": [0.0, 1.0],
+                "environment": ["robolab", "robolab"],
+                "turns": [1, 1],
+                "infra_retry_errors": [errors, []],
+            },
+            num_sequence=2,
+        )
+
+    groups = [group([{"kind": kind}, {"kind": kind}]), group([])]
+    for aggregate in (aggregate_agent_metrics, _aggregate_metrics):
+        metrics = aggregate(groups)
+        assert metrics[f"rpent/infra_retries/{kind}"] == 2 / 4
+        assert metrics["rpent/infra_retry_rate"] == 1 / 4
+
+
 def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
     """In async mode, exhausting infra retries raises GroupDiscarded; sync mode still raises."""
     import asyncio
