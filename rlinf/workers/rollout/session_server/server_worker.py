@@ -646,6 +646,7 @@ class SessionServerWorker(Worker):
         ]
         for group_id in expired:
             group = self._groups.pop(group_id)
+            self._remember_reported(group_id, ())
             for session in group.sessions.values():
                 if session.session_id is not None:
                     self._sessions.pop(session.session_id, None)
@@ -670,6 +671,14 @@ class SessionServerWorker(Worker):
                 f"group_size {group_size} does not match the configured "
                 f"algorithm.group_size {self._expected_group_size}",
             )
+
+        if traj_index < 0 or traj_index >= group_size:
+            return self._error(
+                400,
+                f"traj_index {traj_index} is outside group_size {group_size}",
+            )
+        if group_id in self._reported_groups:
+            return self._error(410, f"group {group_id} has already finished")
 
         group = self._groups.get(group_id)
         if group is None:
@@ -699,11 +708,6 @@ class SessionServerWorker(Worker):
             return self._error(
                 400,
                 f"group {group_id} already has a session for traj_index {traj_index}",
-            )
-        if traj_index < 0 or traj_index >= group_size:
-            return self._error(
-                400,
-                f"traj_index {traj_index} is outside group_size {group_size}",
             )
 
         session = _SessionState(

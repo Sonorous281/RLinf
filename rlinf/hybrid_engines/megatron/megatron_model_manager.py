@@ -760,6 +760,7 @@ class MegatronModelManager:
                     show_progress=(torch.distributed.get_rank() == 0),
                     strict=True,
                 )
+                gc.collect()
             # for the next training, we also need to save the megatron checkpoint
 
             args = get_args()
