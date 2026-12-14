@@ -807,16 +807,12 @@ class RPentAsyncGRPORunner(AsyncAgentRunner):
     def _validate_sim_pool_capacity(self) -> None:
         rpent = (self.cfg.get("tools") or {}).get("rpent") or {}
         ep_limit = rpent.get("episodes_per_worker")
-        max_inflight = int(self.cfg.rollout_buffer.max_inflight_groups)
         if self.simulators:
-            # In async mode each simulator's sampling_groups reflects its own
-            # max_inflight_per_task capacity (validated per-pool inside
-            # validate_sim_pool_capacity).
             sampling_groups = sum(
                 spec.sampling_groups for spec in self.simulators.values()
             )
         else:
-            sampling_groups = max_inflight
+            sampling_groups = int(self.cfg.rollout_buffer.max_inflight_groups)
         rb = self.cfg.get("rollout_buffer") or {}
         max_inflight_episodes = rb.get("max_inflight_episodes")
         max_inflight_episodes_per_task = rb.get("max_inflight_episodes_per_task")

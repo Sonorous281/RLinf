@@ -2555,6 +2555,18 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def _uses_rpent_episode_budgets(cfg: DictConfig) -> bool:
+    pools = OmegaConf.select(cfg, "env.rpent")
+    limits = cfg.get("rollout_buffer") or {}
+    return bool(
+        pools
+        and OmegaConf.select(cfg, "runner.async_mode", default=False)
+        and limits.get("max_inflight_groups") is None
+        and not limits.get("max_inflight_per_task")
+        and all(pool.get("sampling_episodes") is not None for pool in pools.values())
+    )
+
+
 def _validate_async_agent_cfg(
     cfg: DictConfig,
     component_placement: ModelParallelComponentPlacement,
@@ -2623,10 +2635,7 @@ def _validate_async_agent_cfg(
             f"algorithm.staleness_threshold is the embodied async "
             f"runner's admission setting and is not used by async agent "
             f"training (found {cfg.algorithm.staleness_threshold}). "
-            "Admission is controlled by rollout_buffer."
-            "max_inflight_groups and rollout_buffer.max_buffered_groups; "
-            "how stale training data may be is bounded by "
-            "rollout_buffer.max_buffered_groups and agentloop."
+            "Configure rollout_buffer capacity separately from agentloop."
             "max_actor_accept_staleness. Remove the field."
         )
     task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
@@ -2660,24 +2669,27 @@ def _validate_async_agent_cfg(
                 cfg.rollout_buffer.max_dropped_groups_per_step = (
                     10 * rollout_batch_size
                 )
-        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+        if _uses_rpent_episode_budgets(cfg):
+            # Do not turn the engine request count back into a group limit.
+            cfg.rollout_buffer.max_inflight_groups = None
+        elif cfg.rollout_buffer.get("max_inflight_groups") is None:
             if rollout_batch_size is not None and max_running_requests is not None:
                 group_size = cfg.algorithm.group_size
                 num_instances = component_placement.rollout_num_model_instances
                 cfg.rollout_buffer.max_inflight_groups = math.ceil(
                     max_running_requests * num_instances * 1.2 / group_size
                 )
+            else:
+                raise ValueError(
+                    "rollout_buffer.max_inflight_groups is not set and cannot "
+                    "be derived. Set rollout.max_running_requests or "
+                    "rollout_buffer.max_inflight_groups."
+                )
         if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
-    if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-        raise ValueError(
-            "rollout_buffer.max_inflight_groups is not set and cannot "
-            "be derived: async training derives it from "
-            "rollout.max_running_requests. Set rollout."
-            "max_running_requests or rollout_buffer.max_inflight_groups."
-        )
-    if cfg.rollout_buffer.max_inflight_groups < 1:
+    group_cap = cfg.rollout_buffer.max_inflight_groups
+    if group_cap is not None and group_cap < 1:
         raise ValueError(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
@@ -3072,8 +3084,8 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             session_cfg.get("minimum_output_tokens", 0)
         )
         active_ep_slots_configured = (
-            OmegaConf.select(cfg, "rollout_buffer.max_inflight_episodes", default=None)
-            is not None
+            _uses_rpent_episode_budgets(cfg)
+            or OmegaConf.select(cfg, "rollout_buffer.max_inflight_episodes") is not None
             or bool(
                 OmegaConf.select(
                     cfg, "rollout_buffer.max_inflight_episodes_per_task", default=None

@@ -83,27 +83,15 @@ class RolloutBuffer:
     method here needs locking. The admission unit is one query group (one
     prompt); `rollout_batch_size` groups form one training batch.
 
-    Admission is by capacity, in two conditions: the number of in-flight
-    groups (issued minus finished, tracked per task) stays below
-    `max_inflight_groups`, and the number of in-flight plus buffered
-    groups below `max_buffered_groups`. In-flight groups are counted
-    because they enter the buffer on completion, so the buffer size never
-    exceeds that limit. The issued count is incremented before the
-    prompt is awaited onto the dataloader channel, so a prompt holds its
-    slot from the moment it is issued; a result, a discard record, or a
-    release to the actor returns capacity and wakes admission.
-
-    Every group belongs to exactly one task (see `task_name`), and the
-    per-group state is keyed by task name first. Only one task exists
-    today; a release still takes the oldest buffered groups across all
-    tasks, and per-task quotas or per-task batches are left for when a
-    second task arrives.
+    Each issued group reserves a buffer slot until release or discard.
+    Episode slots return individually as trajectories finish. An explicit
+    group concurrency limit also bounds the number of unfinished groups.
     """
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
         self.rollout_batch_size = cfg.data.rollout_batch_size
         self.group_size = int(cfg.algorithm.get("group_size", 1))
-        self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
+        self.max_inflight_groups = cfg.rollout_buffer.get("max_inflight_groups")
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
         raw_max_ep = cfg.rollout_buffer.get("max_inflight_episodes", None)
         self.max_inflight_episodes: Optional[int] = (
@@ -195,6 +183,7 @@ class RolloutBuffer:
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "episode_limit": 0.0,
         }
         # The wait currently in progress (start time and block reason),
         # None while admission is not suspended. get_step_metrics charges
@@ -223,6 +212,14 @@ class RolloutBuffer:
         self._rr_cursor = 0
         self.task_dataloaders: dict[str, StatefulDataLoader] = {}
         self._build_dataloader(cfg, train_dataset)
+        if self.max_inflight_groups is None and (
+            not self.task_dataloaders
+            or self.task_dataloaders.keys()
+            != self.max_inflight_episodes_per_task.keys()
+        ):
+            raise ValueError(
+                "Episode admission requires a dataset and budget per task."
+            )
 
     def _init_task_quotas(self, cfg: DictConfig) -> None:
         raw_min = cfg.rollout_buffer.get("min_groups_per_task", None)
@@ -276,7 +273,13 @@ class RolloutBuffer:
                     "rollout_buffer.min_groups_per_task keys must match env.rpent "
                     f"(missing={missing}, extra={extra})."
                 )
-            if not self.max_inflight_per_task:
+            if self.max_inflight_groups is None and not self.max_inflight_per_task:
+                for name, spec in sims.items():
+                    slots = spec.sampling_groups * self.group_size
+                    self.max_inflight_episodes_per_task[name] = min(
+                        slots, self.max_inflight_episodes_per_task.get(name, slots)
+                    )
+            elif not self.max_inflight_per_task:
                 self.max_inflight_per_task = {
                     name: spec.sampling_groups for name, spec in sims.items()
                 }
@@ -489,15 +492,6 @@ class RolloutBuffer:
         """The smallest version any rollout instance has loaded."""
         return self._min_loaded_version() if self.loaded_versions else None
 
-    def _inflight_group_limit(self) -> int:
-        """In-flight groups the rollout capacity allows right now.
-
-        Returns the configured `max_inflight_groups` unchanged; a future
-        per-task generate-occupancy estimate would adjust this per task,
-        which is why admission and metrics both read it through here.
-        """
-        return self.max_inflight_groups
-
     def inflight_groups(self) -> int:
         """Issued groups whose results have not come back yet."""
         return sum(
@@ -525,13 +519,16 @@ class RolloutBuffer:
         `buffer_full` means the buffer would be full once every in-flight
         group finishes.
         """
-        if self.inflight_groups() >= self._inflight_group_limit():
+        if (
+            self.max_inflight_groups is not None
+            and self.inflight_groups() >= self.max_inflight_groups
+        ):
             return "inflight_limit"
         if (
             self.max_inflight_episodes is not None
             and self.active_episodes() + self.group_size > self.max_inflight_episodes
         ):
-            return "inflight_limit"
+            return "episode_limit"
         if self.inflight_groups() + self._buffered_groups() >= (
             self.max_buffered_groups
         ):
@@ -674,8 +671,8 @@ class RolloutBuffer:
         """Choose the next eligible task for multi-task admission, or block reason.
 
         Guarantees deadlock-free floor satisfaction:
-        1. Respects global ``max_inflight_groups`` and ``max_buffered_groups``.
-        2. Respects per-task ``max_inflight_per_task`` caps when configured.
+        1. Checks the global buffer and any explicit concurrency limits.
+        2. Starts a group only if all its episodes fit in the task's budget.
         3. Reserves buffer capacity for tasks still below ``min_groups_per_task``
            so faster tasks cannot fill the buffer and starve slower tasks.
         4. Prioritizes tasks with remaining floor deficit; once all floors are
@@ -693,9 +690,19 @@ class RolloutBuffer:
         n = len(ordered)
         rotated = [ordered[(self._rr_cursor + i) % n] for i in range(n)]
 
-        floor_candidates: list[tuple[int, int, int, str]] = []
+        # Reserve space for missing floors, even if a small pool needs several
+        # waves. Legacy group limits also reserve that pool's full concurrency.
+        reserved = 0
+        for name, floor in self.min_groups_per_task.items():
+            missing = floor - self._task_buffered(name)
+            if missing > 0:
+                target = max(missing, self.max_inflight_per_task.get(name, 0))
+                reserved += max(0, target - self._task_inflight(name))
+
+        floor_candidates: list[tuple[int, int, int, int, str]] = []
         surplus_candidates: list[tuple[int, float, int, str]] = []
         blocked_by_buffer = False
+        blocked_by_episodes = False
 
         for rr_idx, task_name in enumerate(rotated):
             inf = self._task_inflight(task_name)
@@ -708,6 +715,7 @@ class RolloutBuffer:
                 ep_cap is not None
                 and self._task_active_episodes(task_name) + self.group_size > ep_cap
             ):
+                blocked_by_episodes = True
                 continue
 
             req = self.min_groups_per_task.get(task_name, 0)
@@ -722,15 +730,18 @@ class RolloutBuffer:
                 floor_candidates.append((0, -deficit, total_t, rr_idx, task_name))
                 continue
 
-            # Tier 1: once all tasks have covered their minimum floor (total_t >= req),
-            # prioritize slow tasks still missing buffered floor (buf < req) up to their
-            # inflight cap so they do not suffer Floor-Pinning concurrency collapse while
-            # faster tasks saturate max_buffered_groups.
-            if buf < req and cap is not None and inf < cap:
+            # Legacy pools may use their reserved group slots. Episode refills
+            # beyond the floor must leave room for other pools' missing groups.
+            if buf < req and (
+                cap is not None or (ep_cap is not None and free_buf > reserved)
+            ):
                 remaining_floor = req - buf
                 floor_candidates.append(
                     (1, total_t, -remaining_floor, rr_idx, task_name)
                 )
+                continue
+            if free_buf <= reserved:
+                blocked_by_buffer = True
                 continue
 
             # Throttle surplus admission for tasks spinning heavily on equal_reward
@@ -751,25 +762,10 @@ class RolloutBuffer:
                 blocked_by_buffer = True
                 continue
 
-            # Reserve enough buffer slots for every other task with buf < floor
-            # to keep its full in-flight concurrency (up to max(req, cap)) active.
-            reserved_others = 0
-            for other in ordered:
-                if other == task_name:
-                    continue
-                other_req = self.min_groups_per_task.get(other, 0)
-                other_buf = self._task_buffered(other)
-                other_inf = self._task_inflight(other)
-                other_total = other_buf + other_inf
-                if other_buf < other_req:
-                    other_cap = self.max_inflight_per_task.get(other, 0)
-                    target_reserve = max(other_req, other_buf + other_cap)
-                    reserved_others += max(0, target_reserve - other_total)
-            if free_buf <= reserved_others:
-                blocked_by_buffer = True
-                continue
-
-            load_ratio = inf / max(cap, 1) if cap is not None else float(inf)
+            if cap is None and ep_cap is not None:
+                load_ratio = self._task_active_episodes(task_name) / ep_cap
+            else:
+                load_ratio = inf / max(cap, 1) if cap is not None else float(inf)
             surplus_candidates.append((total_t, load_ratio, rr_idx, task_name))
 
         if floor_candidates:
@@ -782,6 +778,8 @@ class RolloutBuffer:
             chosen = surplus_candidates[0][-1]
             self._rr_cursor = (ordered.index(chosen) + 1) % n
             return chosen, None
+        if blocked_by_episodes:
+            return None, "episode_limit"
         return None, ("buffer_full" if blocked_by_buffer else "inflight_limit")
 
     async def wait_for_next_admissible_task(self) -> str:
@@ -1140,22 +1138,19 @@ class RolloutBuffer:
             ),
             "dropped_groups": self._step_dropped_groups,
             "inflight_groups": self.inflight_groups(),
-            "inflight_group_limit": self._inflight_group_limit(),
             "active_episodes": self.active_episodes(),
             "batch_issue_versions": self._step_batch_issue_versions,
             "batch_oldest_issue_version_ratio": self._step_batch_oldest_issue_version_ratio,
-            "admission_wait_buffer_full": (
-                self._step_admission_wait["buffer_full"] / window if window > 0 else 0.0
-            ),
-            "admission_wait_inflight_limit": (
-                self._step_admission_wait["inflight_limit"] / window
-                if window > 0
-                else 0.0
-            ),
             "repeatedly_dropped_prompts": sum(
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
+        for reason, seconds in self._step_admission_wait.items():
+            metrics[f"admission_wait_{reason}"] = (
+                seconds / window if window > 0 else 0.0
+            )
+        if self.max_inflight_groups is not None:
+            metrics["inflight_group_limit"] = self.max_inflight_groups
         if getattr(self, "max_inflight_episodes", None) is not None:
             metrics["max_inflight_episodes"] = self.max_inflight_episodes
         for reason, count in self._step_dropped_by_reason.items():
@@ -1224,10 +1219,7 @@ class RolloutBuffer:
         self._step_ipw_paint_pass_numer = 0.0
         self._step_ipw_paint_pass_denom = 0.0
         self._step_batch_task_counts = {}
-        self._step_admission_wait = {
-            "buffer_full": 0.0,
-            "inflight_limit": 0.0,
-        }
+        self._step_admission_wait = dict.fromkeys(self._step_admission_wait, 0.0)
         self._step_batch_issue_versions = 0
         self._step_batch_oldest_issue_version_ratio = 0.0
         self._metrics_window_start = now

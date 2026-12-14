@@ -1637,6 +1637,77 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
 
 
+class TestEpisodeAdmission:
+    def _buffer(self, **limits):
+        from torch.utils.data import ConcatDataset
+
+        cfg = _cfg(rollout_batch_size=2, max_buffered_groups=4)
+        del cfg.rollout_buffer.max_inflight_groups
+        cfg.rollout_buffer.min_groups_per_task = {"libero": 2}
+        cfg.rollout_buffer.max_inflight_episodes_per_task = {"libero": 4}
+        cfg.rollout_buffer.update(limits)
+        return RolloutBuffer(cfg, ConcatDataset([_ToyDataset(16)]))
+
+    def test_refill_across_unfinished_groups(self):
+        buf = self._buffer(max_buffered_per_task={"libero": 3})
+        first, _ = buf.issue_group(0, "libero")
+        second, _ = buf.issue_group(1, "libero")
+        assert buf.record_trajectory_finished(first, 0)
+        assert not buf.record_trajectory_finished(first, 0)
+        assert buf.select_next_task() == (None, "episode_limit")
+        assert buf.record_trajectory_finished(second, 1)
+        assert buf.select_next_task() == ("libero", None)
+        third, _ = buf.issue_group(2, "libero")
+        assert buf.active_episodes() == 4
+        assert buf.inflight_groups() == 3
+        assert not buf.can_release()
+
+        for gid in (first, second):
+            buf.record_result(None, _ref_result(gid, earliest_version=0))
+        assert buf.select_next_task() == (None, "buffer_full")
+        assert buf.can_release()
+        assert len(buf.release_groups()) == 2
+        assert buf.select_next_task() == ("libero", None)
+        buf.drop_group(third, "equal_reward", 10, already_buffered=False)
+        assert not buf.record_trajectory_finished(third, 0)
+        assert buf.active_episodes() == 0
+
+    def test_explicit_group_limit_still_applies(self):
+        buf = self._buffer(max_inflight_groups=2, max_inflight_per_task={"libero": 1})
+        buf.issue_group(0, "libero")
+        assert buf.select_next_task() == (None, "inflight_limit")
+
+    def test_global_episode_limit_needs_room_for_a_whole_group(self):
+        buf = self._buffer(max_inflight_episodes=3)
+        first, _ = buf.issue_group(0, "libero")
+        assert buf.select_next_task() == (None, "episode_limit")
+        assert buf.record_trajectory_finished(first, 0)
+        assert buf.select_next_task() == ("libero", None)
+        metrics = buf.get_step_metrics()
+        assert "inflight_group_limit" not in metrics
+        assert metrics["admission_wait_episode_limit"] == 0.0
+
+    def test_missing_episode_budget_fails_closed(self):
+        with pytest.raises(ValueError, match="budget per task"):
+            self._buffer(max_inflight_episodes_per_task={})
+
+    def test_refill_reserves_other_tasks_minimum(self):
+        from torch.utils.data import ConcatDataset
+
+        # The slow pool needs two waves. Keep its second slot available even
+        # while the fast pool has unfinished groups and spare episode capacity.
+        cfg = _cfg(rollout_batch_size=3, max_buffered_groups=3)
+        del cfg.rollout_buffer.max_inflight_groups
+        cfg.rollout_buffer.min_groups_per_task = {"fast": 1, "slow": 2}
+        cfg.rollout_buffer.max_inflight_episodes_per_task = {"fast": 4, "slow": 2}
+        buf = RolloutBuffer(cfg, ConcatDataset([_ToyDataset(8), _ToyDataset(8)]))
+        slow, _ = buf.issue_group(0, "slow")
+        buf.issue_group(1, "fast")
+        assert buf.select_next_task()[0] is None
+        buf.record_result(None, _ref_result(slow, earliest_version=0))
+        assert buf.select_next_task() == ("slow", None)
+
+
 class TestMultiTaskMinQuotaAndFCFS:
     """5-env async GRPO: guaranteed per-env floor (e.g. 2x5=10) + FCFS fill (6) = 16."""
 

@@ -641,13 +641,13 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/inflight_groups"] = buffer_metrics[
                     "inflight_groups"
                 ]
-                rollout_metrics["rollout/buffer/inflight_group_limit"] = buffer_metrics[
-                    "inflight_group_limit"
-                ]
-                if "active_episodes" in buffer_metrics:
-                    rollout_metrics["rollout/buffer/active_episodes"] = buffer_metrics[
-                        "active_episodes"
-                    ]
+                for key in (
+                    "inflight_group_limit",
+                    "active_episodes",
+                    "max_inflight_episodes",
+                ):
+                    if key in buffer_metrics:
+                        rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
                 rollout_metrics["rollout/buffer/issued_groups"] = buffer_metrics[
                     "issued_groups"
                 ]
@@ -656,14 +656,6 @@ class AsyncAgentRunner(AgentRunner):
                 ]
                 rollout_metrics["rollout/buffer/batch_oldest_issue_version_ratio"] = (
                     buffer_metrics["batch_oldest_issue_version_ratio"]
-                )
-                # Admission-blocked time, as a fraction of the step window,
-                # split by the condition that held when admission re-checked.
-                rollout_metrics["rollout/buffer/admission_wait_buffer_full"] = (
-                    buffer_metrics["admission_wait_buffer_full"]
-                )
-                rollout_metrics["rollout/buffer/admission_wait_inflight_limit"] = (
-                    buffer_metrics["admission_wait_inflight_limit"]
                 )
                 rollout_metrics["rollout/buffer/dropped_groups"] = buffer_metrics[
                     "dropped_groups"
@@ -681,6 +673,7 @@ class AsyncAgentRunner(AgentRunner):
                     if (
                         key.startswith(
                             (
+                                "admission_wait_",
                                 "dropped_",
                                 "batch_task_count/",
                                 "size/",

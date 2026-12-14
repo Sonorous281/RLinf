@@ -128,7 +128,7 @@ def test_rollout_buffer_sampler_metrics_use_sampler_prefix() -> None:
     buf._task_buffered = lambda _name: 0
     buf._task_inflight = lambda _name: 0
     buf.inflight_groups = lambda: 0
-    buf._inflight_group_limit = lambda: 8
+    buf.max_inflight_groups = 8
     buf.total_buffered = lambda: 0
     sampler = HierarchicalDifficultySampler(
         [{"query_id": f"q{i}"} for i in range(4)],
@@ -867,6 +867,3 @@ def test_streaming_fold_prefix_turn_equivalence_and_eager_image_release() -> Non
         assert s_row.is_end == b_row.is_end
         assert s_row.extra_fields == b_row.extra_fields
         assert torch.equal(s_row.response_images["pixel_values"], b_row.response_images["pixel_values"])
-
-
-

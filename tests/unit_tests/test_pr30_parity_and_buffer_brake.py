@@ -581,6 +581,8 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
     - exact 176-GPU quotas, max_ready_buffer_factor=1.3, and Q3 flags hold.
     """
     import rlinf.config as config_mod
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.runners.rpent_runner import validate_sim_pool_capacity
     from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
 
     def _fake_placement(cfg, _cluster):
@@ -607,17 +609,50 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
         assert base_cfg.rollout.sglang.disable_fast_image_processor is True
         assert base_cfg.get("session_server", None) is None
 
+        seven_pool_episodes = {
+            "robouniverse": 368,
+            "robolab": 152,
+            "robotwin": 352,
+            "maniskill": 304,
+            "libero": 272,
+            "metaworld": 192,
+            "robopaint": 240,
+        }
         expected_stages = [
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
                 80,
                 False,
                 None,
-                {"robolab": 12, "maniskill": 8, "libero": 18, "metaworld": 12, "robopaint": 16},
-                {"robolab": 30, "maniskill": 34, "libero": 34, "metaworld": 24, "robopaint": 34},
-                {"robolab": 65, "maniskill": 50, "libero": 54, "metaworld": 36, "robopaint": 51},
-                {"robolab": 108, "maniskill": 96, "libero": 88, "metaworld": 64, "robopaint": 80},
-                None,
+                {
+                    "robolab": 12,
+                    "maniskill": 8,
+                    "libero": 18,
+                    "metaworld": 12,
+                    "robopaint": 16,
+                },
+                {
+                    "robolab": 30,
+                    "maniskill": 34,
+                    "libero": 34,
+                    "metaworld": 24,
+                    "robopaint": 34,
+                },
+                {
+                    "robolab": 520,
+                    "maniskill": 400,
+                    "libero": 432,
+                    "metaworld": 288,
+                    "robopaint": 408,
+                },
+                {
+                    "robolab": 108,
+                    "maniskill": 96,
+                    "libero": 88,
+                    "metaworld": 64,
+                    "robopaint": 80,
+                },
+                2048,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu",
@@ -642,15 +677,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "metaworld": 10,
                     "robopaint": 18,
                 },
-                {
-                    "robouniverse": 64,
-                    "robolab": 22,
-                    "robotwin": 44,
-                    "maniskill": 38,
-                    "libero": 34,
-                    "metaworld": 24,
-                    "robopaint": 30,
-                },
+                seven_pool_episodes,
                 {
                     "robouniverse": 96,
                     "robolab": 56,
@@ -660,7 +687,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "metaworld": 42,
                     "robopaint": 52,
                 },
-                {"robouniverse": 368, "robolab": 152},
+                1880,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_176gpu",
@@ -685,15 +712,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "metaworld": 10,
                     "robopaint": 18,
                 },
-                {
-                    "robouniverse": 64,
-                    "robolab": 22,
-                    "robotwin": 44,
-                    "maniskill": 38,
-                    "libero": 34,
-                    "metaworld": 24,
-                    "robopaint": 30,
-                },
+                seven_pool_episodes,
                 {
                     "robouniverse": 96,
                     "robolab": 56,
@@ -703,7 +722,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "metaworld": 42,
                     "robopaint": 52,
                 },
-                {"robouniverse": 368, "robolab": 152},
+                1880,
             ),
         ]
 
@@ -714,9 +733,9 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             mastered_weight,
             exp_min,
             exp_max,
-            exp_inf,
+            exp_episodes,
             exp_buf,
-            exp_ep_per_task,
+            total_episodes,
         ) in expected_stages:
             cfg = compose(config_name=cfg_name)
             validate_rpent_async_cfg(cfg)
@@ -727,15 +746,12 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
 
             assert cfg.runner.max_steps == max_steps
             assert cfg.data.rollout_batch_size == 128
-            assert cfg.rollout_buffer.max_inflight_groups == 256
+            assert cfg.rollout_buffer.max_inflight_groups is None
+            assert not cfg.rollout_buffer.get("max_inflight_per_task")
             assert cfg.rollout_buffer.max_buffered_groups == 512
             assert cfg.rollout_buffer.max_ready_buffer_factor == pytest.approx(1.3)
-            assert cfg.rollout_buffer.max_inflight_episodes is None
-            raw_ep_per_task = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
-            if exp_ep_per_task is None:
-                assert raw_ep_per_task is None
-            else:
-                assert dict(raw_ep_per_task) == exp_ep_per_task
+            assert cfg.rollout_buffer.get("max_inflight_episodes") is None
+            assert not cfg.rollout_buffer.get("max_inflight_episodes_per_task")
             assert cfg.rollout_buffer.difficulty_sampler.enabled is sampler_enabled
             if mastered_weight is not None:
                 assert cfg.rollout_buffer.difficulty_sampler.mastered_weight == pytest.approx(
@@ -743,13 +759,17 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 )
             assert dict(cfg.rollout_buffer.min_groups_per_task) == exp_min
             assert dict(cfg.rollout_buffer.max_groups_per_task) == exp_max
-            assert dict(cfg.rollout_buffer.max_inflight_per_task) == exp_inf
             assert dict(cfg.rollout_buffer.max_buffered_per_task) == exp_buf
-            assert sum(exp_inf.values()) == 256
+            assert sum(exp_episodes.values()) == total_episodes
             assert sum(exp_buf.values()) <= 512
             assert sum(exp_max.values()) >= 128
-            for env_name, inf_groups in exp_inf.items():
-                assert int(cfg.env.rpent[env_name].sampling_episodes) == inf_groups * 8
+            sims = mixed_simulators(cfg)
+            ds = ConcatDataset([_DummyDataset(128, name) for name in sims])
+            buf = RolloutBuffer(cfg, ds)
+            assert not buf.max_inflight_per_task
+            assert buf.max_inflight_episodes_per_task == exp_episodes
+            for env_name, episodes in exp_episodes.items():
+                assert int(cfg.env.rpent[env_name].sampling_episodes) == episodes
                 assert int(cfg.env.rpent[env_name].rollout_episodes) == exp_min[env_name] * 8
 
             # P0-3 flat Megatron fusion/DDP keys & CUDA 13 allocator fix
@@ -784,12 +804,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.session_server.notify_trajectory_finished is True
 
             # Verify 8-node 63-GPU (2,106w) physical pool capacity passes validate_sim_pool_capacity
-            if exp_ep_per_task is not None:
-                from rlinf.runners.rpent_runner import (
-                    SimulatorSpec,
-                    validate_sim_pool_capacity,
-                )
-
+            if "robouniverse" in sims:
                 phys_workers_2106 = {
                     "robouniverse": 384,
                     "robolab": 160,
@@ -799,16 +814,6 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "metaworld": 246,
                     "robopaint": 246,
                 }
-                sims = {
-                    name: SimulatorSpec(
-                        name=name,
-                        endpoint=f"http://127.0.0.1:2856{idx}",
-                        train_data_paths=(),
-                        rollout_groups=exp_min[name],
-                        sampling_groups=exp_inf[name],
-                    )
-                    for idx, name in enumerate(exp_inf)
-                }
                 ep_by_url = {
                     spec.endpoint: phys_workers_2106[name]
                     for name, spec in sims.items()
@@ -816,12 +821,10 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 statuses = validate_sim_pool_capacity(
                     simulators=sims,
                     default_endpoint=None,
-                    sampling_groups=256,
+                    sampling_groups=sum(spec.sampling_groups for spec in sims.values()),
                     group_size=8,
                     num_agent_workers=128,
                     episodes_per_worker=None,
-                    max_inflight_episodes=None,
-                    max_inflight_episodes_per_task=exp_ep_per_task,
                     fetch_health=lambda url: {
                         "ok": True,
                         "workers_total": ep_by_url[url],
@@ -831,6 +834,19 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 )
                 assert statuses["robouniverse"]["required"] == 368
                 assert statuses["robolab"]["required"] == 152
+
+        # Omitted notification flags should also follow the pool budgets.
+        defaults = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu",
+            overrides=[
+                "~session_server.early_close_trajectories",
+                "~session_server.notify_trajectory_finished",
+            ],
+        )
+        validate_rpent_async_cfg(defaults)
+        validate_session_server_cfg(defaults)
+        assert defaults.session_server.early_close_trajectories
+        assert defaults.session_server.notify_trajectory_finished
 
         # 1-flag fallback to legacy Channel path
         monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
@@ -1555,7 +1571,7 @@ def test_early_close_notify_trajectory_finished_wakes_admission_under_per_task_e
         assert buf._task_inflight("robouniverse") == 2
         assert buf._task_active_episodes("robouniverse") == 16
         # Group cap (4) still has room, but episode cap (16) blocks a 3rd group!
-        assert buf.select_next_task() == (None, "inflight_limit")
+        assert buf.select_next_task() == (None, "episode_limit")
 
         # Create 8 sessions for each of gid0 and gid1
         sids: dict[int, list[str]] = {gid0: [], gid1: []}
@@ -1612,7 +1628,7 @@ def test_early_close_notify_trajectory_finished_wakes_admission_under_per_task_e
         assert gid2 == 2
         assert buf._task_inflight("robouniverse") == 3
         assert buf._task_active_episodes("robouniverse") == 16
-        assert buf.select_next_task() == (None, "inflight_limit")
+        assert buf.select_next_task() == (None, "episode_limit")
 
         # Finish remaining 4 stragglers of gid0 -> GroupMetadata arrives, active_episodes stays exact (12)
         out_ch.items.clear()

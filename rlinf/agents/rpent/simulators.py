@@ -89,7 +89,8 @@ def mixed_simulators(cfg: DictConfig) -> dict[str, SimulatorSpec]:
     In asynchronous mode (``runner.async_mode=true``), ``rollout_episodes`` specifies the
     per-environment minimum floor per training batch (``sum <= rollout_batch_size * group_size``,
     leaving remaining batch slots to first-come-first-served completion across all environments)
-    and ``sampling_episodes`` specifies the per-environment max in-flight episode capacity.
+    and ``sampling_episodes`` limits unfinished trajectories per environment when
+    group concurrency limits are omitted. A new prompt still uses a full group.
     """
     settings = (cfg.get("env") or {}).get("rpent")
     if not settings:
