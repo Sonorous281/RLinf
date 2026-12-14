@@ -90,8 +90,8 @@ session_server:
   routing_granularity: half_group
   fold_continuous_turns: true
   verify_assembly: false
-  early_close_trajectories: false
-  notify_trajectory_finished: false
+  early_close_trajectories: true
+  notify_trajectory_finished: true
   max_pending_payload_bytes: 4294967296
   payload_put_timeout_s: 600.0
   generate_timeout_s: 3600.0

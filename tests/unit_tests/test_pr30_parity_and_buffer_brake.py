@@ -617,6 +617,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 {"robolab": 30, "maniskill": 34, "libero": 34, "metaworld": 24, "robopaint": 34},
                 {"robolab": 65, "maniskill": 50, "libero": 54, "metaworld": 36, "robopaint": 51},
                 {"robolab": 108, "maniskill": 96, "libero": 88, "metaworld": 64, "robopaint": 80},
+                None,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu",
@@ -642,23 +643,24 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robopaint": 26,
                 },
                 {
-                    "robouniverse": 42,
-                    "robolab": 26,
-                    "robotwin": 45,
-                    "maniskill": 45,
-                    "libero": 38,
-                    "metaworld": 30,
+                    "robouniverse": 64,
+                    "robolab": 22,
+                    "robotwin": 44,
+                    "maniskill": 38,
+                    "libero": 34,
+                    "metaworld": 24,
                     "robopaint": 30,
                 },
                 {
-                    "robouniverse": 82,
-                    "robolab": 60,
-                    "robotwin": 82,
-                    "maniskill": 78,
-                    "libero": 66,
-                    "metaworld": 46,
+                    "robouniverse": 96,
+                    "robolab": 56,
+                    "robotwin": 80,
+                    "maniskill": 72,
+                    "libero": 64,
+                    "metaworld": 42,
                     "robopaint": 52,
                 },
+                {"robouniverse": 368, "robolab": 152},
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_176gpu",
@@ -684,23 +686,24 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robopaint": 26,
                 },
                 {
-                    "robouniverse": 42,
-                    "robolab": 26,
-                    "robotwin": 50,
-                    "maniskill": 50,
-                    "libero": 38,
-                    "metaworld": 20,
+                    "robouniverse": 64,
+                    "robolab": 22,
+                    "robotwin": 44,
+                    "maniskill": 38,
+                    "libero": 34,
+                    "metaworld": 24,
                     "robopaint": 30,
                 },
                 {
-                    "robouniverse": 82,
-                    "robolab": 64,
-                    "robotwin": 86,
-                    "maniskill": 82,
-                    "libero": 66,
-                    "metaworld": 32,
+                    "robouniverse": 96,
+                    "robolab": 56,
+                    "robotwin": 80,
+                    "maniskill": 72,
+                    "libero": 64,
+                    "metaworld": 42,
                     "robopaint": 52,
                 },
+                {"robouniverse": 368, "robolab": 152},
             ),
         ]
 
@@ -713,6 +716,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             exp_max,
             exp_inf,
             exp_buf,
+            exp_ep_per_task,
         ) in expected_stages:
             cfg = compose(config_name=cfg_name)
             validate_rpent_async_cfg(cfg)
@@ -727,6 +731,11 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.rollout_buffer.max_buffered_groups == 512
             assert cfg.rollout_buffer.max_ready_buffer_factor == pytest.approx(1.3)
             assert cfg.rollout_buffer.max_inflight_episodes is None
+            raw_ep_per_task = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+            if exp_ep_per_task is None:
+                assert raw_ep_per_task is None
+            else:
+                assert dict(raw_ep_per_task) == exp_ep_per_task
             assert cfg.rollout_buffer.difficulty_sampler.enabled is sampler_enabled
             if mastered_weight is not None:
                 assert cfg.rollout_buffer.difficulty_sampler.mastered_weight == pytest.approx(
@@ -739,6 +748,9 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert sum(exp_inf.values()) == 256
             assert sum(exp_buf.values()) <= 512
             assert sum(exp_max.values()) >= 128
+            for env_name, inf_groups in exp_inf.items():
+                assert int(cfg.env.rpent[env_name].sampling_episodes) == inf_groups * 8
+                assert int(cfg.env.rpent[env_name].rollout_episodes) == exp_min[env_name] * 8
 
             # P0-3 flat Megatron fusion/DDP keys & CUDA 13 allocator fix
             assert cfg.actor.model.get("override_transformer_config", None) is None
@@ -761,13 +773,63 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.actor.env_vars.CUDNN_FRONTEND_CUDART_LIB_NAME == "libcudart.so.13"
             assert cfg.actor.env_vars.NCCL_NVLS_ENABLE == "0"
 
-            # SessionServer + TP=4 + Q3 flags
+            # SessionServer + TP=4 + per-trajectory early close flags
             assert cfg.rollout.tensor_parallel_size == 4
             assert cfg.session_server.enable is True
             assert cfg.session_server.num_servers == 16
             assert cfg.session_server.fold_continuous_turns is True
-            assert cfg.session_server.early_close_trajectories is False
-            assert cfg.session_server.notify_trajectory_finished is False
+            assert cfg.session_server.verify_assembly is False
+            assert cfg.session_server.early_close_trajectories is True
+            assert cfg.session_server.notify_trajectory_finished is True
+
+            # Verify 8-node 63-GPU (2,106w) physical pool capacity passes validate_sim_pool_capacity
+            if exp_ep_per_task is not None:
+                from rlinf.runners.rpent_runner import (
+                    SimulatorSpec,
+                    validate_sim_pool_capacity,
+                )
+
+                phys_workers_2106 = {
+                    "robouniverse": 384,
+                    "robolab": 160,
+                    "robotwin": 370,
+                    "maniskill": 390,
+                    "libero": 310,
+                    "metaworld": 246,
+                    "robopaint": 246,
+                }
+                sims = {
+                    name: SimulatorSpec(
+                        name=name,
+                        endpoint=f"http://127.0.0.1:2856{idx}",
+                        train_data_paths=(),
+                        rollout_groups=exp_min[name],
+                        sampling_groups=exp_inf[name],
+                    )
+                    for idx, name in enumerate(exp_inf)
+                }
+                ep_by_url = {
+                    spec.endpoint: phys_workers_2106[name]
+                    for name, spec in sims.items()
+                }
+                statuses = validate_sim_pool_capacity(
+                    simulators=sims,
+                    default_endpoint=None,
+                    sampling_groups=256,
+                    group_size=8,
+                    num_agent_workers=128,
+                    episodes_per_worker=None,
+                    max_inflight_episodes=None,
+                    max_inflight_episodes_per_task=exp_ep_per_task,
+                    fetch_health=lambda url: {
+                        "ok": True,
+                        "workers_total": ep_by_url[url],
+                        "workers_idle": ep_by_url[url],
+                        "active_sessions": 0,
+                    },
+                )
+                assert statuses["robouniverse"]["required"] == 368
+                assert statuses["robolab"]["required"] == 152
 
         # 1-flag fallback to legacy Channel path
         monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
@@ -1368,5 +1430,518 @@ def test_p0_2_session_server_leaves_task_rewards_none_for_legacy_callers():
         meta: GroupMetadata = out_ch.items[0]
         assert meta.rewards == [1.0, 0.0]
         assert meta.task_rewards is None
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Per-trajectory early close + TrajectoryFinished + max_inflight_episodes_per_task
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_session_server(
+    *, group_size: int = 8, notify_trajectory_finished: bool = True
+) -> tuple[SessionServerWorker, _AsyncQueueChannel, list[PayloadPart]]:
+    server = object.__new__(SessionServerWorker)
+    server._cfg = OmegaConf.create(
+        {
+            "algorithm": {"group_size": group_size, "loss_scales": []},
+            "rollout": {"record_token_weight_versions": False},
+        }
+    )
+    server._expected_group_size = group_size
+    server._verify_assembly = False
+    server._notify_trajectory_finished = notify_trajectory_finished
+    server._payload_put_timeout_s = 10.0
+    server._groups = {}
+    server._sessions = {}
+    server._reported_groups = {}
+    server._reported_sessions = {}
+    server._next_payload_shard = 0
+    server._metrics = {
+        "session_server/prefix_continuous": 0,
+        "session_server/prefix_underreported": 0,
+        "session_server/prefix_rewritten": 0,
+        "session_server/payload_write_failed": 0,
+    }
+    out_ch = _AsyncQueueChannel()
+    server._agent_output_channel = out_ch
+    written_parts: list[PayloadPart] = []
+
+    class _RecordingWriter:
+        num_shards = 1
+
+        async def put(self, shard, group_id, part, await_completion=True, weight=0):
+            del shard, group_id, await_completion, weight
+            written_parts.append(part)
+            return True
+
+        async def remove_key(self, shard, group_id):
+            del shard, group_id
+            return None
+
+        def channel_for(self, shard):
+            return SimpleNamespace(name=f"payload_{shard}")
+
+    server._payload_writer = _RecordingWriter()
+    return server, out_ch, written_parts
+
+
+def _make_single_item_drain_channel(items: list):
+    class _DrainCh:
+        def __init__(self, seq):
+            self._it = iter(seq)
+
+        def get(self, async_op=True):
+            del async_op
+            try:
+                val = next(self._it)
+            except StopIteration:
+                val = StopAsyncIteration
+
+            class _Waiter:
+                async def async_wait(self_inner):
+                    if val is StopAsyncIteration:
+                        raise asyncio.CancelledError
+                    return val
+
+            return _Waiter()
+
+    return _DrainCh(items)
+
+
+def test_early_close_notify_trajectory_finished_wakes_admission_under_per_task_episode_cap():
+    """With early_close_trajectories + notify_trajectory_finished + max_inflight_episodes_per_task,
+    closing clean trajectories immediately emits TrajectoryFinished, decrements active_episodes,
+    and wakes select_next_task() to admit a new group without waiting for sibling stragglers.
+    """
+    from rlinf.data.schema.reasoning_results import TrajectoryFinished
+    from rlinf.workers.rollout.session_server.turns import TurnRecord
+
+    async def _run():
+        buf_cfg = OmegaConf.create(
+            {
+                "data": {"rollout_batch_size": 4, "shuffle": False, "num_workers": 0},
+                "algorithm": {"group_size": 8},
+                "rollout_buffer": {
+                    "max_inflight_groups": 8,
+                    "max_buffered_groups": 16,
+                    "max_dropped_groups_per_step": 10,
+                    "min_groups_per_task": {"robouniverse": 2},
+                    "max_groups_per_task": {"robouniverse": 4},
+                    "max_inflight_per_task": {"robouniverse": 4},
+                    "max_inflight_episodes_per_task": {"robouniverse": 16},
+                    "max_buffered_per_task": {"robouniverse": 8},
+                },
+            }
+        )
+        ds = ConcatDataset([_DummyDataset(16, "robouniverse")])
+        buf = RolloutBuffer(buf_cfg, ds)
+        worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
+        worker.buffer = buf
+        worker.reject_equal_reward = False
+        worker.max_dropped_groups_per_step = 10
+        worker.max_actor_accept_staleness = None
+        worker._payload_channels = []
+
+        server, out_ch, _ = _make_fake_session_server(
+            group_size=8, notify_trajectory_finished=True
+        )
+
+        # Issue 2 groups -> 16 active episodes == max_inflight_episodes_per_task["robouniverse"]
+        gid0, _ = buf.issue_group(0, "robouniverse")
+        gid1, _ = buf.issue_group(1, "robouniverse")
+        assert buf._task_inflight("robouniverse") == 2
+        assert buf._task_active_episodes("robouniverse") == 16
+        # Group cap (4) still has room, but episode cap (16) blocks a 3rd group!
+        assert buf.select_next_task() == (None, "inflight_limit")
+
+        # Create 8 sessions for each of gid0 and gid1
+        sids: dict[int, list[str]] = {gid0: [], gid1: []}
+        for gid in (gid0, gid1):
+            for tidx in range(8):
+                resp = await server._create_session(
+                    {
+                        "group_id": gid,
+                        "traj_index": tidx,
+                        "group_size": 8,
+                        "task_name": "robouniverse",
+                    }
+                )
+                sid = json.loads(resp.body)["session_id"]
+                server._sessions[sid].turns.append(
+                    TurnRecord(input_len=2, output_len=1, stopped_normally=True)
+                )
+                sids[gid].append(sid)
+
+        # Close 4 clean trajectories in gid0 and 4 in gid1 while 4 stragglers keep running in each
+        for gid in (gid0, gid1):
+            for tidx in range(4):
+                close_resp = await server._close_session(
+                    sids[gid][tidx],
+                    {
+                        "kept_lens": {"0": 1},
+                        "is_end": {"0": True},
+                        "verdict": {"extra_fields_train": {"idx_to_sub_traj": [0]}},
+                    },
+                )
+                assert close_resp.status_code == 200
+                rew_resp = await server._reward(
+                    sids[gid][tidx], {"reward": 1.0, "task_reward": 1.0}
+                )
+                assert json.loads(rew_resp.body)["group_complete"] is False
+
+        assert len(out_ch.items) == 8
+        assert all(isinstance(it, TrajectoryFinished) for it in out_ch.items)
+
+        # Clear admission event and drain the 8 TrajectoryFinished events through _run_receive
+        buf._admission_event.clear()
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_receive(
+                _make_single_item_drain_channel(list(out_ch.items)),
+                _AsyncQueueChannel(),
+            )
+        assert buf._admission_event.is_set()
+        assert buf._task_inflight("robouniverse") == 2
+        assert buf._task_active_episodes("robouniverse") == 8
+
+        # Admission unblocks immediately even though neither gid0 nor gid1 finished all 8 trajs!
+        assert buf.select_next_task() == ("robouniverse", None)
+        gid2, _ = buf.issue_group(2, "robouniverse")
+        assert gid2 == 2
+        assert buf._task_inflight("robouniverse") == 3
+        assert buf._task_active_episodes("robouniverse") == 16
+        assert buf.select_next_task() == (None, "inflight_limit")
+
+        # Finish remaining 4 stragglers of gid0 -> GroupMetadata arrives, active_episodes stays exact (12)
+        out_ch.items.clear()
+        for tidx in range(4, 8):
+            await server._close_session(
+                sids[gid0][tidx],
+                {
+                    "kept_lens": {"0": 1},
+                    "is_end": {"0": True},
+                    "verdict": {"extra_fields_train": {"idx_to_sub_traj": [0]}},
+                },
+            )
+            rew_resp = await server._reward(
+                sids[gid0][tidx], {"reward": 0.0, "task_reward": 0.0}
+            )
+            assert json.loads(rew_resp.body)["group_complete"] is (tidx == 7)
+
+        assert isinstance(out_ch.items[-1], GroupMetadata)
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_receive(
+                _make_single_item_drain_channel(list(out_ch.items)),
+                _AsyncQueueChannel(),
+            )
+        # gid0 (0 left) + gid1 (4 left) + gid2 (8 left) == 12 exact!
+        assert buf._task_inflight("robouniverse") == 2
+        assert buf._task_buffered("robouniverse") == 1
+        assert buf._task_active_episodes("robouniverse") == 12
+
+    asyncio.run(_run())
+
+
+def test_early_close_mixed_invalid_tool_trajectory_defers_and_gates_without_duplicate_close():
+    """With early_close_trajectories=True, clean trajectories close immediately, while
+    invalid-tool trajectories defer to prepare_session_group_close() for advantage-gated
+    masking against the full group mean with ZERO duplicate /close or /reward calls.
+    """
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.workers.agent.session_server_client import SessionBinding
+    from rlinf.workers.rollout.session_server.turns import TurnRecord
+
+    async def _run():
+        server, out_ch, written_parts = _make_fake_session_server(
+            group_size=4, notify_trajectory_finished=True
+        )
+        close_calls: list[tuple[str, list[int] | None]] = []
+        reward_calls: list[tuple[str, float, float | None]] = []
+
+        class _DirectClient:
+            async def close(
+                self,
+                group_id,
+                session_id,
+                kept_lens,
+                extra_fields_train,
+                verify_result,
+                *,
+                is_end=None,
+                masked_turns=None,
+                rewritten_turns=None,
+            ):
+                del group_id, verify_result
+                close_calls.append((session_id, list(masked_turns) if masked_turns else None))
+                body = {
+                    "kept_lens": {str(k): v for k, v in (kept_lens or {}).items()},
+                    "is_end": {str(k): v for k, v in (is_end or {}).items()},
+                    "verdict": {"extra_fields_train": dict(extra_fields_train or {})},
+                    "masked_turns": list(masked_turns or []),
+                    "rewritten_turns": list(rewritten_turns or []),
+                }
+                resp = await server._close_session(session_id, body)
+                assert resp.status_code == 200
+
+            async def reward(self, group_id, session_id, reward, *, task_reward=None):
+                del group_id
+                reward_calls.append((session_id, float(reward), task_reward))
+                body = {"reward": float(reward)}
+                if task_reward is not None:
+                    body["task_reward"] = float(task_reward)
+                resp = await server._reward(session_id, body)
+                assert resp.status_code == 200
+                return json.loads(resp.body)["group_complete"]
+
+        worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+        worker.cfg = OmegaConf.create(
+            {"session_server": {"early_close_trajectories": True}}
+        )
+        worker._verify_assembly = False
+        worker.session_server_client = _DirectClient()
+
+        # 4 trajectories in group 7 (mean reward = (1.0 + 0.0 + 1.0 - 0.1) / 4 = 0.475):
+        #   traj 0: reward=1.0, clean -> early close!
+        #   traj 1: reward=0.0, clean -> early close!
+        #   traj 2: reward=1.0, invalid_tool_turns=1 (adv > 0) -> deferred, turn 0 MASKED!
+        #   traj 3: reward=-0.1, invalid_tool_turns=1 (adv < 0) -> deferred, turn 0 KEPT!
+        specs = [
+            (0, 1.0, 1.0, False),
+            (1, 0.0, 0.0, False),
+            (2, 1.0, 1.0, True),
+            (3, -0.1, 0.0, True),
+        ]
+        sid_by_traj: dict[int, str] = {}
+        outputs_by_traj: dict[int, MultiAgentLoopOutput] = {}
+
+        async def _fake_run_session_query(
+            input_ids, answer, group_id, traj_index, task_name, group_size
+        ):
+            del input_ids, answer
+            _, rew, task_rew, has_inv = specs[traj_index]
+            resp = await server._create_session(
+                {
+                    "group_id": group_id,
+                    "traj_index": traj_index,
+                    "group_size": group_size,
+                    "task_name": task_name,
+                }
+            )
+            sid = json.loads(resp.body)["session_id"]
+            sid_by_traj[traj_index] = sid
+            server._sessions[sid].turns.append(
+                TurnRecord(input_len=2, output_len=2, stopped_normally=True)
+            )
+            binding = SessionBinding(
+                group_id=group_id, traj_index=traj_index, session_id=sid
+            )
+            binding.record_turn([1, 2], [10, 11], {})
+            turn_extra = (
+                {"invalid_tool_call": True, "invalid_tool_turns": 1}
+                if has_inv
+                else {"invalid_tool_call": False, "invalid_tool_turns": 0}
+            )
+            out = MultiAgentLoopOutput(
+                single_turn_outputs=[
+                    AgentLoopOutput(
+                        prompt_ids=[1, 2],
+                        response_ids=[10, 11],
+                        reward_score=rew,
+                        is_end=True,
+                        extra_fields=turn_extra,
+                    )
+                ],
+                extra_fields={
+                    "reward": rew,
+                    "task_reward": task_rew,
+                    "invalid_tool_turns": 1 if has_inv else 0,
+                },
+            )
+            outputs_by_traj[traj_index] = out
+            return binding, out, {"kept_lens": {0: 2}, "is_end": {0: True}}, rew
+
+        worker._run_session_query = _fake_run_session_query
+        worker.get_session_group_metrics = lambda task_results, answer: {}
+
+        await worker._run_session_server_group(
+            [1, 2], "{}", group_size=4, group_id=7, task_name="robouniverse"
+        )
+
+        # Every session was closed and rewarded EXACTLY ONCE (zero duplicate closes!)
+        assert sorted(sid for sid, _ in close_calls) == sorted(sid_by_traj.values())
+        assert len(close_calls) == 4
+        assert len(reward_calls) == 4
+
+        # Clean trajectories (0, 1) closed BEFORE deferred invalid-tool trajectories (2, 3)
+        close_order = [sid for sid, _ in close_calls]
+        assert set(close_order[:2]) == {sid_by_traj[0], sid_by_traj[1]}
+        assert close_order[2:] == [sid_by_traj[2], sid_by_traj[3]]
+
+        # Positive-advantage invalid traj 2 got masked_turns=[0]; negative-advantage traj 3 stayed unmasked
+        masked_by_sid = dict(close_calls)
+        assert masked_by_sid[sid_by_traj[0]] is None
+        assert masked_by_sid[sid_by_traj[1]] is None
+        assert masked_by_sid[sid_by_traj[2]] == [0]
+        assert masked_by_sid[sid_by_traj[3]] is None
+
+        assert outputs_by_traj[2].extra_fields["invalid_tool_turns_masked_pos"] == 1
+        assert outputs_by_traj[2].extra_fields["invalid_tool_turns_kept_neg"] == 0
+        assert outputs_by_traj[3].extra_fields["invalid_tool_turns_masked_pos"] == 0
+        assert outputs_by_traj[3].extra_fields["invalid_tool_turns_kept_neg"] == 1
+
+        # Finalized PayloadPart verdicts carry exact masked_turns for actor training
+        finalize_parts = [p for p in written_parts if getattr(p, "last", False)]
+        assert len(finalize_parts) == 1
+        verdicts = finalize_parts[0].verdicts
+        assert verdicts[0]["masked_turns"] == {}
+        assert verdicts[1]["masked_turns"] == {}
+        assert verdicts[2]["masked_turns"] == {0: True}
+        assert verdicts[3]["masked_turns"] == {}
+        assert isinstance(out_ch.items[-1], GroupMetadata)
+        assert out_ch.items[-1].task_rewards == [1.0, 0.0, 1.0, 0.0]
+
+    asyncio.run(_run())
+
+
+def test_early_close_duplicate_close_retry_and_midgroup_abort_drop_zero_episode_leak():
+    """Verify zero active_episodes leak or double-decrement across:
+    1) duplicate /close HTTP retries on SessionServer + duplicate TrajectoryFinished delivery;
+    2) mid-group /abort after partial early closes;
+    3) equal_reward drop_group after all trajectories closed early.
+    """
+    from rlinf.data.schema.reasoning_results import DiscardedGroup, TrajectoryFinished
+    from rlinf.workers.rollout.session_server.turns import TurnRecord
+
+    async def _run():
+        buf_cfg = OmegaConf.create(
+            {
+                "data": {"rollout_batch_size": 4, "shuffle": False, "num_workers": 0},
+                "algorithm": {
+                    "group_size": 8,
+                    "down_sampling": {
+                        "do_down_sampling": True,
+                        "down_sampling_config": {"reject_equal_reward": True},
+                    },
+                },
+                "rollout_buffer": {
+                    "max_inflight_groups": 8,
+                    "max_buffered_groups": 16,
+                    "max_dropped_groups_per_step": 10,
+                    "min_groups_per_task": {"robouniverse": 1},
+                    "max_groups_per_task": {"robouniverse": 4},
+                    "max_inflight_per_task": {"robouniverse": 4},
+                    "max_inflight_episodes_per_task": {"robouniverse": 24},
+                },
+            }
+        )
+        ds = ConcatDataset([_DummyDataset(16, "robouniverse")])
+        buf = RolloutBuffer(buf_cfg, ds)
+        worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
+        worker.buffer = buf
+        worker.reject_equal_reward = True
+        worker.max_dropped_groups_per_step = 10
+        worker.max_actor_accept_staleness = None
+        worker._payload_channels = [
+            SimpleNamespace(name="payload_0", remove_key=_AsyncQueueChannel().remove_key)
+        ]
+
+        server, out_ch, _ = _make_fake_session_server(
+            group_size=8, notify_trajectory_finished=True
+        )
+
+        # --- Case 1 & 2: Group 0 has 3 early closes (including a duplicate /close retry) then /abort ---
+        gid0, _ = buf.issue_group(0, "robouniverse")
+        assert buf._task_active_episodes("robouniverse") == 8
+        sids0 = []
+        for tidx in range(8):
+            resp = await server._create_session(
+                {
+                    "group_id": gid0,
+                    "traj_index": tidx,
+                    "group_size": 8,
+                    "task_name": "robouniverse",
+                }
+            )
+            sid = json.loads(resp.body)["session_id"]
+            server._sessions[sid].turns.append(
+                TurnRecord(input_len=2, output_len=1, stopped_normally=True)
+            )
+            sids0.append(sid)
+
+        close_body = {
+            "kept_lens": {"0": 1},
+            "is_end": {"0": True},
+            "verdict": {"extra_fields_train": {"idx_to_sub_traj": [0]}},
+        }
+        for tidx in range(3):
+            assert (await server._close_session(sids0[tidx], close_body)).status_code == 200
+        # Duplicate /close HTTP retry on traj 1 must be a no-op (no extra TrajectoryFinished!)
+        assert (await server._close_session(sids0[1], close_body)).status_code == 200
+        assert len(out_ch.items) == 3
+
+        # Even if a duplicate TrajectoryFinished(gid0, 1) arrives at RolloutBuffer, it must not double-decrement
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_receive(
+                _make_single_item_drain_channel(
+                    list(out_ch.items) + [TrajectoryFinished(group_id=gid0, traj_index=1)]
+                ),
+                _AsyncQueueChannel(),
+            )
+        assert buf._task_active_episodes("robouniverse") == 5
+
+        # Mid-group abort discards gid0 -> remaining 5 active episodes released cleanly to exact 0!
+        out_ch.items.clear()
+        abort_resp = await server._abort(gid0, {"reason": "rpent_tool_transport"})
+        assert abort_resp.status_code == 200
+        assert len(out_ch.items) == 1 and isinstance(out_ch.items[0], DiscardedGroup)
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_receive(
+                _make_single_item_drain_channel(list(out_ch.items)),
+                _AsyncQueueChannel(),
+            )
+        assert buf._task_inflight("robouniverse") == 0
+        assert buf._task_active_episodes("robouniverse") == 0
+        assert buf.active_episodes() == 0
+        assert gid0 not in buf.tasks["robouniverse"]["finished_trajs"]
+        # Late TrajectoryFinished after group already dropped must be safely ignored
+        assert buf.record_trajectory_finished(gid0, 4) is False
+        assert buf._task_active_episodes("robouniverse") == 0
+
+        # --- Case 3: Group 1 closes all 8 trajs early, then drops as equal_reward -> exact 0 ---
+        out_ch.items.clear()
+        gid1, _ = buf.issue_group(1, "robouniverse")
+        assert buf._task_active_episodes("robouniverse") == 8
+        for tidx in range(8):
+            resp = await server._create_session(
+                {
+                    "group_id": gid1,
+                    "traj_index": tidx,
+                    "group_size": 8,
+                    "task_name": "robouniverse",
+                }
+            )
+            sid = json.loads(resp.body)["session_id"]
+            server._sessions[sid].turns.append(
+                TurnRecord(input_len=2, output_len=1, stopped_normally=True)
+            )
+            assert (await server._close_session(sid, close_body)).status_code == 200
+            assert (
+                await server._reward(sid, {"reward": 0.0, "task_reward": 0.0})
+            ).status_code == 200
+
+        assert isinstance(out_ch.items[-1], GroupMetadata)
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_receive(
+                _make_single_item_drain_channel(list(out_ch.items)),
+                _AsyncQueueChannel(),
+            )
+        assert buf._task_inflight("robouniverse") == 0
+        assert buf._task_buffered("robouniverse") == 0
+        assert buf._task_active_episodes("robouniverse") == 0
+        assert buf.active_episodes() == 0
+        metrics = buf.get_step_metrics()
+        assert metrics["dropped_equal_zero"] == 1
+        assert metrics["dropped_rpent_tool_transport"] == 1
 
     asyncio.run(_run())
