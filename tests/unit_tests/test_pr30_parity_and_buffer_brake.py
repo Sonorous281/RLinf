@@ -760,7 +760,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.actor.model.bias_dropout_fusion is True
             assert cfg.actor.model.masked_softmax_fusion is True
             assert cfg.actor.model.apply_rope_fusion is False
-            assert cfg.actor.model.gradient_accumulation_fusion is False
+            assert cfg.actor.model.gradient_accumulation_fusion is True
             assert cfg.actor.model.attention_backend == "fused"
             assert cfg.actor.optim.overlap_grad_reduce is True
             assert cfg.actor.optim.overlap_param_gather is True
