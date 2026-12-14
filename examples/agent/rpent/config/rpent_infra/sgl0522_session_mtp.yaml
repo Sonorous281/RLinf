@@ -128,7 +128,7 @@ actor:
     bias_dropout_fusion: true
     masked_softmax_fusion: true
     apply_rope_fusion: false
-    gradient_accumulation_fusion: false
+    gradient_accumulation_fusion: true
   optim:
     overlap_grad_reduce: true
     overlap_param_gather: true

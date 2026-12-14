@@ -1,20 +1,20 @@
-# Stage 3 (Steps 181-260): Sim2Real Hardening & Annealing + RoboPaint S2+S3 — 7-Env 192-GPU (128 RL + 63 healthy Env GPUs across 8 nodes) Async RL
+# Stage 3 (Steps 131-150, 20 steps from global_step_130): Sim2Real Hardening & Annealing + RoboPaint S2+S3 — 7-Env 192-GPU (128 RL + 64 healthy Env GPUs across 8 nodes) Async RL
 # Total: 128x H100 (16 RL nodes: h1..h16, 32x TP=4 SGLang / TP=4 CP=2 DP=16 Megatron, 128/16 = 8 groups/DP)
-#      +  63x healthy H100 across 8 env nodes (4x Group A4 [4+2+2] + 1x henv_2 [7-GPU 3+2+2, GPU 3 excluded] + 3x Group B [3+2+3] = 2,106 physical workers)
+#      +  64x healthy H100 across 8 env nodes (5x Group A4 [4+2+2] + 3x Group B [3+2+3])
 #
 # Launch simulator pools with Stage 3 Sim2Real flags enabled:
 #   - RPENT_SIM2REAL_CONFIG=stage3             (focused 3D back-proj bias + wrist blind zone + 50/50 clean mix; RoboPaint exempt)
 #   - RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1       (robolab pool: 50/50 left/right shoulder camera)
 #
 # 7-Env Stage-3 quotas (batch=128, max_inflight=256, max_buffered=512, max_ready_buffer_factor=1.3, per-trajectory early close ON):
-#   - robouniverse (train + Sim2Real):                 min 10 / max 30 (brake 39) | inflight 64g (ep cap 368 <= 384 phys) | buf 96
-#   - robolab      (train + Sim2Real + Shoulder):      min 10 / max 30 (brake 39) | inflight 22g (ep cap 152 <= 160 phys) | buf 56
-#   - robotwin     (train + Sim2Real):                 min 12 / max 28 (brake 37) | inflight 44g (352s <= 370 phys)        | buf 80
-#   - maniskill    (train + Sim2Real):                 min  8 / max 24 (brake 32) | inflight 38g (304s <= 390 phys)        | buf 72
-#   - libero       (stage23_train + Sim2Real):         min 10 / max 24 (brake 32) | inflight 34g (272s <= 310 phys)        | buf 64
-#   - metaworld    (ml45-train + Sim2Real):            min  4 / max  8 (brake 11) | inflight 24g (192s <= 246 phys)        | buf 42
-#   - robopaint    (stage2 + stage3, Sim2Real=OFF):    min 12 / max 26 (brake 34) | inflight 30g (240s <= 246 phys)        | buf 52
-# Totals: sum(min)=66, sum(max)=170 >= 128, sum(inflight)=256 (effective ep demand 1,880 <= 2,106 phys), sum(buf)=462 <= 512
+#   - robouniverse (train + Sim2Real):                 min 10 / max 36 (brake 47) | inflight 64g (ep cap 368 <= 396 phys) | buf 96
+#   - robolab      (train + Sim2Real + Shoulder):      min  8 / max 22 (brake 29) | inflight 22g (ep cap 152 <= 160 phys) | buf 56
+#   - robotwin     (train + Sim2Real):                 min 12 / max 36 (brake 47) | inflight 44g (352s <= 370 phys)        | buf 80
+#   - maniskill    (train + Sim2Real):                 min  8 / max 18 (brake 24) | inflight 38g (304s <= 390 phys)        | buf 72
+#   - libero       (stage23_train + Sim2Real):         min 10 / max 20 (brake 26) | inflight 34g (272s <= 310 phys)        | buf 64
+#   - metaworld    (ml45-train + Sim2Real):            min  4 / max 10 (brake 13) | inflight 24g (192s <= 246 phys)        | buf 42
+#   - robopaint    (stage2 + stage3, Sim2Real=OFF):    min  8 / max 18 (brake 24) | inflight 30g (240s <= 246 phys)        | buf 52
+# Totals: sum(min)=60, sum(max)=160 >= 128, sum(inflight)=256, sum(buf)=462 <= 512
 defaults:
   - train_qwen3.8_27b_rpent_async_base
   - rpent_infra: sgl0522_session_mtp
@@ -30,12 +30,29 @@ cluster:
 
 runner:
   experiment_name: rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-176gpu
-  max_steps: 260
+  max_steps: 150
   save_interval: 10
 
 actor:
+  optim:
+    lr: 1.0e-06
   lr_sched:
-    lr_decay_iters: 280
+    max_lr: 1.0e-06
+    min_lr: 1.5e-07
+    lr_decay_style: cosine
+    lr_decay_iters: 320
+    start_weight_decay: 0.0
+    end_weight_decay: 0.0
+    use_checkpoint_opt_param_scheduler: false
+    override_opt_param_scheduler: true
+
+agentloop:
+  length_penalty_soft_tokens: 2048
+  length_penalty_coef: 0.20
+  history_compaction:
+    keep_messages: 10
+    keep_recent_images: 4
+    keep_recent_thinking: 4
 
 data:
   rollout_batch_size: 128
@@ -53,7 +70,7 @@ stage3_7env_sim2real_176gpu_pools:
   robolab:
     endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
-    rollout_episodes: 80      # min floor: 10 groups x 8 episodes
+    rollout_episodes: 64      # min floor: 8 groups x 8 episodes
     sampling_episodes: 176    # max inflight: 22 groups x 8 episodes (ep cap 152 <= 160 phys)
   robotwin:
     endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
@@ -80,7 +97,7 @@ stage3_7env_sim2real_176gpu_pools:
     train_data_paths:
       - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage2/train.jsonl
       - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage3/train.jsonl
-    rollout_episodes: 96      # min floor: 12 groups x 8 episodes
+    rollout_episodes: 64      # min floor: 8 groups x 8 episodes
     sampling_episodes: 240    # max inflight: 30 groups x 8 episodes (246 phys)
     max_actions_per_call: 16
     max_episode_steps: 32
@@ -93,20 +110,20 @@ rollout_buffer:
   max_ready_buffer_factor: 1.3
   min_groups_per_task:
     robouniverse: 10
-    robolab: 10
+    robolab: 8
     robotwin: 12
     maniskill: 8
     libero: 10
     metaworld: 4
-    robopaint: 12
+    robopaint: 8
   max_groups_per_task:
-    robouniverse: 30
-    robolab: 30
-    robotwin: 28
-    maniskill: 24
-    libero: 24
-    metaworld: 8
-    robopaint: 26
+    robouniverse: 36
+    robolab: 22
+    robotwin: 36
+    maniskill: 18
+    libero: 20
+    metaworld: 10
+    robopaint: 18
   max_inflight_per_task:
     robouniverse: 64
     robolab: 22

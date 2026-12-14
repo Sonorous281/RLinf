@@ -31,6 +31,14 @@ actor:
   lr_sched:
     lr_decay_iters: 280
 
+agentloop:
+  length_penalty_soft_tokens: 3072
+  length_penalty_coef: 0.15
+  history_compaction:
+    keep_messages: 6
+    keep_recent_images: 2
+    keep_recent_thinking: 2
+
 data:
   rollout_batch_size: 128
   sampling_batch_size: 256

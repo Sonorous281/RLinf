@@ -621,7 +621,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu",
-                180,
+                130,
                 True,
                 0.15,
                 {
@@ -629,18 +629,18 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robolab": 8,
                     "robotwin": 12,
                     "maniskill": 8,
-                    "libero": 12,
-                    "metaworld": 6,
-                    "robopaint": 12,
+                    "libero": 10,
+                    "metaworld": 4,
+                    "robopaint": 8,
                 },
                 {
-                    "robouniverse": 30,
-                    "robolab": 26,
-                    "robotwin": 28,
-                    "maniskill": 24,
-                    "libero": 24,
-                    "metaworld": 12,
-                    "robopaint": 26,
+                    "robouniverse": 36,
+                    "robolab": 20,
+                    "robotwin": 36,
+                    "maniskill": 18,
+                    "libero": 20,
+                    "metaworld": 10,
+                    "robopaint": 18,
                 },
                 {
                     "robouniverse": 64,
@@ -664,26 +664,26 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_176gpu",
-                260,
+                150,
                 True,
                 0.30,
                 {
                     "robouniverse": 10,
-                    "robolab": 10,
+                    "robolab": 8,
                     "robotwin": 12,
                     "maniskill": 8,
                     "libero": 10,
                     "metaworld": 4,
-                    "robopaint": 12,
+                    "robopaint": 8,
                 },
                 {
-                    "robouniverse": 30,
-                    "robolab": 30,
-                    "robotwin": 28,
-                    "maniskill": 24,
-                    "libero": 24,
-                    "metaworld": 8,
-                    "robopaint": 26,
+                    "robouniverse": 36,
+                    "robolab": 22,
+                    "robotwin": 36,
+                    "maniskill": 18,
+                    "libero": 20,
+                    "metaworld": 10,
+                    "robopaint": 18,
                 },
                 {
                     "robouniverse": 64,
@@ -760,7 +760,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.actor.model.bias_dropout_fusion is True
             assert cfg.actor.model.masked_softmax_fusion is True
             assert cfg.actor.model.apply_rope_fusion is False
-            assert cfg.actor.model.gradient_accumulation_fusion is False
+            assert cfg.actor.model.gradient_accumulation_fusion is True
             assert cfg.actor.model.attention_backend == "fused"
             assert cfg.actor.optim.overlap_grad_reduce is True
             assert cfg.actor.optim.overlap_param_gather is True
