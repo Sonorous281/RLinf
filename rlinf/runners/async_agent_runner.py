@@ -437,6 +437,8 @@ class AsyncAgentRunner(AgentRunner):
         )
 
         self.run_timer.start_time()
+        run_wall_start = time.monotonic()
+        cum_useful_s = 0.0
 
         # First weight sync, with the version at the resume point. No
         # pause/continue: neither the rollout serverless loop nor the
@@ -743,6 +745,11 @@ class AsyncAgentRunner(AgentRunner):
                 )
                 if step_s > 0:
                     m4_metrics["m4/ettr"] = min(1.0, (wait_s + train_s) / step_s)
+                cum_useful_s += wait_s + train_s
+                cum_wall_s = max(time.monotonic() - run_wall_start, 1e-6)
+                m4_metrics["m4/cum_useful_s"] = cum_useful_s
+                m4_metrics["m4/cum_wall_s"] = cum_wall_s
+                m4_metrics["m4/cum_compute_ratio"] = min(1.0, cum_useful_s / cum_wall_s)
                 active_ep = buffer_metrics.get(
                     "active_episodes",
                     float(buffer_metrics.get("inflight_groups", 0))
@@ -757,9 +764,15 @@ class AsyncAgentRunner(AgentRunner):
                         self.cfg.data.rollout_batch_size
                         + buffer_metrics.get("dropped_groups", 0)
                     ) * float(self.cfg.algorithm.get("group_size", 1))
+                trained_eps = float(self.cfg.data.rollout_batch_size) * float(
+                    self.cfg.algorithm.get("group_size", 1)
+                )
                 if step_s > 0:
                     m4_metrics["m4/traj_per_chip_per_min"] = (
                         completed_eps / rollout_gpus / (step_s / 60.0)
+                    )
+                    m4_metrics["m4/trained_traj_per_chip_per_min"] = (
+                        trained_eps / rollout_gpus / (step_s / 60.0)
                     )
                 if wait_s > 0:
                     m4_metrics["m4/traj_per_chip_per_min_rollout"] = (

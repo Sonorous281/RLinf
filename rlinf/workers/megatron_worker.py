@@ -61,11 +61,16 @@ from rlinf.utils.data_iter_utils import (
 )
 from rlinf.utils.distributed import (
     RolloutDataBalance,
+    _ShmBroadcastEnvelope,
     all_reduce_int,
     balance_rollout_groups,
     broadcast_tensor_within_pp,
+    close_and_unlink_shm,
     compute_rollout_metrics,
     masked_normalization,
+    open_shm_untracked,
+    pack_cpu_tensors_to_shm,
+    unpack_cpu_tensors_from_shm,
 )
 from rlinf.utils.metric_utils import (
     ACTOR_TOKEN_WEIGHT_KEY_MAP,
@@ -429,6 +434,97 @@ class MegatronWorker(MegatronModelManager, Worker):
         batch = RolloutResult.merge_batches(batches)
         rollout_result = RolloutResult.merge_result_list(rollout_results)
         return batch, rollout_result, result_len, cliped_results, unfinished_result
+
+    def _mp_cp_global_ranks(self) -> tuple[list[int], list[int]]:
+        return (
+            list(getattr(parallel_state, "_MODEL_PARALLEL_GLOBAL_RANKS", None) or ()),
+            list(getattr(parallel_state, "_CONTEXT_PARALLEL_GLOBAL_RANKS", None) or ()),
+        )
+
+    def _bcast_mp_cp(self, payload, mp_ranks: list[int], cp_ranks: list[int]):
+        for ranks in (mp_ranks, cp_ranks):
+            if len(ranks) > 1:
+                payload = self.broadcast(payload, groups=[(self._group_name, ranks)])
+        return payload
+
+    def _ack_mp_cp(
+        self, local_ok: bool, mp_ranks: list[int], cp_ranks: list[int]
+    ) -> bool:
+        """Pure-CPU 2-hop reverse sync/AND-reduce from MP/CP peers to data-I/O rank."""
+        ok = bool(local_ok)
+        my_rank = getattr(self, "_rank", None)
+        for ranks in (cp_ranks, mp_ranks):
+            for src_r in ranks[1:]:
+                peer_ok = self.broadcast(
+                    ok if my_rank == src_r else None,
+                    groups=[(self._group_name, ranks)],
+                    src=(self._group_name, src_r),
+                )
+                ok = ok and bool(peer_ok)
+        return ok
+
+    def _can_use_shm_broadcast(self, mp_ranks: list[int], cp_ranks: list[int]) -> bool:
+        """Probe once whether all MP/CP peers share POSIX /dev/shm visibility."""
+        cached = getattr(self, "_shm_broadcast_capable", None)
+        if cached is not None:
+            return cached
+        import os
+        from multiprocessing.shared_memory import SharedMemory
+
+        probe, probe_info = None, None
+        if self.is_data_io_rank:
+            try:
+                probe = SharedMemory(create=True, size=1)
+                probe_info = (probe.name, os.getpid())
+            except OSError:
+                pass
+        try:
+            probe_info = self._bcast_mp_cp(probe_info, mp_ranks, cp_ranks)
+            if probe_info is None:
+                local_ok = False
+            elif self.is_data_io_rank:
+                local_ok = True
+            else:
+                try:
+                    open_shm_untracked(probe_info[0], sender_pid=probe_info[1]).close()
+                    local_ok = True
+                except OSError:
+                    local_ok = False
+            all_ok = self._ack_mp_cp(local_ok, mp_ranks, cp_ranks)
+        finally:
+            close_and_unlink_shm(probe)
+        capable = bool(
+            self._bcast_mp_cp(
+                all_ok if self.is_data_io_rank else None, mp_ranks, cp_ranks
+            )
+        )
+        self._shm_broadcast_capable = capable
+        return capable
+
+    def _broadcast_from_data_io(self, payload):
+        """Broadcast from DP data-I/O rank to MP/CP peers, via /dev/shm when co-located."""
+        mp_ranks, cp_ranks = self._mp_cp_global_ranks()
+        if len(mp_ranks) <= 1 and len(cp_ranks) <= 1:
+            return payload
+        if not self._can_use_shm_broadcast(mp_ranks, cp_ranks):
+            return self._bcast_mp_cp(payload, mp_ranks, cp_ranks)
+
+        shm, wire = (
+            pack_cpu_tensors_to_shm(payload) if self.is_data_io_rank else (None, None)
+        )
+        try:
+            wire = self._bcast_mp_cp(wire, mp_ranks, cp_ranks)
+            if isinstance(wire, _ShmBroadcastEnvelope):
+                result = (
+                    payload
+                    if self.is_data_io_rank
+                    else unpack_cpu_tensors_from_shm(wire)
+                )
+                self._ack_mp_cp(True, mp_ranks, cp_ranks)
+                return result
+            return payload if self.is_data_io_rank else wire
+        finally:
+            close_and_unlink_shm(shm)
 
     def put_result(self, result: RolloutResult, channel: Channel | list[Channel]):
         # consider the case that this megatron worker needs to
@@ -1554,6 +1650,12 @@ class DynamicMegatronBatchMixin:
         """
         return channel.get()
 
+    def _receive_rollout_results(
+        self, channel: Channel, count: int
+    ) -> list[RolloutResult | DynamicRolloutResult]:
+        """Fetch ``count`` rollout results from ``channel``."""
+        return [self._receive_rollout_result(channel) for _ in range(count)]
+
     def get_step_batch(
         self, channel: Channel
     ) -> tuple[DynamicActorBatch, list[DynamicRolloutResult]]:
@@ -1574,7 +1676,7 @@ class DynamicMegatronBatchMixin:
         local_count = count + (1 if dp_rank < remainder else 0)
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = [self._receive_rollout_result(channel) for _ in range(local_count)]
+            results = self._receive_rollout_results(channel, local_count)
             if not channel.is_local:
                 for result in results:
                     result.extra_fields_train["source_dp"] = [
@@ -1591,21 +1693,7 @@ class DynamicMegatronBatchMixin:
                     )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
-                results = self.broadcast(
-                    results,
-                    groups=[
-                        (self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)
-                    ],
-                )
-                results = self.broadcast(
-                    results,
-                    groups=[
-                        (
-                            self._group_name,
-                            parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS,
-                        )
-                    ],
-                )
+                results = self._broadcast_from_data_io(results)
         batch = DynamicRolloutResult.merge_batches(
             [result.to_actor_batch() for result in results],
             self.cfg.algorithm.group_size,
