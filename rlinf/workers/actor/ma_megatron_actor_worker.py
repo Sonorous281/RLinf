@@ -345,23 +345,27 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         output["log_probs"],
                         lambda output, non_loss_data=True: logprob_rows,
                     )
-                width = self.cfg.actor.model.encoder_seq_length
+                materialize_keys = (
+                    "advantages",
+                    "loss_scales",
+                    "response_mask",
+                    "rollout_logprobs",
+                    "recomputed_logprobs",
+                    "ref_logprobs",
+                )
+                width = max(
+                    max(lengths, default=0),
+                    *(
+                        max((int(row.shape[-1]) for row in batch[key]), default=0)
+                        for key in materialize_keys
+                        if key in batch and isinstance(batch[key], list)
+                    ),
+                )
                 output = DynamicRolloutResult.materialize_actor_batch(
                     output_rows, width, 0, input_ids.device
                 )
                 batch = DynamicRolloutResult.materialize_actor_batch(
-                    {
-                        key: batch[key]
-                        for key in (
-                            "advantages",
-                            "loss_scales",
-                            "response_mask",
-                            "rollout_logprobs",
-                            "recomputed_logprobs",
-                            "ref_logprobs",
-                        )
-                        if key in batch
-                    },
+                    {key: batch[key] for key in materialize_keys if key in batch},
                     width,
                     self.tokenizer.eos_token_id,
                     input_ids.device,
@@ -379,8 +383,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
                 advantages = batch["advantages"]
                 advantages *= batch["loss_scales"]
-                # Prefer recomputed_logprobs, fallback to rollout_logprobs
+                # Prefer recomputed_logprobs, reusing curr_logprobs.detach() on
+                # minibatch 0 when deferred recomputation is active, else
+                # fallback to rollout_logprobs.
+                reuse_curr = bool(getattr(self, "_reuse_curr_logprobs_as_old", False))
                 old_logprobs = batch.get("recomputed_logprobs")
+                if old_logprobs is None and reuse_curr:
+                    old_logprobs = curr_logprobs.detach()
+                has_recomputed = "recomputed_logprobs" in batch or reuse_curr
                 if old_logprobs is None:
                     old_logprobs = batch["rollout_logprobs"]
                 ref_logprobs = None
@@ -391,10 +401,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 mask = raw_mask
                 correction_metrics = {}
                 if self.cfg.algorithm.get("importance_sampling_fix", False):
-                    if (
-                        "recomputed_logprobs" not in batch
-                        or "rollout_logprobs" not in batch
-                    ):
+                    if not has_recomputed or "rollout_logprobs" not in batch:
                         raise ValueError(
                             "Importance sampling requires both recomputed_logprobs "
                             "and rollout_logprobs"
@@ -680,6 +687,36 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             _time.perf_counter() - _t0,
         )
 
+    def _can_defer_minibatch_recompute(self, batch: DynamicActorBatch) -> bool:
+        """Return True when minibatch 0 can reuse training logprobs as old_logprobs.
+
+        Valid when advantages do not consume ``recomputed_logprobs`` (GRPO with
+        zero KL beta and no critic) and model dropout is zero so minibatch-0
+        training forward before the first optimizer step is bit-identical to
+        ``eval()`` ``no_grad`` recomputation.
+        """
+        if not (
+            self.cfg.algorithm.get("recompute_logprobs", False)
+            and "recomputed_logprobs" not in batch
+            and "rollout_logprobs" in batch
+        ):
+            return False
+        if self.cfg.critic.get("use_critic_model", False):
+            return False
+        if self.cfg.algorithm.get("adv_type", None) not in ("grpo", "grpo_dynamic"):
+            return False
+        if float(self.cfg.algorithm.get("reinpp_kl_beta", 0.0) or 0.0) != 0.0:
+            return False
+        actor_cfg = self.cfg.get("actor", None)
+        model_cfg = actor_cfg.get("model", None) if actor_cfg is not None else None
+        if model_cfg is None:
+            return False
+        if model_cfg.get("attention_dropout", None) != 0.0:
+            return False
+        if model_cfg.get("hidden_dropout", None) != 0.0:
+            return False
+        return True
+
     def run_training(
         self,
         input_channel: Channel,
@@ -716,9 +753,20 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         from rlinf.utils.image_replay import cleanup_replay_dirs, collect_replay_dirs
 
         step_replay_dirs = collect_replay_dirs(batch.get("multi_modal_inputs"))
+        deferred_recompute = self._can_defer_minibatch_recompute(batch)
+        _infer_keys = (
+            "input_ids",
+            "attention_mask",
+            "position_ids",
+            "response_mask",
+            "prompt_lengths",
+            "response_lengths",
+            "multi_modal_inputs",
+        )
         _t_recompute_start = _time.perf_counter()
         if (
-            self.cfg.algorithm.get("recompute_logprobs", False)
+            not deferred_recompute
+            and self.cfg.algorithm.get("recompute_logprobs", False)
             and "recomputed_logprobs" not in batch
         ):
             # Collocated async in-place weights-only logprob recomputation:
@@ -727,19 +775,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             if self.is_running:
                 with self.device_lock:
                     self.onload_model_weights_and_grad(load_grad=False)
-            infer_batch = {
-                key: batch[key]
-                for key in (
-                    "input_ids",
-                    "attention_mask",
-                    "position_ids",
-                    "response_mask",
-                    "prompt_lengths",
-                    "response_lengths",
-                    "multi_modal_inputs",
-                )
-                if key in batch
-            }
+            infer_batch = {key: batch[key] for key in _infer_keys if key in batch}
             dp_group_infer = (
                 parallel_state.get_data_parallel_group()
                 if torch.distributed.is_initialized()
@@ -835,13 +871,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             if key == "idx_to_traj" or key.startswith("extra:"):
                 batch.pop(key, None)
 
-        # Must be called after batch is retrieved, which is when rollout has stopped
-        # Otherwise, loading model might cause OOM
-        _t_pre_onload = _time.perf_counter()
-        self._load_weight_and_optimizer()
-        self._training_setup()
-        _t_post_onload = _time.perf_counter()
-
         # Exact token & quadratic seqlen statistics for accurate MFU telemetry
         _local_tok_sum = float(sum(len(s) for s in batch["input_ids"]))
         _local_quad_sum = float(sum(len(s) * len(s) for s in batch["input_ids"]))
@@ -931,45 +960,77 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 for gb, real_cnt in zip(global_batches, mb_traj_counts, strict=True)
             ]
 
+        # Balance each minibatch once across DP so both deferred logprob
+        # recomputation (mb >= 1) and training share the exact balanced layout.
+        balanced_batches: list[tuple[DynamicActorBatch, dict[str, float]]] = []
+        for global_batch in global_batches:
+            dp_balance_metrics: dict[str, float] = {}
+            pre_balance_rows = len(global_batch["input_ids"])
+            if (
+                getattr(self, "enable_dp_load_balance", False)
+                and dp_world_size > 1
+                and dp_group is not None
+                and torch.distributed.is_initialized()
+            ):
+                with self.worker_timer("row_dp_balance"):
+                    global_batch, balance_plan = self._balance_batch_across_dp(
+                        global_batch,
+                        dp_group,
+                        equal_size=True,
+                        divisor=self.cfg.actor.micro_batch_size,
+                        pad_rows=True,
+                    )
+                post_balance_rows = len(global_batch["input_ids"])
+                if (
+                    not self.cfg.algorithm.get("use_valid_token_scale", False)
+                    and "loss_scales" in global_batch
+                    and pre_balance_rows > 0
+                    and post_balance_rows != pre_balance_rows
+                ):
+                    row_ratio = float(post_balance_rows) / float(pre_balance_rows)
+                    global_batch["loss_scales"] = [
+                        row * row_ratio for row in global_batch["loss_scales"]
+                    ]
+                role = getattr(self, "role", "actor")
+                dp_balance_metrics = {
+                    f"{role}/dp_balance/{k}": v for k, v in balance_plan.metrics.items()
+                }
+            balanced_batches.append((global_batch, dp_balance_metrics))
+        del global_batches
+        _prep_adv_s = _time.perf_counter() - _t_recompute_end
+
+        if deferred_recompute and len(balanced_batches) > 1:
+            # Recompute old-policy logprobs only for minibatches >= 1 (mb 0
+            # runs before any optimizer step and reuses curr_logprobs.detach()).
+            _t_def_start = _time.perf_counter()
+            if self.is_running:
+                with self.device_lock:
+                    self.onload_model_weights_and_grad(load_grad=False)
+            for global_batch, _ in balanced_batches[1:]:
+                infer_batch = {
+                    key: global_batch[key] for key in _infer_keys if key in global_batch
+                }
+                with self.worker_timer():
+                    global_batch["recomputed_logprobs"] = self.inference_step(
+                        infer_batch
+                    )
+            clear_memory()
+            _recompute_s = _time.perf_counter() - _t_def_start
+
+        # Must be called after batch is retrieved, which is when rollout has stopped
+        # Otherwise, loading model might cause OOM
+        _t_pre_onload = _time.perf_counter()
+        self._load_weight_and_optimizer()
+        self._training_setup()
+        _t_post_onload = _time.perf_counter()
+
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
 
         # Global batch iterations
         with self.worker_timer("run_training"):
             training_metrics_list = []
-            for idx, global_batch in enumerate(global_batches):
-                dp_balance_metrics: dict[str, float] = {}
-                pre_balance_rows = len(global_batch["input_ids"])
-                if (
-                    getattr(self, "enable_dp_load_balance", False)
-                    and dp_world_size > 1
-                    and dp_group is not None
-                    and torch.distributed.is_initialized()
-                ):
-                    with self.worker_timer("row_dp_balance"):
-                        global_batch, balance_plan = self._balance_batch_across_dp(
-                            global_batch,
-                            dp_group,
-                            equal_size=True,
-                            divisor=self.cfg.actor.micro_batch_size,
-                            pad_rows=True,
-                        )
-                    post_balance_rows = len(global_batch["input_ids"])
-                    if (
-                        not self.cfg.algorithm.get("use_valid_token_scale", False)
-                        and "loss_scales" in global_batch
-                        and pre_balance_rows > 0
-                        and post_balance_rows != pre_balance_rows
-                    ):
-                        row_ratio = float(post_balance_rows) / float(pre_balance_rows)
-                        global_batch["loss_scales"] = [
-                            row * row_ratio for row in global_batch["loss_scales"]
-                        ]
-                    role = getattr(self, "role", "actor")
-                    dp_balance_metrics = {
-                        f"{role}/dp_balance/{k}": v
-                        for k, v in balance_plan.metrics.items()
-                    }
+            for idx, (global_batch, dp_balance_metrics) in enumerate(balanced_batches):
                 if self.cfg.algorithm.use_valid_token_scale:
                     self._setup_valid_token_scale(global_batch)
                 assert len(global_batch["input_ids"]) > 0, (
@@ -989,10 +1050,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     == global_batch_size_per_dp
                 )
                 self._active_minibatch_rows = global_batch_size_per_dp
+                self._reuse_curr_logprobs_as_old = deferred_recompute and idx == 0
                 try:
                     training_metrics = self.training_step(global_batch)
                 finally:
                     self._active_minibatch_rows = 0
+                    self._reuse_curr_logprobs_as_old = False
                 if dp_balance_metrics:
                     training_metrics.update(dp_balance_metrics)
                 training_metrics_list.append(training_metrics)
@@ -1017,7 +1080,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 [
                     _get_batch_s,
                     _recompute_s,
-                    _t_pre_onload - _t_recompute_end,
+                    _prep_adv_s,
                     _t_post_onload - _t_pre_onload,
                     _t_post_gather - _t_pre_gather,
                 ],

@@ -2301,3 +2301,146 @@ def unpack_cpu_tensors_from_shm(envelope: _ShmBroadcastEnvelope) -> Any:
         envelope.skeleton,
         lambda v: tensors[v.index] if isinstance(v, _ShmTensorPlaceholder) else None,
     )
+
+
+_COLLOCATED_IPC_BUCKET_KEY = "__rlinf_ipc_bucket__"
+
+
+def _expandable_segments_requested() -> bool:
+    """Return True when PyTorch CUDA expandable_segments is enabled in env."""
+    for env_name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        conf = os.environ.get(env_name, "")
+        for entry in conf.split(","):
+            key, _, val = entry.partition(":")
+            if key.strip() == "expandable_segments":
+                return val.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def _set_cuda_allocator_expandable(enabled: bool) -> None:
+    """Toggle PyTorch CUDA caching allocator expandable_segments mode."""
+    setting = f"expandable_segments:{enabled}"
+    if hasattr(torch._C, "_accelerator_setAllocatorSettings"):
+        torch._C._accelerator_setAllocatorSettings(setting)
+    elif hasattr(torch.cuda, "memory") and hasattr(
+        torch.cuda.memory, "_set_allocator_settings"
+    ):
+        torch.cuda.memory._set_allocator_settings(setting)
+
+
+def pack_collocated_ipc_state_dict(
+    state_dict: dict[str, torch.Tensor],
+) -> tuple[dict[str, Any], list[torch.Tensor]]:
+    """Pack a collocated weight bucket into per-dtype contiguous CUDA IPC buffers.
+
+    Coalesces hundreds of per-parameter ``reduce_tensor`` calls into one IPC
+    handle per ``(device, dtype)`` group, and temporarily switches the CUDA
+    allocator out of ``expandable_segments`` while allocating staging buffers so
+    cross-process IPC works cleanly in unprivileged containers (avoiding
+    ``pidfd_getfd: Operation not permitted``) while keeping
+    ``expandable_segments:True`` active during training.
+    """
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    grouped: dict[tuple[torch.device, torch.dtype], list[tuple[str, torch.Tensor]]] = {}
+    has_cuda = False
+    for name, tensor in state_dict.items():
+        if tensor.device.type == "cuda":
+            has_cuda = True
+        grouped.setdefault((tensor.device, tensor.dtype), []).append((name, tensor))
+
+    toggled = has_cuda and _expandable_segments_requested()
+    staging_tensors: list[torch.Tensor] = []
+    wire_groups: list[
+        tuple[Any, torch.dtype, list[tuple[str, int, int, tuple[int, ...]]]]
+    ] = []
+    synced_devices: set[torch.device] = set()
+
+    if toggled:
+        _set_cuda_allocator_expandable(False)
+    try:
+        for (device, dtype), items in grouped.items():
+            empty_specs: list[tuple[str, int, int, tuple[int, ...]]] = []
+            non_empty: list[tuple[str, torch.Tensor, int]] = []
+            total_numel = 0
+            for name, tensor in items:
+                numel = tensor.numel()
+                if numel == 0:
+                    empty_specs.append((name, 0, 0, tuple(tensor.shape)))
+                else:
+                    non_empty.append((name, tensor, numel))
+                    total_numel += numel
+
+            if empty_specs:
+                wire_groups.append((None, dtype, empty_specs))
+            if not non_empty:
+                continue
+
+            flat = torch.empty(total_numel, dtype=dtype, device=device)
+            specs: list[tuple[str, int, int, tuple[int, ...]]] = []
+            offset = 0
+            for name, tensor, numel in non_empty:
+                flat[offset : offset + numel].copy_(
+                    tensor.detach().contiguous().reshape(-1)
+                )
+                specs.append((name, offset, numel, tuple(tensor.shape)))
+                offset += numel
+
+            if device.type == "cuda":
+                synced_devices.add(device)
+            staging_tensors.append(flat)
+            wire_groups.append((flat, dtype, specs))
+    finally:
+        if toggled:
+            _set_cuda_allocator_expandable(True)
+
+    for device in synced_devices:
+        torch.cuda.current_stream(device).synchronize()
+
+    reduced_groups = [
+        (
+            None if flat_or_none is None else reduce_tensor(flat_or_none),
+            dtype,
+            specs,
+        )
+        for flat_or_none, dtype, specs in wire_groups
+    ]
+    return {_COLLOCATED_IPC_BUCKET_KEY: reduced_groups}, staging_tensors
+
+
+def unpack_collocated_ipc_state_dict(
+    state_dict: dict[str, Any],
+    device: int | torch.device,
+) -> tuple[list[tuple[str, torch.Tensor]], list[torch.Tensor]]:
+    """Rebuild tensors from either a bucketed or legacy per-tensor IPC dict."""
+    device_idx = device.index if isinstance(device, torch.device) else device
+    weights: list[tuple[str, torch.Tensor]] = []
+    owners: list[torch.Tensor] = []
+
+    if _COLLOCATED_IPC_BUCKET_KEY in state_dict:
+        for handle, dtype, specs in state_dict[_COLLOCATED_IPC_BUCKET_KEY]:
+            if handle is None:
+                for name, _off, _numel, shape in specs:
+                    weights.append(
+                        (name, torch.empty(shape, dtype=dtype, device=device))
+                    )
+                continue
+            func, args = handle
+            list_args = list(args)
+            if len(list_args) > 6:
+                list_args[6] = device_idx
+            flat = func(*list_args)
+            owners.append(flat)
+            for name, offset, numel, shape in specs:
+                weights.append((name, flat[offset : offset + numel].view(shape)))
+        return weights, owners
+
+    for name, handle in state_dict.items():
+        func, args = handle
+        list_args = list(args)
+        if len(list_args) > 6:
+            list_args[6] = device_idx
+        new_weight = func(*list_args)
+        owners.append(new_weight)
+        weights.append((name, new_weight))
+    return weights, owners

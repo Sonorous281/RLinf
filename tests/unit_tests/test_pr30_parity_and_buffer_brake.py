@@ -766,10 +766,11 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.actor.optim.overlap_param_gather is True
             assert cfg.actor.optim.optimizer_enable_pin is True
             assert cfg.actor.megatron.ddp_pad_buckets_for_high_nccl_busbw is True
-            assert cfg.actor.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:False"
+            assert cfg.actor.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:True"
             assert (
-                cfg.actor.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:False"
+                cfg.actor.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:True"
             )
+            assert cfg.runner.logprob_max_tokens_per_mbs == 65536
             assert cfg.actor.env_vars.CUDNN_FRONTEND_CUDART_LIB_NAME == "libcudart.so.13"
             assert cfg.actor.env_vars.NCCL_NVLS_ENABLE == "0"
 

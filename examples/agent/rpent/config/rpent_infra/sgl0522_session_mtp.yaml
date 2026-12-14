@@ -11,6 +11,7 @@
 runner:
   enable_dynamic_batch_size: true
   max_tokens_per_mbs: 32768
+  logprob_max_tokens_per_mbs: 65536
   overlap_actor_batch_prep: true
 
 tools:
@@ -138,8 +139,8 @@ actor:
     PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
     CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
-    PYTORCH_ALLOC_CONF: expandable_segments:False
-    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
     CUDA_DEVICE_MAX_CONNECTIONS: "1"
     NCCL_MAX_CTAS: "8"

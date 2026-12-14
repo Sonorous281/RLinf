@@ -159,6 +159,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
         self.max_tokens_per_mbs = self.cfg.runner.max_tokens_per_mbs
+        self.logprob_max_tokens_per_mbs = self.cfg.runner.get(
+            "logprob_max_tokens_per_mbs", None
+        )
         self.offload_optimizer = self.role_cfg.offload_optimizer
         self.offload_weight = self.role_cfg.offload_weight
         self.offload_grad = self.role_cfg.offload_grad
@@ -569,12 +572,17 @@ class MegatronWorker(MegatronModelManager, Worker):
                 if hasattr(self, "_flop_hidden_coeff")
                 else DEFAULT_FLOP_HIDDEN_COEFF
             )
+            mbs_token_limit = (
+                int(self.logprob_max_tokens_per_mbs)
+                if forward_only and getattr(self, "logprob_max_tokens_per_mbs", None)
+                else self.max_tokens_per_mbs
+            )
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=mbs_token_limit,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                     balance_by_flops=True,
                     flop_hidden_coeff=flop_coeff,
@@ -1794,12 +1802,17 @@ class DynamicMegatronBatchMixin:
                 if parallel_state.get_context_parallel_world_size() > 1
                 else 1
             )
+            mbs_token_limit = (
+                int(self.logprob_max_tokens_per_mbs)
+                if forward_only and getattr(self, "logprob_max_tokens_per_mbs", None)
+                else self.max_tokens_per_mbs
+            )
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=mbs_token_limit,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                     seq_len_effective=(
                         (

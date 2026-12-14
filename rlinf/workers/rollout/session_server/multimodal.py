@@ -18,7 +18,7 @@ import base64
 import binascii
 import copy
 import hashlib
-import json
+import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -43,12 +43,15 @@ from rlinf.workers.rollout.session_server.chat_completions import (
 
 VISION_MARKER_TOKENS = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
 IMAGE_PLACEHOLDER_MARKER = "".join(VISION_MARKER_TOKENS)
+_URL_CACHE_MAX_ITEMS = 4096
 
 
 def attach_multimodal_forward_params(
     forwarded: dict[str, Any],
     image_spans: list[list[int]],
     raw_images: list[bytes],
+    *,
+    raw_b64s: Optional[list[str]] = None,
 ) -> None:
     """Attach span-tagged ``image_data`` and ``IMAGE_SPANS_PARAM`` to an SGLang payload."""
     sampling_params = copy.deepcopy(forwarded["sampling_params"])
@@ -56,7 +59,24 @@ def attach_multimodal_forward_params(
     custom_params[IMAGE_SPANS_PARAM] = [list(span) for span in image_spans]
     sampling_params["custom_params"] = custom_params
     forwarded["sampling_params"] = sampling_params
-    forwarded["image_data"] = encode_span_tagged_image_data(raw_images, image_spans)
+    if raw_b64s is not None and len(raw_b64s) == len(image_spans):
+        encoded: list[str] = []
+        for b64, span in zip(raw_b64s, image_spans, strict=True):
+            if (
+                not isinstance(span, (list, tuple))
+                or len(span) != 2
+                or type(span[0]) is not int
+                or type(span[1]) is not int
+                or span[0] < 0
+                or span[1] <= span[0]
+            ):
+                raise ValueError(f"Invalid [start, end) image span: {span!r}.")
+            encoded.append(
+                f"data:image/png;rlinf_span={span[0]}-{span[1]};base64,{b64}"
+            )
+        forwarded["image_data"] = encoded
+    else:
+        forwarded["image_data"] = encode_span_tagged_image_data(raw_images, image_spans)
 
 
 def _decode_image_data_url(url: str) -> bytes:
@@ -133,15 +153,34 @@ def resolve_vision_marker_ids(tokenizer: Any) -> tuple[int, int, int]:
     return int(marker_ids[0]), int(marker_ids[1]), int(marker_ids[2])
 
 
+def _contains_non_image_text(node: Any, needle: str) -> bool:
+    """Return True if ``needle`` appears in any non-``image_url`` text node."""
+    if isinstance(node, str):
+        return needle in node
+    if isinstance(node, (list, tuple)):
+        return any(_contains_non_image_text(item, needle) for item in node)
+    if isinstance(node, dict):
+        if node.get("type") == "image_url":
+            return False
+        for key, val in node.items():
+            if (isinstance(key, str) and needle in key) or _contains_non_image_text(
+                val, needle
+            ):
+                return True
+        return False
+    return False
+
+
 def _choose_literal_sentinel(
     messages: Sequence[dict], tools: Optional[list] = None
 ) -> str:
-    """Choose a temporary placeholder absent from serialized messages and tools."""
-    haystack = json.dumps((messages, tools), ensure_ascii=False, default=str)
+    """Choose a temporary placeholder absent from non-image messages and tools."""
     suffix = 0
     while True:
         candidate = f"__rlinf_lit_imgpad_{suffix}__"
-        if candidate not in haystack:
+        if not _contains_non_image_text(messages, candidate) and (
+            tools is None or not _contains_non_image_text(tools, candidate)
+        ):
             return candidate
         suffix += 1
 
@@ -177,6 +216,10 @@ class MultimodalSessionContext:
     trust_remote_code: bool = False
     precision: Optional[str] = None
     image_cache: OrderedDict = field(default_factory=OrderedDict)
+    _url_cache: OrderedDict[str, tuple[bytes, str, str]] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _url_cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
         from transformers import AutoProcessor
@@ -195,6 +238,52 @@ class MultimodalSessionContext:
             if self.precision is not None
             else None
         )
+
+    def _decode_cached_data_url(self, url: str) -> tuple[bytes, str, str]:
+        """Decode and cache ``(raw_bytes, sha256_digest, canonical_b64)`` for one URL."""
+        with self._url_cache_lock:
+            cached = self._url_cache.get(url)
+            if cached is not None:
+                self._url_cache.move_to_end(url)
+                return cached
+        raw_bytes = _decode_image_data_url(url)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        canonical_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        entry = (raw_bytes, digest, canonical_b64)
+        with self._url_cache_lock:
+            self._url_cache[url] = entry
+            self._url_cache.move_to_end(url)
+            while len(self._url_cache) > _URL_CACHE_MAX_ITEMS:
+                self._url_cache.popitem(last=False)
+        return entry
+
+    def _extract_chat_images_cached(
+        self, messages: Optional[list[dict]]
+    ) -> tuple[list[bytes], list[str], list[str]]:
+        """Extract images with cached base64 decode, sha256 digest, and canonical b64."""
+        images: list[bytes] = []
+        digests: list[str] = []
+        b64s: list[str] = []
+        for message in messages or ():
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            is_system = message.get("role") == "system"
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image_url":
+                    continue
+                if is_system:
+                    raise ValueError("System messages cannot contain image inputs")
+                url = (part.get("image_url") or {}).get("url")
+                if not isinstance(url, str) or not url.startswith("data:image/"):
+                    raise ValueError(
+                        "Chat image inputs must be embedded image data URLs"
+                    )
+                raw_bytes, digest, canonical_b64 = self._decode_cached_data_url(url)
+                images.append(raw_bytes)
+                digests.append(digest)
+                b64s.append(canonical_b64)
+        return images, digests, b64s
 
     def _process_image_bytes(self, raw_bytes: bytes) -> tuple[Any, Any, int]:
         """Preprocess raw image bytes and convert PIL decode failures to ValueError."""
@@ -215,6 +304,7 @@ class MultimodalSessionContext:
         sentinel: str,
         *,
         prefix_ids: Optional[list[int]] = None,
+        precomputed_digests: Optional[list[str]] = None,
     ) -> tuple[list[int], list[list[int]], list[str], dict[str, tuple[Any, Any]]]:
         """Split rendered text on real image placeholders and expand aligned spans."""
         segments = rendered_text.split(IMAGE_PLACEHOLDER_MARKER)
@@ -236,7 +326,11 @@ class MultimodalSessionContext:
             if idx >= len(raw_images):
                 continue
             raw_bytes = raw_images[idx]
-            digest = hashlib.sha256(raw_bytes).hexdigest()
+            digest = (
+                precomputed_digests[idx]
+                if precomputed_digests is not None
+                else hashlib.sha256(raw_bytes).hexdigest()
+            )
             pixels, grid_thw, num_tokens = self._process_image_bytes(raw_bytes)
             token_ids.append(self.vision_start_id)
             start = len(token_ids)
@@ -258,7 +352,9 @@ class MultimodalSessionContext:
         image_history: Optional[dict[str, Any]],
     ) -> tuple[RenderedInput, Optional[dict[str, Any]]]:
         """Render OpenAI chat messages, expanding aligned multimodal image spans."""
-        raw_images = extract_chat_images(messages)
+        raw_images, extracted_digests, raw_b64s = self._extract_chat_images_cached(
+            messages
+        )
         if not raw_images:
             rendered = chat_entry.render(conversation, last_tokens, messages, tools)
             return rendered, None
@@ -300,12 +396,18 @@ class MultimodalSessionContext:
                     _template_messages(suffix), sentinel
                 )
                 inc_text = agentic_tokenizer.render_incremental_text(templated_suffix)
-                suffix_images = extract_chat_images(suffix)
+                suffix_images, suffix_digests, _ = self._extract_chat_images_cached(
+                    suffix
+                )
                 prefix_image_count = len(raw_images) - len(suffix_images)
                 base_ids = agentic_tokenizer.join_increment(list(last_tokens), [])
                 expanded_ids, new_spans, new_digests, new_tensors = (
                     self._expand_rendered_text(
-                        inc_text, suffix_images, sentinel, prefix_ids=base_ids
+                        inc_text,
+                        suffix_images,
+                        sentinel,
+                        prefix_ids=base_ids,
+                        precomputed_digests=suffix_digests,
                     )
                 )
                 prev_spans = (history or {}).get("spans", [])
@@ -331,6 +433,7 @@ class MultimodalSessionContext:
                         ),
                         {
                             "raw_images": raw_images,
+                            "raw_b64s": raw_b64s,
                             "spans": all_spans,
                             "digests": all_digests,
                             "tensors": tensors,
@@ -349,7 +452,10 @@ class MultimodalSessionContext:
             tokenize=False,
         )
         expanded_ids, all_spans, all_digests, tensors = self._expand_rendered_text(
-            full_text, raw_images, sentinel
+            full_text,
+            raw_images,
+            sentinel,
+            precomputed_digests=extracted_digests,
         )
         validate_image_spans(
             expanded_ids,
@@ -363,6 +469,7 @@ class MultimodalSessionContext:
             RenderedInput(expanded_ids, messages=list(messages), rollback=rollback),
             {
                 "raw_images": raw_images,
+                "raw_b64s": raw_b64s,
                 "spans": all_spans,
                 "digests": all_digests,
                 "tensors": tensors,

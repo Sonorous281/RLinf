@@ -909,7 +909,10 @@ class SessionServerWorker(Worker):
 
         if image_info is not None:
             attach_multimodal_forward_params(
-                forwarded, image_info["spans"], image_info["raw_images"]
+                forwarded,
+                image_info["spans"],
+                image_info["raw_images"],
+                raw_b64s=image_info.get("raw_b64s"),
             )
         elif "image_data" in forwarded or "image_spans" in forwarded:
             if self._multimodal_ctx is None:

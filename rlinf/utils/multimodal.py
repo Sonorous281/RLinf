@@ -230,7 +230,7 @@ class MultimodalBatchPreparer:
     def for_forward(
         self, batch: dict, device: str | torch.device
     ) -> dict[str, torch.Tensor]:
-        if self.prefetch_batches:
+        if self.prefetch_batches and "_prepared_multimodal_inputs" in batch:
             prepared = batch.pop("_prepared_multimodal_inputs")
             return {key: value.to(device) for key, value in prepared.items()}
         return materialize_multimodal_inputs(
