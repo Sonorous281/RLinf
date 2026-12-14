@@ -583,7 +583,10 @@ def assemble_delivery(
     payload = payload_channel.get(key=delivery.payload_ref.key)
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
-    payload_channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+    payload_channel.remove_key(
+        key=delivery.payload_ref.key,
+        async_op=not getattr(payload_channel, "is_local", False),
+    )
     return _finalize_fetched_delivery(delivery, payload, cfg)
 
 
@@ -605,11 +608,15 @@ def assemble_deliveries(
         "passed to run_training: run_training must receive them when the "
         "session server is enabled."
     )
+    channels = [
+        payload_channel_for(delivery.payload_ref.locator, payload_channels)
+        for delivery in deliveries
+    ]
+    if any(getattr(ch, "is_local", False) for ch in channels):
+        return [assemble_delivery(d, payload_channels, cfg) for d in deliveries]
+
     pending = []
-    for delivery in deliveries:
-        payload_channel = payload_channel_for(
-            delivery.payload_ref.locator, payload_channels
-        )
+    for delivery, payload_channel in zip(deliveries, channels, strict=True):
         work = payload_channel.get(key=delivery.payload_ref.key, async_op=True)
         pending.append((delivery, payload_channel, work))
 

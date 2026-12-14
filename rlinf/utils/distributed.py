@@ -2145,12 +2145,24 @@ class _ShmTensorPlaceholder:
     index: int
 
 
-@dataclass(slots=True)
 class _ShmBroadcastEnvelope:
-    shm_name: str
-    sender_pid: int
-    specs: list[tuple[int, int, tuple[int, ...], torch.dtype]]
-    skeleton: Any
+    # Plain __slots__ class (intentionally NOT a dataclass!) so
+    # CollectiveGroup._get_object_info treats it as OBJECT and sends the
+    # skeleton + small (<64KB) tensors in one _broadcast_object instead of
+    # splitting them into DATACLASS_WITH_TENSORS per-tensor Gloo broadcasts.
+    __slots__ = ("shm_name", "sender_pid", "specs", "skeleton")
+
+    def __init__(
+        self,
+        shm_name: str,
+        sender_pid: int,
+        specs: list[tuple[int, int, tuple[int, ...], torch.dtype]],
+        skeleton: Any,
+    ) -> None:
+        self.shm_name = shm_name
+        self.sender_pid = sender_pid
+        self.specs = specs
+        self.skeleton = skeleton
 
 
 def close_and_unlink_shm(shm: Optional[SharedMemory]) -> None:
@@ -2247,6 +2259,8 @@ def pack_cpu_tensors_to_shm(
     except OSError:
         return None, obj
 
+    shm_u8 = None
+    failed = False
     try:
         shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
         for t, (offset, nbytes, _shape, _dtype) in zip(tensors, specs):
@@ -2254,10 +2268,13 @@ def pack_cpu_tensors_to_shm(
                 shm_u8[offset : offset + nbytes].copy_(
                     t.detach().contiguous().reshape(-1).view(torch.uint8)
                 )
-        del shm_u8
-    except Exception:
-        close_and_unlink_shm(shm)
+    except BaseException:
+        failed = True
         raise
+    finally:
+        shm_u8 = None
+        if failed:
+            close_and_unlink_shm(shm)
 
     return shm, _ShmBroadcastEnvelope(
         shm_name=shm.name, sender_pid=os.getpid(), specs=specs, skeleton=skeleton
@@ -2267,6 +2284,7 @@ def pack_cpu_tensors_to_shm(
 def unpack_cpu_tensors_from_shm(envelope: _ShmBroadcastEnvelope) -> Any:
     """Materialize owned CPU tensor clones from a /dev/shm broadcast envelope."""
     shm = open_shm_untracked(envelope.shm_name, sender_pid=envelope.sender_pid)
+    shm_u8 = None
     try:
         shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
         tensors = [
@@ -2275,8 +2293,8 @@ def unpack_cpu_tensors_from_shm(envelope: _ShmBroadcastEnvelope) -> Any:
             else shm_u8[offset : offset + nbytes].view(dtype).reshape(shape).clone()
             for offset, nbytes, shape, dtype in envelope.specs
         ]
-        del shm_u8
     finally:
+        shm_u8 = None
         shm.close()
 
     return _map_containers(
